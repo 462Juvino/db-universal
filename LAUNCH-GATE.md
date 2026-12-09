@@ -42,3 +42,8 @@ A UI Control está validada em preview e opera como observadora/preparadora: con
 ## API somente leitura
 
 A API de integração para terceiros está implementada em `/api/v1` e documentada em `API-READONLY.md`. O gate exige que suas respostas continuem assinadas, que chunks respeitem quotas/janelas de contribuição e que métodos de escrita permaneçam rejeitados. A regressão oficial é `scripts/test_api_readonly.sh`.
+
+
+## Governança do fundador e conselho
+
+A operação inicial deve registrar o criador como ADM master fundador, manter a chave privada fora da entrega e permitir a criação do conselho inicial. Antes da operação pública, a transição para modo conselho deve estar registrada, com pelo menos três conselheiros e quórum N-1 para entrada, remoção, troca de chaves e mudanças globais. A especificação está em `NETWORK-GOVERNANCE.md`.

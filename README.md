@@ -24,6 +24,8 @@ O núcleo Rust inclui protocolo P2P autenticado, persistência, retomada, failov
 
 O catálogo atual representa o nó conectado. A agregação automática de catálogos de vários peers é uma evolução futura.
 
+O modelo de ADM master fundador, transição para conselho e quórum N-1 está descrito em [NETWORK-GOVERNANCE.md](NETWORK-GOVERNANCE.md).
+
 ## Para desenvolvedores
 
 É possível compilar e testar o núcleo na raiz do repositório:
