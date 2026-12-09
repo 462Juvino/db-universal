@@ -2,53 +2,44 @@
 
 Base P2P autenticada para preservação, auditoria e distribuição verificável de arquivos digitais.
 
-## Conteúdo
+## Instalação mais fácil: pacote portátil
+
+A pessoa que só quer usar o programa não precisa instalar Rust, Cargo ou configurar comandos.
+
+1. Abra a aba [Releases](https://github.com/462Juvino/db-universal/releases).
+2. Baixe o pacote do sistema: Windows, Linux ou macOS.
+3. Extraia o ZIP ou `.tar.gz` para uma pasta.
+4. No Windows, clique duas vezes em `portable/Iniciar-DB-Universal.bat`.
+5. No macOS, abra `portable/Iniciar-DB-Universal.command`. No Linux, execute `portable/start-unix.sh`.
+6. Na primeira execução, escolha o arquivo que deseja preservar.
+7. A interface será aberta no navegador e o nó começará a funcionar localmente.
+
+A pasta `data/` será criada ao lado do executável. Ela guarda a identidade do nó, o pacote preservado e o estado local. Essa pasta não deve ser enviada ao GitHub nem compartilhada com outra pessoa. O passo a passo específico está em [portable/LEIA-ME.md](portable/LEIA-ME.md).
+
+Os pacotes portáteis são gerados automaticamente pelo GitHub Actions quando uma versão recebe uma tag `v`, como `v0.1.0`. O workflow também pode ser iniciado manualmente para gerar artefatos de teste.
+
+## O que o pacote faz
 
 O núcleo Rust inclui protocolo P2P autenticado, persistência, retomada, failover, auditoria, réplicas, governança assinada, votação, tombstones, pontos, contas e API HTTP somente leitura. A pasta `ui/` contém a vitrine de catálogo e o painel técnico.
 
 O catálogo atual representa o nó conectado. A agregação automática de catálogos de vários peers é uma evolução futura.
 
-## Requisitos
+## Para desenvolvedores
 
-- Rust estável e Cargo.
-- Linux, macOS ou Windows com TCP, UDP e arquivos locais.
-- Navegador moderno para a interface.
-
-## Compilar e testar o núcleo
-
-Na raiz do repositório:
+É possível compilar e testar o núcleo na raiz do repositório:
 
 ```bash
 cargo build --release
 cargo test
 ```
 
-O executável será criado em `target/release/db-fase0`. O diretório `target/` é local e não faz parte da entrega pública.
+O executável será criado em `target/release/db-fase0`. Consulte os comandos disponíveis com `cargo run -- --help`.
 
-Consulte os comandos disponíveis com:
-
-```bash
-cargo run -- --help
-```
-
-O núcleo precisa ser instalado ou compilado no computador que participará da rede. Ele mantém a identidade do nó, manifestos, chunks, réplicas e estado local. A porta HTTP padrão usada pela interface é `7000`.
-
-## Abrir a interface
-
-A interface é uma página estática. Para abrir localmente:
-
-```bash
-cd ui
-python3 -m http.server 3000
-```
-
-Abra `http://127.0.0.1:3000/` no navegador. No campo **Endpoint do nó**, use `http://127.0.0.1:7000` quando o núcleo estiver no mesmo computador. Clique em **Conectar**.
-
-A página consulta apenas a API de leitura, mostra o catálogo real e prepara comandos de download. Ela não acessa chaves privadas nem executa ações administrativas diretamente. Também pode ser servida por Nginx, Apache ou outro servidor de arquivos estáticos.
+A interface também pode ser aberta diretamente em `ui/index.html` ou servida com `python3 -m http.server 3000` dentro da pasta `ui/`. O núcleo usa `127.0.0.1:7000` por padrão.
 
 ## Segurança
 
-Não envie ao GitHub `node-identity.json`, `accounts.json`, `peers.json`, `peer-quarantine.json`, chaves privadas, tokens, arquivos `.env` ou diretórios de compilação. Cada instalação deve criar e proteger seu próprio estado local.
+Não envie ao GitHub `node-identity.json`, `accounts.json`, `peers.json`, `peer-quarantine.json`, chaves privadas, tokens, arquivos `.env`, a pasta `data/` ou diretórios de compilação. Cada instalação cria e protege seu próprio estado local.
 
 A API recomendada está em [API-READONLY.md](API-READONLY.md). Ela aceita leitura por `GET` e preflight por `OPTIONS`; métodos de escrita são rejeitados.
 
