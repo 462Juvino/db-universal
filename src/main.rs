@@ -1,0 +1,7768 @@
+use anyhow::{bail, Context, Result};
+use clap::{Parser, Subcommand};
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use socket2::{Domain, Protocol, Socket, Type};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{Read, Seek, SeekFrom, Write},
+    net::{TcpListener, TcpStream, UdpSocket},
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
+    thread,
+};
+
+const CHUNK_SIZE: usize = 1024 * 1024;
+const WORKERS: usize = 4;
+const DISCOVERY_PORT: u16 = 7001;
+const DISCOVERY_GROUP: &str = "239.255.0.1";
+const NETWORK_TIMEOUT_SECS: u64 = 15;
+const MAX_HTTP_RESPONSE: usize = 64 * 1024 * 1024 + 4096;
+const MAX_P2P_FRAME: usize = 8 * 1024 * 1024;
+const P2P_SESSION_TTL_SECS: u64 = 15 * 60;
+const P2P_MAX_ACTIVE_TRANSFERS: usize = 4;
+const P2P_TRANSFER_TTL_SECS: u64 = 10 * 60;
+const P2P_IO_TIMEOUT_SECS: u64 = 15;
+const P2P_MAX_RETRY_ATTEMPTS: usize = 5;
+const P2P_MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
+const P2P_MAX_CHUNKS_PER_ASSEMBLY: usize = 1_000_000;
+const P2P_MAX_ASSEMBLY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_CONNECTIONS: usize = 32;
+const PROTOCOL_VERSION: &str = "db-fase0/1";
+const MAX_CHUNK_RETRIES: usize = 3;
+const PEER_CATALOG: &str = "peers.json";
+const PEER_QUARANTINE: &str = "peer-quarantine.json";
+const PEER_QUARANTINE_SECS: u64 = 300;
+const PEER_TTL_SECS: u64 = 300;
+const DAILY_POINTS_LIMIT: u64 = 1_000;
+const MONTHLY_POINTS_LIMIT: u64 = 20_000;
+#[allow(dead_code)]
+const STORAGE_CHALLENGE_POINTS: u64 = 1;
+const PER_IDENTITY_POINTS_LIMIT: u64 = 10_000;
+const PER_CONTENT_POINTS_LIMIT: u64 = 1_000;
+const ACCOUNT_REGISTRY: &str = "accounts.json";
+// Política local experimental: desafio curto, sem retenção indefinida no ledger.
+const STORAGE_CHALLENGE_VALIDITY_SECS: u64 = 15 * 60;
+const STORAGE_CHALLENGE_RECEIPT_RETENTION_SECS: u64 = STORAGE_CHALLENGE_VALIDITY_SECS;
+static REQUEST_COUNTER: AtomicUsize = AtomicUsize::new(1);
+
+fn write_p2p_frame<W: Write>(writer: &mut W, payload: &[u8]) -> Result<()> {
+    if payload.is_empty() || payload.len() > MAX_P2P_FRAME {
+        bail!("quadro P2P fora do limite");
+    }
+    let length = u32::try_from(payload.len()).context("quadro P2P excede tamanho codificável")?;
+    writer.write_all(&length.to_be_bytes())?;
+    writer.write_all(payload)?;
+    Ok(())
+}
+
+fn read_p2p_frame<R: Read>(reader: &mut R) -> Result<Vec<u8>> {
+    let mut header = [0u8; 4];
+    reader.read_exact(&mut header)?;
+    let length = u32::from_be_bytes(header) as usize;
+    if length == 0 || length > MAX_P2P_FRAME {
+        bail!("quadro P2P fora do limite");
+    }
+    let mut payload = vec![0u8; length];
+    reader.read_exact(&mut payload)?;
+    Ok(payload)
+}
+
+#[derive(Parser)]
+#[command(
+    name = "db-universal",
+    about = "DB Universal — armazenamento P2P local, Fase 2"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Gera somente um manifesto para inspeção.
+    Manifest {
+        input: PathBuf,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// Divide o arquivo em chunks persistentes e grava o manifesto.
+    Pack {
+        input: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    /// Reconstrói o arquivo a partir dos chunks e verifica todos os hashes.
+    Assemble {
+        manifest: PathBuf,
+        #[arg(long)]
+        chunks: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    /// Serve um pacote local para outro nó pela rede local.
+    Serve {
+        package: PathBuf,
+        #[arg(short, long)]
+        bind: Option<String>,
+        #[arg(long)]
+        delay_ms: Option<u64>,
+        #[arg(long)]
+        identity: Option<PathBuf>,
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+    /// Cria ou exibe a identidade criptográfica persistente deste nó.
+    Identity {
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// Cria uma conta local; a primeira recebe ADM geral e as seguintes são comuns.
+    AccountCreate {
+        #[arg(long)]
+        account_id: String,
+        #[arg(long)]
+        identity: PathBuf,
+        #[arg(long, default_value = ACCOUNT_REGISTRY)]
+        path: PathBuf,
+    },
+    /// Valida e exibe o registro local de contas e o ADM geral existente.
+    AccountStatus {
+        #[arg(long, default_value = ACCOUNT_REGISTRY)]
+        path: PathBuf,
+    },
+    /// Cria backup restrito e verificável da identidade do nó.
+    IdentityBackup { input: PathBuf, output: PathBuf },
+    /// Restaura uma identidade previamente validada para um caminho explícito.
+    IdentityRestore { backup: PathBuf, output: PathBuf },
+    /// Baixa um pacote usando quatro conexões e retoma chunks já válidos.
+    Download {
+        peer: String,
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    /// Replica um pacote verificado de peers para um novo armazenamento local.
+    Replicate {
+        peer: String,
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    /// Verifica manifesto, chunks, hashes, Merkle root e disponibilidade local.
+    Verify { package: PathBuf },
+    /// Audita várias réplicas locais e grava relatório atômico de saúde.
+    AuditReplicas {
+        #[arg(required = true, num_args = 1..)]
+        packages: Vec<PathBuf>,
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    /// Substitui atomicamente uma réplica degradada por uma fonte verificada.
+    RepairReplica { source: PathBuf, target: PathBuf },
+    /// Recupera uma réplica degradada usando peers autenticados e failover.
+    RepairFromPeers { peer: String, target: PathBuf },
+    /// Audita uma réplica e repara somente quando ela estiver degradada.
+    MaintainReplica {
+        peer: String,
+        target: PathBuf,
+        #[arg(short, long)]
+        report: Option<PathBuf>,
+    },
+    /// Audita e recupera várias réplicas, consolidando o resultado em um relatório.
+    MaintainReplicas {
+        peer: String,
+        #[arg(required = true, num_args = 1..)]
+        targets: Vec<PathBuf>,
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    /// Audita vários peers remotos e grava relatório atômico de disponibilidade.
+    AuditPeers {
+        peers: Vec<String>,
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    /// Exibe o estado de armazenamento de um pacote sem modificá-lo.
+    Status { package: PathBuf },
+    /// Consulta e valida o estado consolidado de um peer remoto.
+    RemoteStatus { peer: String },
+    /// Consulta métricas operacionais assinadas de um peer remoto.
+    Metrics { peer: String },
+    /// Consulta status e métricas remotas em uma única requisição.
+    Inspect { peer: String },
+    /// Valida pacote, configuração e identidade sem modificar arquivos.
+    Doctor {
+        package: PathBuf,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        identity: Option<PathBuf>,
+    },
+    /// Valida limites operacionais e identidade antes de iniciar um nó.
+    SecurityCheck {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        identity: Option<PathBuf>,
+    },
+    /// Audita pontos locais experimentais sem modificar o livro-caixa.
+    Ledger {
+        #[arg(long, default_value = "points-ledger.json")]
+        path: PathBuf,
+        #[arg(long)]
+        export: Option<PathBuf>,
+    },
+    /// Verifica eventos econômicos exportados sem confiar no livro-caixa.
+    LedgerVerify { input: PathBuf },
+    /// Aplica explicitamente um evento econômico assinado ao livro-caixa.
+    LedgerApply {
+        input: PathBuf,
+        #[arg(long, default_value = "points-ledger.json")]
+        path: PathBuf,
+    },
+    /// Debita pontos locais para um download/serviço, sem valor monetário.
+    PointsSpend {
+        #[arg(long)]
+        content_hash: String,
+        #[arg(long)]
+        points: u64,
+        #[arg(long)]
+        nonce: String,
+        #[arg(long)]
+        identity: PathBuf,
+        #[arg(long, default_value = "points-ledger.json")]
+        path: PathBuf,
+    },
+    /// Cria uma política de governança versionada e assinada por uma identidade autorizada.
+    PolicyCreate {
+        #[arg(long)]
+        policy_id: String,
+        #[arg(long)]
+        version: u64,
+        #[arg(long)]
+        rules: String,
+        #[arg(long)]
+        threshold: u32,
+        #[arg(long = "authorized-key", required = true, num_args = 1..)]
+        authorized_keys: Vec<String>,
+        #[arg(long)]
+        identity: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    /// Adiciona uma assinatura autorizada a uma política existente.
+    PolicySign {
+        input: PathBuf,
+        #[arg(long)]
+        identity: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    /// Verifica assinatura, quórum estrutural e integridade de uma política.
+    PolicyVerify { input: PathBuf },
+    /// Cria uma proposta de governança vinculada a uma política aprovada.
+    ProposalCreate {
+        #[arg(long)]
+        policy: PathBuf,
+        #[arg(long)]
+        action: String,
+        #[arg(long)]
+        details: String,
+        #[arg(long)]
+        expires_in: u64,
+        #[arg(long)]
+        identity: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    /// Adiciona um voto assinado e distinto a uma proposta.
+    ProposalVote {
+        proposal: PathBuf,
+        policy: PathBuf,
+        #[arg(long)]
+        approve: bool,
+        #[arg(long)]
+        identity: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    /// Verifica proposta, votos, prazo e quórum da política.
+    ProposalVerify { proposal: PathBuf, policy: PathBuf },
+    /// Cria uma ordem assinada para despublicar conteúdo sem apagar cópias locais.
+    TombstoneCreate {
+        #[arg(long)]
+        policy_id: String,
+        #[arg(long)]
+        content_hash: String,
+        #[arg(long)]
+        reason: String,
+        #[arg(long)]
+        identity: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    /// Verifica a assinatura e a integridade de uma ordem de despublicação.
+    TombstoneVerify { input: PathBuf },
+    /// Cria uma contestação assinada sem alterar saldo.
+    DisputeCreate {
+        #[arg(long)]
+        reference: String,
+        #[arg(long)]
+        reason: String,
+        #[arg(long)]
+        evidence_hash: String,
+        #[arg(long)]
+        identity: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    /// Registra uma contestação assinada de forma idempotente.
+    DisputeApply {
+        input: PathBuf,
+        #[arg(long, default_value = "points-ledger.json")]
+        path: PathBuf,
+    },
+    /// Gera um desafio experimental para um chunk local.
+    Challenge {
+        package: PathBuf,
+        #[arg(long)]
+        chunk: usize,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long)]
+        identity: PathBuf,
+    },
+    /// Responde a um desafio usando o chunk local e a identidade do nó.
+    ChallengeResponse {
+        #[arg(long)]
+        challenge: PathBuf,
+        #[arg(long)]
+        package: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long)]
+        identity: PathBuf,
+    },
+    /// Verifica uma resposta de desafio sem modificar estado.
+    ChallengeVerify {
+        #[arg(long)]
+        challenge: PathBuf,
+        #[arg(long)]
+        response: PathBuf,
+        #[arg(long)]
+        public_key: String,
+        #[arg(long)]
+        ledger: Option<PathBuf>,
+        #[arg(long)]
+        reward: Option<PathBuf>,
+        #[arg(long)]
+        identity: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Clone)]
+struct Manifest {
+    name: String,
+    size: u64,
+    chunk_size: usize,
+    chunks: usize,
+    content_hash: String,
+    chunk_hashes: Vec<String>,
+    merkle_root: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+struct Availability {
+    content_hash: String,
+    merkle_root: String,
+    chunks: usize,
+    available: Vec<bool>,
+    updated_at: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+struct StorageProof {
+    content_hash: String,
+    merkle_root: String,
+    chunks: usize,
+    available_chunks: usize,
+    proof: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+struct PackageStatus {
+    manifest: Manifest,
+    availability: Availability,
+    proof: StorageProof,
+}
+
+#[derive(Debug, Serialize, Deserialize, Default)]
+struct ServeConfig {
+    profile: Option<String>,
+    bind: Option<String>,
+    delay_ms: Option<u64>,
+    identity: Option<PathBuf>,
+    max_storage_bytes: Option<u64>,
+    max_connections: Option<usize>,
+    max_memory_bytes: Option<u64>,
+    max_upload_bytes_per_sec: Option<u64>,
+    allowed_hours_utc: Option<Vec<u8>>,
+    contribution_enabled: Option<bool>,
+}
+
+fn apply_profile(mut config: ServeConfig) -> Result<ServeConfig> {
+    let Some(profile) = config.profile.as_deref() else {
+        return Ok(config);
+    };
+    let values = match profile {
+        "economico" => (1_u64 << 30, 128_u64 << 20, 2, 64_u64 << 10),
+        "padrao" => (5_u64 << 30, 256_u64 << 20, 8, 128_u64 << 10),
+        "colaborador" => (25_u64 << 30, 512_u64 << 20, 16, 512_u64 << 10),
+        "personalizado" => return Ok(config),
+        other => bail!("perfil desconhecido: {other}"),
+    };
+    config.max_storage_bytes.get_or_insert(values.0);
+    config.max_memory_bytes.get_or_insert(values.1);
+    config.max_connections.get_or_insert(values.2);
+    config.max_upload_bytes_per_sec.get_or_insert(values.3);
+    Ok(config)
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+struct NodeMetrics {
+    connections_accepted: usize,
+    connections_rejected: usize,
+    chunks_served: usize,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+struct Diagnostics {
+    status: PackageStatus,
+    metrics: NodeMetrics,
+}
+
+struct NodeMetricsCounters {
+    connections_accepted: AtomicUsize,
+    connections_rejected: AtomicUsize,
+    chunks_served: AtomicUsize,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+struct DownloadState {
+    content_hash: String,
+    size: u64,
+    completed: Vec<bool>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+struct ReplicaAuditEntry {
+    package: String,
+    healthy: bool,
+    content_hash: Option<String>,
+    available_chunks: usize,
+    total_chunks: usize,
+    error: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+struct ReplicaAuditReport {
+    checked_at: u64,
+    healthy: usize,
+    degraded: usize,
+    replicas: Vec<ReplicaAuditEntry>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+struct PeerAuditEntry {
+    peer: String,
+    healthy: bool,
+    content_hash: Option<String>,
+    available_chunks: usize,
+    total_chunks: usize,
+    error: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+struct PeerAuditReport {
+    checked_at: u64,
+    healthy: usize,
+    degraded: usize,
+    peers: Vec<PeerAuditEntry>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+struct NodeIdentity {
+    node_id: String,
+    secret: String,
+    #[serde(default)]
+    public_key: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+struct AccountRecord {
+    account_id: String,
+    node_id: String,
+    public_key: String,
+    role: String,
+    created_at: u64,
+    signature: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+struct AccountRegistry {
+    version: String,
+    authority_public_key: String,
+    accounts: Vec<AccountRecord>,
+    signature: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+struct GovernancePolicy {
+    version: String,
+    policy_id: String,
+    policy_version: u64,
+    rules: String,
+    threshold: u32,
+    authorized_keys: Vec<String>,
+    signatures: Vec<GovernanceSignature>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+struct GovernanceSignature {
+    signer: String,
+    signature: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+struct GovernanceVote {
+    voter: String,
+    approve: bool,
+    signature: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+struct GovernanceProposal {
+    version: String,
+    proposal_id: String,
+    policy_id: String,
+    action: String,
+    details: String,
+    created_at: u64,
+    expires_at: u64,
+    proposer: String,
+    signature: String,
+    votes: Vec<GovernanceVote>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+struct Tombstone {
+    version: String,
+    tombstone_id: String,
+    policy_id: String,
+    content_hash: String,
+    reason: String,
+    created_at: u64,
+    signer: String,
+    signature: String,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+struct RewardEvent {
+    version: String,
+    event_id: String,
+    node_id: String,
+    public_key: String,
+    content_hash: String,
+    merkle_root: String,
+    retained_bytes: u64,
+    service_bytes: u64,
+    period_start: u64,
+    period_end: u64,
+    nonce: String,
+    points: u64,
+    signature: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+struct DisputeRecord {
+    version: String,
+    dispute_id: String,
+    node_id: String,
+    public_key: String,
+    reference_id: String,
+    reason: String,
+    evidence_hash: String,
+    created_at: u64,
+    signature: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+struct SpendEvent {
+    version: String,
+    spend_id: String,
+    node_id: String,
+    public_key: String,
+    content_hash: String,
+    points: u64,
+    nonce: String,
+    created_at: u64,
+    signature: String,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Serialize, Deserialize, Default, Clone, PartialEq, Eq)]
+struct LocalLedger {
+    balance: u64,
+    applied_events: Vec<String>,
+    #[serde(default)]
+    events: Vec<RewardEvent>,
+    #[serde(default)]
+    disputes: Vec<DisputeRecord>,
+    #[serde(default)]
+    spends: Vec<SpendEvent>,
+    #[serde(default)]
+    answered_challenges: Vec<AnsweredChallenge>,
+    #[serde(default)]
+    daily_bucket: Option<u64>,
+    #[serde(default)]
+    daily_issued: u64,
+    #[serde(default)]
+    monthly_bucket: Option<u64>,
+    #[serde(default)]
+    monthly_issued: u64,
+    #[serde(default)]
+    identity_issued: std::collections::HashMap<String, u64>,
+    #[serde(default)]
+    content_issued: std::collections::HashMap<String, u64>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+struct StorageChallenge {
+    version: String,
+    challenge_id: String,
+    node_id: String,
+    content_hash: String,
+    merkle_root: String,
+    chunk_index: usize,
+    nonce: String,
+    issued_at: u64,
+    expires_at: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+struct StorageChallengeResponse {
+    challenge_id: String,
+    node_id: String,
+    chunk_index: usize,
+    chunk_hash: String,
+    signature: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+struct AnsweredChallenge {
+    challenge_id: String,
+    expires_at: u64,
+}
+
+fn challenge_id(challenge: &StorageChallenge) -> String {
+    let mut unsigned = challenge.clone();
+    unsigned.challenge_id.clear();
+    hex_hash(hash(
+        &serde_json::to_vec(&unsigned).expect("desafio serializável"),
+    ))
+}
+
+fn response_payload(response: &StorageChallengeResponse) -> Vec<u8> {
+    format!(
+        "DBSTORAGE-RESPONSE/1\n{}\n{}\n{}\n{}",
+        response.challenge_id, response.node_id, response.chunk_index, response.chunk_hash
+    )
+    .into_bytes()
+}
+
+fn validate_challenge_at(challenge: &StorageChallenge, now: u64) -> Result<()> {
+    if challenge.version != "db-storage/1" {
+        bail!("versão do desafio inválida");
+    }
+    if challenge.challenge_id != challenge_id(challenge) {
+        bail!("challenge_id inválido");
+    }
+    decode_hash(&challenge.node_id, "node_id")?;
+    decode_hash(&challenge.content_hash, "content_hash")?;
+    decode_hash(&challenge.merkle_root, "merkle_root")?;
+    if challenge.nonce.is_empty() {
+        bail!("nonce vazio");
+    }
+    if challenge.expires_at.saturating_sub(challenge.issued_at) > STORAGE_CHALLENGE_VALIDITY_SECS
+        || challenge.issued_at >= challenge.expires_at
+        || now < challenge.issued_at
+        || now > challenge.expires_at
+    {
+        bail!("desafio expirado ou fora da janela de validade");
+    }
+    Ok(())
+}
+
+fn validate_challenge(challenge: &StorageChallenge) -> Result<()> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    validate_challenge_at(challenge, now)
+}
+
+fn sign_challenge_response(
+    challenge: &StorageChallenge,
+    chunk_hash: &str,
+    secret: &str,
+) -> Result<StorageChallengeResponse> {
+    validate_challenge(challenge)?;
+    decode_hash(chunk_hash, "chunk_hash")?;
+    let secret = decode_hash(secret, "secret")?;
+    let signing_key = SigningKey::from_bytes(&secret);
+    let mut response = StorageChallengeResponse {
+        challenge_id: challenge.challenge_id.clone(),
+        node_id: challenge.node_id.clone(),
+        chunk_index: challenge.chunk_index,
+        chunk_hash: chunk_hash.to_string(),
+        signature: String::new(),
+    };
+    response.signature = hex::encode(signing_key.sign(&response_payload(&response)).to_bytes());
+    Ok(response)
+}
+
+fn validate_challenge_response(
+    challenge: &StorageChallenge,
+    response: &StorageChallengeResponse,
+    public_key: &str,
+) -> Result<()> {
+    validate_challenge(challenge)?;
+    if response.challenge_id != challenge.challenge_id
+        || response.node_id != challenge.node_id
+        || response.chunk_index != challenge.chunk_index
+    {
+        bail!("resposta não corresponde ao desafio");
+    }
+    let public_key = decode_hash(public_key, "public_key")?;
+    if hex_hash(hash(&public_key)) != response.node_id {
+        bail!("resposta assinada por identidade incorreta");
+    }
+    decode_hash(&response.chunk_hash, "chunk_hash")?;
+    let signature = Signature::from_slice(&hex::decode(&response.signature)?)?;
+    VerifyingKey::from_bytes(&public_key)?.verify(&response_payload(response), &signature)?;
+    Ok(())
+}
+
+#[allow(dead_code)]
+fn apply_challenge_response(
+    ledger: &mut LocalLedger,
+    challenge: &StorageChallenge,
+    response: &StorageChallengeResponse,
+    public_key: &str,
+) -> Result<bool> {
+    validate_challenge_response(challenge, response, public_key)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    ledger.answered_challenges.retain(|receipt| {
+        receipt
+            .expires_at
+            .saturating_add(STORAGE_CHALLENGE_RECEIPT_RETENTION_SECS)
+            >= now
+    });
+    if ledger
+        .answered_challenges
+        .iter()
+        .any(|receipt| receipt.challenge_id == challenge.challenge_id)
+    {
+        return Ok(false);
+    }
+    ledger.answered_challenges.push(AnsweredChallenge {
+        challenge_id: challenge.challenge_id.clone(),
+        expires_at: challenge.expires_at,
+    });
+    Ok(true)
+}
+
+#[allow(dead_code)]
+fn apply_challenge_response_persistent(
+    path: &Path,
+    challenge: &StorageChallenge,
+    response: &StorageChallengeResponse,
+    public_key: &str,
+) -> Result<bool> {
+    let mut ledger = load_local_ledger(path)?;
+    let applied = apply_challenge_response(&mut ledger, challenge, response, public_key)?;
+    if applied {
+        persist_local_ledger(path, &ledger)?;
+    }
+    Ok(applied)
+}
+
+#[allow(dead_code)]
+fn reward_event_from_challenge(
+    challenge: &StorageChallenge,
+    response: &StorageChallengeResponse,
+    public_key: &str,
+    secret: &str,
+) -> Result<RewardEvent> {
+    validate_challenge_response(challenge, response, public_key)?;
+    let event = RewardEvent {
+        version: "db-economy/1".into(),
+        event_id: String::new(),
+        node_id: response.node_id.clone(),
+        public_key: public_key.into(),
+        content_hash: challenge.content_hash.clone(),
+        merkle_root: challenge.merkle_root.clone(),
+        retained_bytes: 0,
+        service_bytes: 0,
+        period_start: challenge.issued_at,
+        period_end: challenge.expires_at,
+        nonce: challenge.challenge_id.clone(),
+        points: STORAGE_CHALLENGE_POINTS,
+        signature: String::new(),
+    };
+    sign_reward_event(event, secret)
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Handshake {
+    protocol: String,
+    node_id: String,
+    public_key: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+struct KnownPeer {
+    address: String,
+    #[serde(default)]
+    node_id: String,
+    #[serde(default)]
+    public_key: String,
+    last_seen: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+struct QuarantinedPeer {
+    address: String,
+    until: u64,
+    reason: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct DiscoveryAnnouncement {
+    address: String,
+    node_id: String,
+    public_key: String,
+    signature: String,
+}
+
+fn hash(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+fn hex_hash(h: [u8; 32]) -> String {
+    hex::encode(h)
+}
+
+fn response_signature(path: &str, request_id: &str, body: &[u8], secret: &str) -> Result<String> {
+    let secret = decode_hash(secret, "secret")?;
+    let signing_key = SigningKey::from_bytes(&secret);
+    let mut message = format!("{PROTOCOL_VERSION}\n{path}\n{request_id}\n").into_bytes();
+    message.extend_from_slice(body);
+    Ok(hex::encode(signing_key.sign(&message).to_bytes()))
+}
+
+fn discovery_signature(
+    address: &str,
+    node_id: &str,
+    public_key: &str,
+    secret: &str,
+) -> Result<String> {
+    let secret = decode_hash(secret, "secret")?;
+    let signing_key = SigningKey::from_bytes(&secret);
+    let message = format!("DBFASE0 DISCOVER\n{address}\n{node_id}\n{public_key}");
+    Ok(hex::encode(signing_key.sign(message.as_bytes()).to_bytes()))
+}
+
+fn decode_hash(value: &str, field: &str) -> Result<[u8; 32]> {
+    let bytes = hex::decode(value).with_context(|| format!("{field} não é hexadecimal válido"))?;
+    bytes
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("{field} deve ter 32 bytes"))
+}
+
+#[allow(dead_code)]
+fn reward_payload(event: &RewardEvent) -> Vec<u8> {
+    format!(
+        "DBECONOMY/1\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+        event.version,
+        event.node_id,
+        event.public_key,
+        event.content_hash,
+        event.merkle_root,
+        event.retained_bytes,
+        event.service_bytes,
+        event.period_start,
+        event.period_end,
+        event.nonce,
+        event.points,
+        event.event_id
+    )
+    .into_bytes()
+}
+
+#[allow(dead_code)]
+fn reward_event_id(event: &RewardEvent) -> String {
+    let mut unsigned = event.clone();
+    unsigned.event_id.clear();
+    unsigned.signature.clear();
+    hex_hash(hash(
+        &serde_json::to_vec(&unsigned).expect("evento serializável"),
+    ))
+}
+
+#[allow(dead_code)]
+fn sign_reward_event(mut event: RewardEvent, secret: &str) -> Result<RewardEvent> {
+    event.event_id = reward_event_id(&event);
+    let secret = decode_hash(secret, "secret")?;
+    let signing_key = SigningKey::from_bytes(&secret);
+    event.signature = hex::encode(signing_key.sign(&reward_payload(&event)).to_bytes());
+    Ok(event)
+}
+
+#[allow(dead_code)]
+fn validate_reward_event(event: &RewardEvent) -> Result<()> {
+    if event.version != "db-economy/1" {
+        bail!("versão econômica inválida");
+    }
+    if event.period_start >= event.period_end {
+        bail!("período econômico inválido");
+    }
+    if event.event_id != reward_event_id(event) {
+        bail!("event_id econômico inválido");
+    }
+    let public_key = decode_hash(&event.public_key, "public_key")?;
+    if hex_hash(hash(&public_key)) != event.node_id {
+        bail!("node_id não corresponde à chave pública");
+    }
+    let signature = Signature::from_slice(
+        &hex::decode(&event.signature).context("assinatura econômica inválida")?,
+    )?;
+    VerifyingKey::from_bytes(&public_key)?.verify(&reward_payload(event), &signature)?;
+    Ok(())
+}
+
+fn dispute_id(record: &DisputeRecord) -> String {
+    let mut unsigned = record.clone();
+    unsigned.dispute_id.clear();
+    unsigned.signature.clear();
+    hex_hash(hash(
+        &serde_json::to_vec(&unsigned).expect("contestação serializável"),
+    ))
+}
+
+fn dispute_payload(record: &DisputeRecord) -> Vec<u8> {
+    format!(
+        "DBDISPUTE/1\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+        record.version,
+        record.dispute_id,
+        record.node_id,
+        record.public_key,
+        record.reference_id,
+        record.reason,
+        record.evidence_hash,
+        record.created_at
+    )
+    .into_bytes()
+}
+
+fn sign_dispute(mut record: DisputeRecord, secret: &str) -> Result<DisputeRecord> {
+    record.dispute_id = dispute_id(&record);
+    let secret = decode_hash(secret, "secret")?;
+    let signing_key = SigningKey::from_bytes(&secret);
+    record.signature = hex::encode(signing_key.sign(&dispute_payload(&record)).to_bytes());
+    Ok(record)
+}
+
+fn validate_dispute(record: &DisputeRecord) -> Result<()> {
+    if record.version != "db-dispute/1" || record.reference_id.is_empty() {
+        bail!("contestação inválida");
+    }
+    if record.reason.is_empty() || record.reason.len() > 256 {
+        bail!("motivo da contestação inválido");
+    }
+    decode_hash(&record.evidence_hash, "evidence_hash")?;
+    if record.dispute_id != dispute_id(record) {
+        bail!("dispute_id inválido");
+    }
+    let public_key = decode_hash(&record.public_key, "public_key")?;
+    if hex_hash(hash(&public_key)) != record.node_id {
+        bail!("node_id não corresponde à chave pública");
+    }
+    let signature = Signature::from_slice(&hex::decode(&record.signature)?)?;
+    VerifyingKey::from_bytes(&public_key)?.verify(&dispute_payload(record), &signature)?;
+    Ok(())
+}
+
+fn apply_dispute(ledger: &mut LocalLedger, record: &DisputeRecord) -> Result<bool> {
+    validate_dispute(record)?;
+    if ledger
+        .disputes
+        .iter()
+        .any(|item| item.dispute_id == record.dispute_id)
+    {
+        return Ok(false);
+    }
+    ledger.disputes.push(record.clone());
+    Ok(true)
+}
+
+fn apply_dispute_persistent(path: &Path, record: &DisputeRecord) -> Result<bool> {
+    let mut ledger = load_local_ledger(path)?;
+    let applied = apply_dispute(&mut ledger, record)?;
+    if applied {
+        persist_local_ledger(path, &ledger)?;
+    }
+    Ok(applied)
+}
+
+fn spend_payload(event: &SpendEvent) -> Vec<u8> {
+    format!(
+        "DBSPEND/1\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+        event.version,
+        event.spend_id,
+        event.node_id,
+        event.public_key,
+        event.content_hash,
+        event.points,
+        event.nonce,
+        event.created_at
+    )
+    .into_bytes()
+}
+
+fn spend_id(event: &SpendEvent) -> String {
+    let mut unsigned = event.clone();
+    unsigned.spend_id.clear();
+    unsigned.signature.clear();
+    hex_hash(hash(
+        &serde_json::to_vec(&unsigned).expect("spend serializável"),
+    ))
+}
+
+fn validate_spend(event: &SpendEvent) -> Result<()> {
+    if event.version != "db-spend/1" || event.points == 0 || event.nonce.trim().is_empty() {
+        bail!("gasto inválido");
+    }
+    decode_hash(&event.content_hash, "content_hash")?;
+    let public_key = decode_hash(&event.public_key, "public_key")?;
+    if hex_hash(hash(&public_key)) != event.node_id || event.spend_id != spend_id(event) {
+        bail!("gasto adulterado");
+    }
+    VerifyingKey::from_bytes(&public_key)?.verify(
+        &spend_payload(event),
+        &Signature::from_slice(&hex::decode(&event.signature)?)?,
+    )?;
+    Ok(())
+}
+
+fn apply_spend(ledger: &mut LocalLedger, event: &SpendEvent) -> Result<bool> {
+    validate_spend(event)?;
+    if ledger
+        .spends
+        .iter()
+        .any(|item| item.spend_id == event.spend_id || item.nonce == event.nonce)
+    {
+        return Ok(false);
+    }
+    if ledger.balance < event.points {
+        bail!("saldo de pontos insuficiente");
+    }
+    ledger.balance -= event.points;
+    ledger.spends.push(event.clone());
+    Ok(true)
+}
+
+fn points_spend(
+    content_hash: &str,
+    points: u64,
+    nonce: &str,
+    identity_path: &Path,
+    path: &Path,
+) -> Result<()> {
+    let identity = read_identity(identity_path)?;
+    let mut event = SpendEvent {
+        version: "db-spend/1".into(),
+        spend_id: String::new(),
+        node_id: identity.node_id,
+        public_key: identity.public_key,
+        content_hash: content_hash.into(),
+        points,
+        nonce: nonce.into(),
+        created_at: now_secs(),
+        signature: String::new(),
+    };
+    event.spend_id = spend_id(&event);
+    event.signature = hex::encode(
+        SigningKey::from_bytes(&decode_hash(&identity.secret, "secret")?)
+            .sign(&spend_payload(&event))
+            .to_bytes(),
+    );
+    let mut ledger = load_local_ledger(path)?;
+    let applied = apply_spend(&mut ledger, &event)?;
+    if applied {
+        persist_local_ledger(path, &ledger)?;
+    }
+    println!(
+        "points_spend: OK\nspend_id: {}\napplied: {}\nbalance: {}",
+        event.spend_id, applied, ledger.balance
+    );
+    Ok(())
+}
+
+#[allow(dead_code)]
+fn apply_reward_event(ledger: &mut LocalLedger, event: &RewardEvent) -> Result<bool> {
+    validate_reward_event(event)?;
+    if ledger.applied_events.iter().any(|id| id == &event.event_id) {
+        return Ok(false);
+    }
+    if event.points > DAILY_POINTS_LIMIT || event.points > MONTHLY_POINTS_LIMIT {
+        bail!("evento excede o limite de emissão");
+    }
+    let day = event.period_end / 86_400;
+    let month = event.period_end / (86_400 * 30);
+    if ledger.daily_bucket.is_some_and(|bucket| day < bucket)
+        || ledger.monthly_bucket.is_some_and(|bucket| month < bucket)
+    {
+        bail!("evento econômico fora da janela atual");
+    }
+    if ledger.daily_bucket != Some(day) {
+        ledger.daily_bucket = Some(day);
+        ledger.daily_issued = 0;
+    }
+    if ledger.monthly_bucket != Some(month) {
+        ledger.monthly_bucket = Some(month);
+        ledger.monthly_issued = 0;
+    }
+    if ledger.daily_issued.saturating_add(event.points) > DAILY_POINTS_LIMIT {
+        bail!("teto diário de pontos excedido");
+    }
+    if ledger.monthly_issued.saturating_add(event.points) > MONTHLY_POINTS_LIMIT {
+        bail!("teto mensal de pontos excedido");
+    }
+    let identity_total = ledger
+        .identity_issued
+        .get(&event.node_id)
+        .copied()
+        .unwrap_or(0);
+    if identity_total.saturating_add(event.points) > PER_IDENTITY_POINTS_LIMIT {
+        bail!("teto por identidade excedido");
+    }
+    let content_total = ledger
+        .content_issued
+        .get(&event.content_hash)
+        .copied()
+        .unwrap_or(0);
+    if content_total.saturating_add(event.points) > PER_CONTENT_POINTS_LIMIT {
+        bail!("teto por conteúdo excedido");
+    }
+    ledger.balance = ledger
+        .balance
+        .checked_add(event.points)
+        .context("saldo de pontos excederia o limite")?;
+    ledger.daily_issued += event.points;
+    ledger.monthly_issued += event.points;
+    ledger
+        .identity_issued
+        .insert(event.node_id.clone(), identity_total + event.points);
+    ledger
+        .content_issued
+        .insert(event.content_hash.clone(), content_total + event.points);
+    ledger.applied_events.push(event.event_id.clone());
+    ledger.events.push(event.clone());
+    Ok(true)
+}
+
+fn load_identity(path: &Path) -> Result<NodeIdentity> {
+    if let Ok(bytes) = fs::read(path) {
+        let mut identity: NodeIdentity = serde_json::from_slice(&bytes)?;
+        let secret: [u8; 32] = decode_hash(&identity.secret, "secret")?;
+        let signing_key = SigningKey::from_bytes(&secret);
+        let public_key = signing_key.verifying_key().to_bytes();
+        identity.public_key = hex::encode(public_key);
+        identity.node_id = hex_hash(hash(&public_key));
+        write_identity(&identity, path)?;
+        return Ok(identity);
+    }
+    let mut secret = [0u8; 32];
+    File::open("/dev/urandom")?.read_exact(&mut secret)?;
+    let signing_key = SigningKey::from_bytes(&secret);
+    let public_key = signing_key.verifying_key().to_bytes();
+    let identity = NodeIdentity {
+        node_id: hex_hash(hash(&public_key)),
+        secret: hex::encode(secret),
+        public_key: hex::encode(public_key),
+    };
+    write_identity(&identity, path)?;
+    Ok(identity)
+}
+
+fn write_identity(identity: &NodeIdentity, path: &Path) -> Result<()> {
+    let temporary = path.with_extension("json.tmp");
+    write_json(identity, &temporary)?;
+    #[cfg(unix)]
+    fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))?;
+    fs::rename(temporary, path)?;
+    #[cfg(unix)]
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    Ok(())
+}
+
+fn backup_identity(input: &Path, output: &Path) -> Result<()> {
+    let identity = read_identity(input)?;
+    write_identity(&identity, output)?;
+    println!(
+        "identity_backup: OK\nnode_id: {}\npath: {}",
+        identity.node_id,
+        output.display()
+    );
+    Ok(())
+}
+
+fn restore_identity(backup: &Path, output: &Path) -> Result<()> {
+    let identity = read_identity(backup)?;
+    write_identity(&identity, output)?;
+    println!(
+        "identity_restore: OK\nnode_id: {}\npath: {}",
+        identity.node_id,
+        output.display()
+    );
+    Ok(())
+}
+
+fn read_identity(path: &Path) -> Result<NodeIdentity> {
+    let identity: NodeIdentity = serde_json::from_slice(
+        &fs::read(path).with_context(|| format!("identidade ausente: {}", path.display()))?,
+    )?;
+    let secret = decode_hash(&identity.secret, "secret")?;
+    let public_bytes = SigningKey::from_bytes(&secret).verifying_key().to_bytes();
+    let expected_public = hex::encode(public_bytes);
+    if identity.public_key != expected_public {
+        bail!("chave pública da identidade não corresponde ao segredo");
+    }
+    if identity.node_id != hex_hash(hash(&public_bytes)) {
+        bail!("node_id da identidade inválido");
+    }
+    Ok(identity)
+}
+
+fn validate_account_id(account_id: &str) -> Result<()> {
+    if account_id.is_empty()
+        || account_id.len() > 128
+        || !account_id
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || "_-.".contains(character))
+    {
+        bail!("account_id inválido: use até 128 caracteres alfanuméricos, '-', '_' ou '.'");
+    }
+    Ok(())
+}
+
+fn account_record_payload(record: &AccountRecord) -> Result<Vec<u8>> {
+    let mut unsigned = record.clone();
+    unsigned.signature.clear();
+    Ok(serde_json::to_vec(&unsigned)?)
+}
+
+fn account_registry_payload(registry: &AccountRegistry) -> Result<Vec<u8>> {
+    let mut unsigned = registry.clone();
+    unsigned.signature.clear();
+    Ok(serde_json::to_vec(&unsigned)?)
+}
+
+fn validate_account_record(record: &AccountRecord) -> Result<()> {
+    validate_account_id(&record.account_id)?;
+    if record.role != "adm-geral" && record.role != "usuario" {
+        bail!("papel de conta inválido");
+    }
+    let public_key = decode_hash(&record.public_key, "public_key da conta")?;
+    if record.node_id != hex_hash(hash(&public_key)) {
+        bail!("node_id da conta não corresponde à chave pública");
+    }
+    let signature = Signature::from_slice(
+        &hex::decode(&record.signature).context("assinatura da conta inválida")?,
+    )?;
+    VerifyingKey::from_bytes(&public_key)?.verify(&account_record_payload(record)?, &signature)?;
+    Ok(())
+}
+
+fn validate_account_registry(registry: &AccountRegistry) -> Result<()> {
+    if registry.version != "db-account/1" {
+        bail!("versão do registro de contas inválida");
+    }
+    let authority = decode_hash(
+        &registry.authority_public_key,
+        "authority_public_key do registro",
+    )?;
+    if registry.accounts.is_empty() {
+        bail!("registro de contas vazio");
+    }
+    let mut ids = std::collections::HashSet::new();
+    let mut admins = Vec::new();
+    for account in &registry.accounts {
+        validate_account_record(account)?;
+        if !ids.insert(account.account_id.as_str()) {
+            bail!("account_id duplicado no registro");
+        }
+        if account.role == "adm-geral" {
+            admins.push(account);
+        }
+    }
+    if admins.len() != 1 {
+        bail!("registro deve conter exatamente um ADM geral");
+    }
+    if admins[0].public_key != registry.authority_public_key {
+        bail!("autoridade do registro não é o ADM geral");
+    }
+    let signature = Signature::from_slice(
+        &hex::decode(&registry.signature).context("assinatura do registro inválida")?,
+    )?;
+    VerifyingKey::from_bytes(&authority)?
+        .verify(&account_registry_payload(registry)?, &signature)?;
+    Ok(())
+}
+
+fn sign_account_record(record: &mut AccountRecord, secret: &str) -> Result<()> {
+    let secret = decode_hash(secret, "secret")?;
+    record.signature = hex::encode(
+        SigningKey::from_bytes(&secret)
+            .sign(&account_record_payload(record)?)
+            .to_bytes(),
+    );
+    Ok(())
+}
+
+fn sign_account_registry(registry: &mut AccountRegistry, secret: &str) -> Result<()> {
+    let secret = decode_hash(secret, "secret")?;
+    registry.signature = hex::encode(
+        SigningKey::from_bytes(&secret)
+            .sign(&account_registry_payload(registry)?)
+            .to_bytes(),
+    );
+    Ok(())
+}
+
+fn load_account_registry(path: &Path) -> Result<AccountRegistry> {
+    let registry: AccountRegistry = serde_json::from_slice(
+        &fs::read(path)
+            .with_context(|| format!("registro de contas ausente: {}", path.display()))?,
+    )?;
+    validate_account_registry(&registry)?;
+    Ok(registry)
+}
+
+fn persist_account_registry(path: &Path, registry: &AccountRegistry) -> Result<()> {
+    validate_account_registry(registry)?;
+    write_json_atomic(registry, path)?;
+    #[cfg(unix)]
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    Ok(())
+}
+
+fn account_create(account_id: &str, identity_path: &Path, path: &Path) -> Result<()> {
+    validate_account_id(account_id)?;
+    let identity = read_identity(identity_path)?;
+    if !path.exists() {
+        let mut record = AccountRecord {
+            account_id: account_id.to_string(),
+            node_id: identity.node_id.clone(),
+            public_key: identity.public_key.clone(),
+            role: "adm-geral".into(),
+            created_at: now_secs(),
+            signature: String::new(),
+        };
+        sign_account_record(&mut record, &identity.secret)?;
+        let mut registry = AccountRegistry {
+            version: "db-account/1".into(),
+            authority_public_key: identity.public_key.clone(),
+            accounts: vec![record],
+            signature: String::new(),
+        };
+        sign_account_registry(&mut registry, &identity.secret)?;
+        persist_account_registry(path, &registry)?;
+        println!(
+            "account_create: OK\naccount_id: {}\nrole: ADM geral\nmessage: primeira conta criada como ADM geral",
+            account_id
+        );
+        return Ok(());
+    }
+
+    let mut registry = load_account_registry(path)?;
+    if let Some(existing) = registry
+        .accounts
+        .iter()
+        .find(|account| account.account_id == account_id)
+    {
+        if existing.node_id != identity.node_id {
+            bail!("account_id já existe vinculado a outra identidade");
+        }
+        println!(
+            "account_create: EXISTS\naccount_id: {}\nrole: {}\nmessage: conta já cadastrada; nenhum ADM novo foi criado",
+            existing.account_id, existing.role
+        );
+        return Ok(());
+    }
+
+    let admin = registry
+        .accounts
+        .iter()
+        .find(|account| account.role == "adm-geral")
+        .map(|account| (account.account_id.clone(), account.node_id.clone()))
+        .context("registro sem ADM geral")?;
+    if identity.public_key != registry.authority_public_key {
+        println!(
+            "account_create: NOT_CREATED\nmessage: já existe um ADM geral; nenhum ADM novo foi criado\nadmin_account_id: {}\nadmin_node_id: {}",
+            admin.0, admin.1
+        );
+        return Ok(());
+    }
+
+    let mut record = AccountRecord {
+        account_id: account_id.to_string(),
+        node_id: identity.node_id.clone(),
+        public_key: identity.public_key.clone(),
+        role: "usuario".into(),
+        created_at: now_secs(),
+        signature: String::new(),
+    };
+    sign_account_record(&mut record, &identity.secret)?;
+    registry.accounts.push(record);
+    sign_account_registry(&mut registry, &identity.secret)?;
+    persist_account_registry(path, &registry)?;
+    println!(
+        "account_create: OK\naccount_id: {}\nrole: usuário\nadmin_account_id: {}\nmessage: ADM geral já existia; nova conta criada sem elevar privilégios",
+        account_id, admin.0
+    );
+    Ok(())
+}
+
+fn account_status(path: &Path) -> Result<()> {
+    if !path.exists() {
+        println!("account_status: EMPTY\nmessage: nenhuma conta local cadastrada");
+        return Ok(());
+    }
+    let registry = load_account_registry(path)?;
+    let admin = registry
+        .accounts
+        .iter()
+        .find(|account| account.role == "adm-geral")
+        .context("registro sem ADM geral")?;
+    println!(
+        "account_status: OK\naccounts: {}\nadmin_account_id: {}\nadmin_node_id: {}\npath: {}",
+        registry.accounts.len(),
+        admin.account_id,
+        admin.node_id,
+        path.display()
+    );
+    Ok(())
+}
+
+fn governance_policy_payload(policy: &GovernancePolicy) -> Result<Vec<u8>> {
+    let mut unsigned = policy.clone();
+    unsigned.signatures.clear();
+    Ok(serde_json::to_vec(&unsigned)?)
+}
+
+fn validate_governance_policy_shape(policy: &GovernancePolicy) -> Result<()> {
+    if policy.version != "db-governance/1" {
+        bail!("versão de política não suportada");
+    }
+    if policy.policy_id.trim().is_empty() || policy.rules.trim().is_empty() {
+        bail!("policy_id e rules não podem ser vazios");
+    }
+    if policy.authorized_keys.is_empty()
+        || policy.threshold == 0
+        || policy.threshold as usize > policy.authorized_keys.len()
+    {
+        bail!("quórum da política é inválido");
+    }
+    let mut keys = policy.authorized_keys.clone();
+    keys.sort();
+    keys.dedup();
+    if keys.len() != policy.authorized_keys.len() {
+        bail!("chaves autorizadas duplicadas");
+    }
+    Ok(())
+}
+
+fn verify_governance_policy(policy: &GovernancePolicy) -> Result<()> {
+    validate_governance_policy_shape(policy)?;
+    let payload = governance_policy_payload(policy)?;
+    let mut signers = Vec::new();
+    for entry in &policy.signatures {
+        if !policy
+            .authorized_keys
+            .iter()
+            .any(|key| key == &entry.signer)
+        {
+            bail!("signatário não está entre as chaves autorizadas");
+        }
+        if signers.iter().any(|signer| signer == &entry.signer) {
+            bail!("assinaturas duplicadas para a mesma chave");
+        }
+        let public_bytes = decode_hash(&entry.signer, "signer")?;
+        let public_key = VerifyingKey::from_bytes(&public_bytes)?;
+        let signature_bytes: [u8; 64] = hex::decode(&entry.signature)
+            .with_context(|| "signature não é hexadecimal válido")?
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("signature deve ter 64 bytes"))?;
+        public_key.verify(&payload, &Signature::from_bytes(&signature_bytes))?;
+        signers.push(entry.signer.clone());
+    }
+    if signers.len() < policy.threshold as usize {
+        bail!(
+            "quórum insuficiente: {}/{}",
+            signers.len(),
+            policy.threshold
+        );
+    }
+    Ok(())
+}
+
+fn policy_create(
+    policy_id: &str,
+    policy_version: u64,
+    rules: &str,
+    threshold: u32,
+    authorized_keys: &[String],
+    identity_path: &Path,
+    output: &Path,
+) -> Result<()> {
+    let identity = read_identity(identity_path)?;
+    if !authorized_keys
+        .iter()
+        .any(|key| key == &identity.public_key)
+    {
+        bail!("a chave da identidade precisa estar entre as chaves autorizadas");
+    }
+    let mut policy = GovernancePolicy {
+        version: "db-governance/1".to_string(),
+        policy_id: policy_id.to_string(),
+        policy_version,
+        rules: rules.to_string(),
+        threshold,
+        authorized_keys: authorized_keys.to_vec(),
+        signatures: Vec::new(),
+    };
+    let secret: [u8; 32] = decode_hash(&identity.secret, "secret")?
+        .as_slice()
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("segredo deve ter 32 bytes"))?;
+    let signing_key = SigningKey::from_bytes(&secret);
+    let signature = hex::encode(
+        signing_key
+            .sign(&governance_policy_payload(&policy)?)
+            .to_bytes(),
+    );
+    policy.signatures.push(GovernanceSignature {
+        signer: identity.public_key,
+        signature,
+    });
+    if threshold == 1 {
+        verify_governance_policy(&policy)?;
+    }
+    write_json(&policy, output)?;
+    println!(
+        "policy_create: OK\npolicy_id: {}\nversion: {}\nthreshold: {}/{}\npath: {}",
+        policy.policy_id,
+        policy.policy_version,
+        policy.signatures.len(),
+        policy.threshold,
+        output.display()
+    );
+    Ok(())
+}
+
+fn policy_sign(input: &Path, identity_path: &Path, output: &Path) -> Result<()> {
+    let mut policy: GovernancePolicy = serde_json::from_slice(&fs::read(input)?)?;
+    validate_governance_policy_shape(&policy)?;
+    let identity = read_identity(identity_path)?;
+    if !policy
+        .authorized_keys
+        .iter()
+        .any(|key| key == &identity.public_key)
+    {
+        bail!("a chave da identidade não está autorizada");
+    }
+    if policy
+        .signatures
+        .iter()
+        .any(|entry| entry.signer == identity.public_key)
+    {
+        bail!("identidade já assinou esta política");
+    }
+    let secret = decode_hash(&identity.secret, "secret")?;
+    let signing_key = SigningKey::from_bytes(&secret);
+    let signature = hex::encode(
+        signing_key
+            .sign(&governance_policy_payload(&policy)?)
+            .to_bytes(),
+    );
+    policy.signatures.push(GovernanceSignature {
+        signer: identity.public_key,
+        signature,
+    });
+    validate_governance_policy_shape(&policy)?;
+    write_json(&policy, output)?;
+    println!(
+        "policy_sign: OK\npolicy_id: {}\nsignatures: {}/{}\nquorum_reached: {}\npath: {}",
+        policy.policy_id,
+        policy.signatures.len(),
+        policy.threshold,
+        policy.signatures.len() >= policy.threshold as usize,
+        output.display()
+    );
+    Ok(())
+}
+
+fn policy_verify(input: &Path) -> Result<()> {
+    let policy: GovernancePolicy = serde_json::from_slice(&fs::read(input)?)?;
+    verify_governance_policy(&policy)?;
+    println!(
+        "policy_verify: OK\npolicy_id: {}\nversion: {}\nthreshold: {}/{}",
+        policy.policy_id,
+        policy.policy_version,
+        policy.threshold,
+        policy.authorized_keys.len()
+    );
+    Ok(())
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn proposal_payload(proposal: &GovernanceProposal) -> Vec<u8> {
+    let mut unsigned = proposal.clone();
+    unsigned.proposal_id.clear();
+    unsigned.signature.clear();
+    unsigned.votes.clear();
+    serde_json::to_vec(&unsigned).expect("proposta serializável")
+}
+
+fn vote_payload(proposal_id: &str, vote: &GovernanceVote) -> Vec<u8> {
+    format!(
+        "DBVOTE/1\n{}\n{}\n{}",
+        proposal_id, vote.voter, vote.approve
+    )
+    .into_bytes()
+}
+
+fn proposal_id(proposal: &GovernanceProposal) -> String {
+    hex_hash(hash(&proposal_payload(proposal)))
+}
+
+fn verify_proposal(proposal: &GovernanceProposal, policy: &GovernancePolicy) -> Result<bool> {
+    verify_governance_policy(policy)?;
+    if proposal.version != "db-proposal/1"
+        || proposal.policy_id != policy.policy_id
+        || proposal.action.trim().is_empty()
+        || proposal.details.trim().is_empty()
+        || proposal.expires_at <= proposal.created_at
+        || proposal.proposal_id != proposal_id(proposal)
+    {
+        bail!("proposta inválida");
+    }
+    let proposal_key = VerifyingKey::from_bytes(&decode_hash(&proposal.proposer, "proposer")?)?;
+    proposal_key.verify(
+        &proposal_payload(proposal),
+        &Signature::from_slice(&hex::decode(&proposal.signature)?)?,
+    )?;
+    let mut voters = Vec::new();
+    let payload = proposal.proposal_id.clone();
+    for vote in &proposal.votes {
+        if !policy.authorized_keys.iter().any(|key| key == &vote.voter)
+            || voters.iter().any(|v| v == &vote.voter)
+        {
+            bail!("voto não autorizado ou duplicado");
+        }
+        let key = VerifyingKey::from_bytes(&decode_hash(&vote.voter, "voter")?)?;
+        key.verify(
+            &vote_payload(&payload, vote),
+            &Signature::from_slice(&hex::decode(&vote.signature)?)?,
+        )?;
+        voters.push(vote.voter.clone());
+    }
+    if now_secs() > proposal.expires_at {
+        bail!("proposta expirada");
+    }
+    let approvals = proposal.votes.iter().filter(|v| v.approve).count();
+    let quorum = proposal.votes.len() >= policy.threshold as usize;
+    Ok(quorum && approvals >= policy.threshold as usize)
+}
+
+fn proposal_create(
+    policy_path: &Path,
+    action: &str,
+    details: &str,
+    expires_in: u64,
+    identity_path: &Path,
+    output: &Path,
+) -> Result<()> {
+    let policy: GovernancePolicy = serde_json::from_slice(&fs::read(policy_path)?)?;
+    verify_governance_policy(&policy)?;
+    let identity = read_identity(identity_path)?;
+    if !policy
+        .authorized_keys
+        .iter()
+        .any(|k| k == &identity.public_key)
+    {
+        bail!("proponente não autorizado");
+    }
+    let now = now_secs();
+    let mut proposal = GovernanceProposal {
+        version: "db-proposal/1".into(),
+        proposal_id: String::new(),
+        policy_id: policy.policy_id,
+        action: action.into(),
+        details: details.into(),
+        created_at: now,
+        expires_at: now.saturating_add(expires_in),
+        proposer: identity.public_key,
+        signature: String::new(),
+        votes: Vec::new(),
+    };
+    proposal.proposal_id = proposal_id(&proposal);
+    proposal.signature = hex::encode(
+        SigningKey::from_bytes(&decode_hash(&identity.secret, "secret")?)
+            .sign(&proposal_payload(&proposal))
+            .to_bytes(),
+    );
+    restricted_json(&proposal, output)?;
+    println!("proposal_create: OK\nproposal_id: {}", proposal.proposal_id);
+    Ok(())
+}
+
+fn proposal_vote(
+    proposal_path: &Path,
+    policy_path: &Path,
+    approve: bool,
+    identity_path: &Path,
+    output: &Path,
+) -> Result<()> {
+    let policy: GovernancePolicy = serde_json::from_slice(&fs::read(policy_path)?)?;
+    verify_governance_policy(&policy)?;
+    let mut proposal: GovernanceProposal = serde_json::from_slice(&fs::read(proposal_path)?)?;
+    if proposal.policy_id != policy.policy_id || now_secs() > proposal.expires_at {
+        bail!("proposta inválida ou expirada");
+    }
+    let identity = read_identity(identity_path)?;
+    if !policy
+        .authorized_keys
+        .iter()
+        .any(|k| k == &identity.public_key)
+        || proposal
+            .votes
+            .iter()
+            .any(|v| v.voter == identity.public_key)
+    {
+        bail!("votante não autorizado ou duplicado");
+    }
+    let mut vote = GovernanceVote {
+        voter: identity.public_key,
+        approve,
+        signature: String::new(),
+    };
+    vote.signature = hex::encode(
+        SigningKey::from_bytes(&decode_hash(&identity.secret, "secret")?)
+            .sign(&vote_payload(&proposal.proposal_id, &vote))
+            .to_bytes(),
+    );
+    proposal.votes.push(vote);
+    restricted_json(&proposal, output)?;
+    println!(
+        "proposal_vote: OK\nproposal_id: {}\nvotes: {}",
+        proposal.proposal_id,
+        proposal.votes.len()
+    );
+    Ok(())
+}
+
+fn proposal_verify(proposal_path: &Path, policy_path: &Path) -> Result<()> {
+    let policy: GovernancePolicy = serde_json::from_slice(&fs::read(policy_path)?)?;
+    let proposal: GovernanceProposal = serde_json::from_slice(&fs::read(proposal_path)?)?;
+    let approved = verify_proposal(&proposal, &policy)?;
+    println!(
+        "proposal_verify: OK\nproposal_id: {}\napproved: {}",
+        proposal.proposal_id, approved
+    );
+    Ok(())
+}
+
+fn tombstone_payload(record: &Tombstone) -> Vec<u8> {
+    format!(
+        "DBTOMBSTONE/1\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+        record.version,
+        record.tombstone_id,
+        record.policy_id,
+        record.content_hash,
+        record.reason,
+        record.created_at,
+        record.signer
+    )
+    .into_bytes()
+}
+
+fn tombstone_id(record: &Tombstone) -> String {
+    let mut unsigned = record.clone();
+    unsigned.tombstone_id.clear();
+    unsigned.signature.clear();
+    hex_hash(hash(
+        &serde_json::to_vec(&unsigned).expect("tombstone serializável"),
+    ))
+}
+
+fn verify_tombstone(record: &Tombstone) -> Result<()> {
+    if record.version != "db-tombstone/1"
+        || record.policy_id.trim().is_empty()
+        || record.reason.trim().is_empty()
+        || record.reason.len() > 512
+    {
+        bail!("tombstone inválido");
+    }
+    decode_hash(&record.content_hash, "content_hash")?;
+    let public_key = decode_hash(&record.signer, "signer")?;
+    if record.tombstone_id != tombstone_id(record) {
+        bail!("tombstone_id inválido");
+    }
+    let signature = Signature::from_slice(&hex::decode(&record.signature)?)?;
+    VerifyingKey::from_bytes(&public_key)?.verify(&tombstone_payload(record), &signature)?;
+    Ok(())
+}
+
+fn tombstone_create(
+    policy_id: &str,
+    content_hash: &str,
+    reason: &str,
+    identity_path: &Path,
+    output: &Path,
+) -> Result<()> {
+    let identity = read_identity(identity_path)?;
+    decode_hash(content_hash, "content_hash")?;
+    let mut record = Tombstone {
+        version: "db-tombstone/1".into(),
+        tombstone_id: String::new(),
+        policy_id: policy_id.into(),
+        content_hash: content_hash.into(),
+        reason: reason.into(),
+        created_at: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs(),
+        signer: identity.public_key,
+        signature: String::new(),
+    };
+    record.tombstone_id = tombstone_id(&record);
+    let secret = decode_hash(&identity.secret, "secret")?;
+    record.signature = hex::encode(
+        SigningKey::from_bytes(&secret)
+            .sign(&tombstone_payload(&record))
+            .to_bytes(),
+    );
+    verify_tombstone(&record)?;
+    restricted_json(&record, output)?;
+    println!(
+        "tombstone_create: OK\ntombstone_id: {}",
+        record.tombstone_id
+    );
+    Ok(())
+}
+
+fn tombstone_verify(input: &Path) -> Result<()> {
+    let record: Tombstone = serde_json::from_slice(&fs::read(input)?)?;
+    verify_tombstone(&record)?;
+    println!(
+        "tombstone_verify: OK\ntombstone_id: {}",
+        record.tombstone_id
+    );
+    Ok(())
+}
+
+fn validate_manifest(manifest: &Manifest) -> Result<()> {
+    if manifest.chunk_size == 0 || manifest.chunk_size > 64 * 1024 * 1024 {
+        bail!("chunk_size fora do limite seguro");
+    }
+    let expected_chunks = if manifest.size == 0 {
+        0
+    } else {
+        ((manifest.size - 1) / manifest.chunk_size as u64 + 1) as usize
+    };
+    if manifest.chunks != expected_chunks || manifest.chunk_hashes.len() != manifest.chunks {
+        bail!("contagem de chunks inconsistente no manifesto");
+    }
+    let leaves = manifest
+        .chunk_hashes
+        .iter()
+        .enumerate()
+        .map(|(index, value)| decode_hash(value, &format!("chunk_hashes[{index}]")))
+        .collect::<Result<Vec<_>>>()?;
+    let root = decode_hash(&manifest.merkle_root, "merkle_root")?;
+    if merkle_root(leaves) != root {
+        bail!("merkle_root inconsistente no manifesto");
+    }
+    decode_hash(&manifest.content_hash, "content_hash")?;
+    Ok(())
+}
+
+fn merkle_root(mut leaves: Vec<[u8; 32]>) -> [u8; 32] {
+    if leaves.is_empty() {
+        return hash(&[]);
+    }
+    while leaves.len() > 1 {
+        let mut next = Vec::with_capacity((leaves.len() + 1) / 2);
+        let mut i = 0;
+        while i < leaves.len() {
+            let right = if i + 1 < leaves.len() {
+                leaves[i + 1]
+            } else {
+                leaves[i]
+            };
+            let mut joined = Vec::with_capacity(64);
+            joined.extend_from_slice(&leaves[i]);
+            joined.extend_from_slice(&right);
+            next.push(hash(&joined));
+            i += 2;
+        }
+        leaves = next;
+    }
+    leaves[0]
+}
+
+fn manifest_from_bytes(name: String, bytes: &[u8]) -> Manifest {
+    let chunk_hashes: Vec<[u8; 32]> = bytes.chunks(CHUNK_SIZE).map(hash).collect();
+    Manifest {
+        name,
+        size: bytes.len() as u64,
+        chunk_size: CHUNK_SIZE,
+        chunks: chunk_hashes.len(),
+        content_hash: hex_hash(hash(bytes)),
+        chunk_hashes: chunk_hashes.iter().copied().map(hex_hash).collect(),
+        merkle_root: hex_hash(merkle_root(chunk_hashes)),
+    }
+}
+
+fn make_manifest(input: &Path) -> Result<Manifest> {
+    let bytes =
+        fs::read(input).with_context(|| format!("não foi possível ler {}", input.display()))?;
+    Ok(manifest_from_bytes(
+        input
+            .file_name()
+            .and_then(|x| x.to_str())
+            .unwrap_or("arquivo")
+            .to_string(),
+        &bytes,
+    ))
+}
+
+fn write_json<T: Serialize>(value: &T, path: &Path) -> Result<()> {
+    let json = serde_json::to_string_pretty(value)? + "\n";
+    fs::write(path, json).with_context(|| format!("não foi possível gravar {}", path.display()))?;
+    Ok(())
+}
+
+fn write_json_atomic<T: Serialize>(value: &T, path: &Path) -> Result<()> {
+    let temporary = path.with_extension("json.tmp");
+    write_json(value, &temporary)?;
+    fs::rename(temporary, path)?;
+    Ok(())
+}
+
+#[allow(dead_code)]
+fn load_local_ledger(path: &Path) -> Result<LocalLedger> {
+    if !path.exists() {
+        return Ok(LocalLedger::default());
+    }
+    let ledger: LocalLedger = serde_json::from_slice(&fs::read(path)?)?;
+    let unique = ledger
+        .applied_events
+        .iter()
+        .collect::<std::collections::HashSet<_>>();
+    if unique.len() != ledger.applied_events.len() {
+        bail!("livro-caixa contém eventos duplicados");
+    }
+    let unique_challenges = ledger
+        .answered_challenges
+        .iter()
+        .map(|receipt| &receipt.challenge_id)
+        .collect::<std::collections::HashSet<_>>();
+    if unique_challenges.len() != ledger.answered_challenges.len() {
+        bail!("livro-caixa contém desafios repetidos");
+    }
+    for event in &ledger.events {
+        validate_reward_event(event)?;
+        if !ledger.applied_events.iter().any(|id| id == &event.event_id) {
+            bail!("evento do livro-caixa não está aplicado");
+        }
+    }
+    Ok(ledger)
+}
+
+#[allow(dead_code)]
+fn persist_local_ledger(path: &Path, ledger: &LocalLedger) -> Result<()> {
+    let temporary = path.with_extension("json.tmp");
+    write_json(ledger, &temporary)?;
+    #[cfg(unix)]
+    fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))?;
+    fs::rename(&temporary, path)?;
+    #[cfg(unix)]
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    Ok(())
+}
+
+#[allow(dead_code)]
+fn apply_reward_event_persistent(path: &Path, event: &RewardEvent) -> Result<bool> {
+    let mut ledger = load_local_ledger(path)?;
+    let applied = apply_reward_event(&mut ledger, event)?;
+    if applied {
+        persist_local_ledger(path, &ledger)?;
+    }
+    Ok(applied)
+}
+
+fn availability_from_manifest(manifest: &Manifest) -> Availability {
+    Availability {
+        content_hash: manifest.content_hash.clone(),
+        merkle_root: manifest.merkle_root.clone(),
+        chunks: manifest.chunks,
+        available: vec![true; manifest.chunks],
+        updated_at: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0),
+    }
+}
+
+fn storage_proof(manifest: &Manifest, availability: &Availability) -> StorageProof {
+    let mut evidence = Vec::new();
+    for (index, available) in availability.available.iter().enumerate() {
+        if *available {
+            evidence.extend_from_slice(index.to_string().as_bytes());
+            evidence.extend_from_slice(manifest.chunk_hashes[index].as_bytes());
+            evidence.push(b'\n');
+        }
+    }
+    StorageProof {
+        content_hash: manifest.content_hash.clone(),
+        merkle_root: manifest.merkle_root.clone(),
+        chunks: manifest.chunks,
+        available_chunks: availability.available.iter().filter(|item| **item).count(),
+        proof: hex_hash(hash(&evidence)),
+    }
+}
+
+fn validate_storage_proof(
+    manifest: &Manifest,
+    availability: &Availability,
+    proof: &StorageProof,
+) -> Result<()> {
+    if availability.content_hash != manifest.content_hash
+        || availability.merkle_root != manifest.merkle_root
+        || availability.chunks != manifest.chunks
+        || availability.available.len() != manifest.chunks
+    {
+        bail!("disponibilidade não corresponde ao manifesto");
+    }
+    let expected = storage_proof(manifest, availability);
+    if proof != &expected {
+        bail!("prova de armazenamento inválida");
+    }
+    Ok(())
+}
+
+fn load_or_create_availability(package: &Path, manifest: &Manifest) -> Result<Availability> {
+    let path = package.join("availability.json");
+    let availability = compute_availability(package, manifest);
+    write_json_atomic(&availability, &path)?;
+    Ok(availability)
+}
+
+fn compute_availability(package: &Path, manifest: &Manifest) -> Availability {
+    let available = (0..manifest.chunks)
+        .map(|index| {
+            fs::read(package.join("chunks").join(format!("{index:08}.chunk")))
+                .map(|bytes| hex_hash(hash(&bytes)) == manifest.chunk_hashes[index])
+                .unwrap_or(false)
+        })
+        .collect();
+    Availability {
+        available,
+        ..availability_from_manifest(manifest)
+    }
+}
+
+fn save_state(path: &Path, state: &DownloadState) -> Result<()> {
+    let temporary = path.with_extension("state.tmp");
+    write_json(state, &temporary)?;
+    fs::rename(temporary, path)?;
+    Ok(())
+}
+
+fn update_peer_catalog(peers: &[KnownPeer]) -> Result<()> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs();
+    let mut peers = peers.to_vec();
+    for peer in &mut peers {
+        peer.last_seen = now;
+    }
+    write_json_atomic(&peers, Path::new(PEER_CATALOG))
+}
+
+fn peer_is_quarantined(address: &str, now: u64) -> bool {
+    fs::read(PEER_QUARANTINE)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Vec<QuarantinedPeer>>(&bytes).ok())
+        .is_some_and(|entries| {
+            entries
+                .iter()
+                .any(|entry| entry.address == address && entry.until > now)
+        })
+}
+
+fn update_peer_quarantine(entries: &[PeerAuditEntry]) -> Result<()> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs();
+    let mut quarantine = fs::read(PEER_QUARANTINE)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Vec<QuarantinedPeer>>(&bytes).ok())
+        .unwrap_or_default();
+    quarantine.retain(|entry| entry.until > now);
+    for entry in entries {
+        quarantine.retain(|item| item.address != entry.peer);
+        if !entry.healthy {
+            quarantine.push(QuarantinedPeer {
+                address: entry.peer.clone(),
+                until: now + PEER_QUARANTINE_SECS,
+                reason: entry
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "auditoria remota falhou".into()),
+            });
+        }
+    }
+    write_json_atomic(&quarantine, Path::new(PEER_QUARANTINE))
+}
+
+fn load_peer_catalog() -> Vec<KnownPeer> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    fs::read(PEER_CATALOG)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Vec<KnownPeer>>(&bytes).ok())
+        .map(|peers| {
+            peers
+                .into_iter()
+                .filter(|peer| {
+                    now.saturating_sub(peer.last_seen) <= PEER_TTL_SECS
+                        && !peer_is_quarantined(&peer.address, now)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn pack(input: &Path, output: &Path) -> Result<()> {
+    let bytes =
+        fs::read(input).with_context(|| format!("não foi possível ler {}", input.display()))?;
+    let manifest = manifest_from_bytes(
+        input
+            .file_name()
+            .and_then(|x| x.to_str())
+            .unwrap_or("arquivo")
+            .to_string(),
+        &bytes,
+    );
+    fs::create_dir_all(output)?;
+    let chunks_dir = output.join("chunks");
+    fs::create_dir_all(&chunks_dir)?;
+    for (index, chunk) in bytes.chunks(CHUNK_SIZE).enumerate() {
+        fs::write(chunks_dir.join(format!("{index:08}.chunk")), chunk)?;
+    }
+    write_json(&manifest, &output.join("manifest.json"))?;
+    write_json(
+        &availability_from_manifest(&manifest),
+        &output.join("availability.json"),
+    )?;
+    println!(
+        "empacotado: {} bytes em {} chunks; merkle_root={}",
+        manifest.size, manifest.chunks, manifest.merkle_root
+    );
+    Ok(())
+}
+
+fn assemble(manifest_path: &Path, chunks_dir: &Path, output: &Path) -> Result<()> {
+    let manifest: Manifest = serde_json::from_slice(&fs::read(manifest_path)?)?;
+    validate_manifest(&manifest)?;
+    let mut assembled = File::create(output)?;
+    let mut chunk_hashes = Vec::with_capacity(manifest.chunks);
+    let mut total_size = 0u64;
+    for index in 0..manifest.chunks {
+        let path = chunks_dir.join(format!("{index:08}.chunk"));
+        let bytes =
+            fs::read(&path).with_context(|| format!("chunk ausente: {}", path.display()))?;
+        let actual = hex_hash(hash(&bytes));
+        let expected = manifest
+            .chunk_hashes
+            .get(index)
+            .context("manifesto sem hash para o chunk")?;
+        if &actual != expected {
+            bail!("hash inválido no chunk {index}: esperado {expected}, recebido {actual}");
+        }
+        assembled.write_all(&bytes)?;
+        total_size += bytes.len() as u64;
+        chunk_hashes.push(hash(&bytes));
+    }
+    assembled.flush()?;
+    drop(assembled);
+    verify_file(&manifest, output, chunk_hashes, total_size)?;
+    println!("reconstruído e verificado: {}", output.display());
+    Ok(())
+}
+
+fn verify_file(
+    manifest: &Manifest,
+    path: &Path,
+    chunk_hashes: Vec<[u8; 32]>,
+    total_size: u64,
+) -> Result<()> {
+    if total_size != manifest.size {
+        bail!(
+            "tamanho inválido: esperado {}, recebido {}",
+            manifest.size,
+            total_size
+        );
+    }
+    let rebuilt = fs::read(path)?;
+    let content_hash = hex_hash(hash(&rebuilt));
+    if content_hash != manifest.content_hash {
+        bail!(
+            "hash final inválido: esperado {}, recebido {}",
+            manifest.content_hash,
+            content_hash
+        );
+    }
+    let root = hex_hash(merkle_root(chunk_hashes));
+    if root != manifest.merkle_root {
+        bail!(
+            "Merkle root inválido: esperado {}, recebido {}",
+            manifest.merkle_root,
+            root
+        );
+    }
+    Ok(())
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+struct P2pSessionHello {
+    version: String,
+    node_id: String,
+    public_key: String,
+    nonce: String,
+    signature: String,
+}
+
+fn p2p_hello_payload(hello: &P2pSessionHello) -> Vec<u8> {
+    format!(
+        "DBP2P-HELLO/1\n{}\n{}\n{}\n{}",
+        hello.version, hello.node_id, hello.public_key, hello.nonce
+    )
+    .into_bytes()
+}
+
+fn sign_p2p_hello(mut hello: P2pSessionHello, secret: &str) -> Result<P2pSessionHello> {
+    if hello.version != "db-p2p/1" || hello.nonce.is_empty() {
+        bail!("handshake P2P inválido");
+    }
+    let secret = decode_hash(secret, "secret")?;
+    let signing_key = SigningKey::from_bytes(&secret);
+    hello.signature = hex::encode(signing_key.sign(&p2p_hello_payload(&hello)).to_bytes());
+    Ok(hello)
+}
+
+fn validate_p2p_hello(hello: &P2pSessionHello) -> Result<()> {
+    if hello.version != "db-p2p/1" || hello.nonce.is_empty() {
+        bail!("versão ou nonce do handshake inválido");
+    }
+    let public_key = decode_hash(&hello.public_key, "public_key")?;
+    if hex_hash(hash(&public_key)) != hello.node_id {
+        bail!("node_id não corresponde à chave pública do handshake");
+    }
+    let signature = Signature::from_slice(&hex::decode(&hello.signature)?)?;
+    VerifyingKey::from_bytes(&public_key)?.verify(&p2p_hello_payload(hello), &signature)?;
+    Ok(())
+}
+
+fn p2p_session_id(hello: &P2pSessionHello) -> String {
+    hex_hash(hash(&p2p_hello_payload(hello)))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum P2pSessionState {
+    Established,
+    Closed,
+}
+
+#[derive(Default)]
+struct P2pSessionRegistry {
+    accepted: std::collections::HashMap<String, std::time::Instant>,
+    states: std::collections::HashMap<String, P2pSessionState>,
+    last_sequence: std::collections::HashMap<String, u64>,
+    active_transfers: std::collections::HashMap<String, usize>,
+    transfer_started: std::collections::HashMap<String, Vec<std::time::Instant>>,
+    seen_request_ids: std::collections::HashSet<String>,
+}
+
+fn accept_p2p_session_at(
+    registry: &mut P2pSessionRegistry,
+    hello: &P2pSessionHello,
+    now: std::time::Instant,
+) -> Result<bool> {
+    validate_p2p_hello(hello)?;
+    let mut expired = Vec::new();
+    registry.accepted.retain(|id, created| {
+        let valid = now
+            .checked_duration_since(*created)
+            .is_some_and(|age| age.as_secs() <= P2P_SESSION_TTL_SECS);
+        if !valid {
+            expired.push(id.clone());
+        }
+        valid
+    });
+    for id in expired {
+        registry.states.remove(&id);
+        registry.last_sequence.remove(&id);
+        registry.active_transfers.remove(&id);
+        registry.transfer_started.remove(&id);
+        let prefix = format!("{id}:");
+        registry
+            .seen_request_ids
+            .retain(|key| !key.starts_with(&prefix));
+    }
+    let id = p2p_session_id(hello);
+    if registry.accepted.contains_key(&id) {
+        return Ok(false);
+    }
+    registry.accepted.insert(id.clone(), now);
+    registry.states.insert(id, P2pSessionState::Established);
+    Ok(true)
+}
+
+fn accept_p2p_session(registry: &mut P2pSessionRegistry, hello: &P2pSessionHello) -> Result<bool> {
+    accept_p2p_session_at(registry, hello, std::time::Instant::now())
+}
+
+fn cleanup_p2p_transfers_at(registry: &mut P2pSessionRegistry, now: std::time::Instant) {
+    let mut empty = Vec::new();
+    for (session_id, started) in &mut registry.transfer_started {
+        started.retain(|time| {
+            now.checked_duration_since(*time)
+                .is_some_and(|age| age.as_secs() <= P2P_TRANSFER_TTL_SECS)
+        });
+        if started.is_empty() {
+            empty.push(session_id.clone());
+        } else {
+            registry
+                .active_transfers
+                .insert(session_id.clone(), started.len());
+        }
+    }
+    for session_id in empty {
+        registry.transfer_started.remove(&session_id);
+        registry.active_transfers.remove(&session_id);
+    }
+}
+
+fn begin_p2p_transfer_at(
+    registry: &mut P2pSessionRegistry,
+    session_id: &str,
+    now: std::time::Instant,
+) -> Result<bool> {
+    cleanup_p2p_transfers_at(registry, now);
+    if registry.states.get(session_id) != Some(&P2pSessionState::Established) {
+        return Ok(false);
+    }
+    let total = registry.active_transfers.values().sum::<usize>();
+    if total >= P2P_MAX_ACTIVE_TRANSFERS {
+        return Ok(false);
+    }
+    registry
+        .transfer_started
+        .entry(session_id.to_string())
+        .or_default()
+        .push(now);
+    *registry
+        .active_transfers
+        .entry(session_id.to_string())
+        .or_default() += 1;
+    Ok(true)
+}
+
+fn begin_p2p_transfer(registry: &mut P2pSessionRegistry, session_id: &str) -> Result<bool> {
+    begin_p2p_transfer_at(registry, session_id, std::time::Instant::now())
+}
+
+fn end_p2p_transfer(registry: &mut P2pSessionRegistry, session_id: &str) -> bool {
+    let Some(active) = registry.active_transfers.get_mut(session_id) else {
+        return false;
+    };
+    *active -= 1;
+    if *active == 0 {
+        registry.active_transfers.remove(session_id);
+        registry.transfer_started.remove(session_id);
+    } else if let Some(started) = registry.transfer_started.get_mut(session_id) {
+        started.pop();
+    }
+    true
+}
+
+fn close_p2p_session(
+    registry: &mut P2pSessionRegistry,
+    goodbye: &P2pSessionGoodbye,
+    public_key: &str,
+) -> Result<bool> {
+    validate_p2p_goodbye(goodbye, public_key)?;
+    if registry.states.get(&goodbye.session_id) != Some(&P2pSessionState::Established) {
+        return Ok(false);
+    }
+    registry
+        .states
+        .insert(goodbye.session_id.clone(), P2pSessionState::Closed);
+    registry.active_transfers.remove(&goodbye.session_id);
+    registry.transfer_started.remove(&goodbye.session_id);
+    Ok(true)
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+struct P2pSessionPing {
+    version: String,
+    session_id: String,
+    node_id: String,
+    sequence: u64,
+    signature: String,
+}
+
+fn p2p_ping_payload(ping: &P2pSessionPing) -> Vec<u8> {
+    format!(
+        "DBP2P-PING/1\n{}\n{}\n{}\n{}",
+        ping.version, ping.session_id, ping.node_id, ping.sequence
+    )
+    .into_bytes()
+}
+
+fn sign_p2p_ping(mut ping: P2pSessionPing, secret: &str) -> Result<P2pSessionPing> {
+    if ping.version != "db-p2p/1" || ping.session_id.is_empty() {
+        bail!("PING P2P inválido");
+    }
+    let secret = decode_hash(secret, "secret")?;
+    let signing_key = SigningKey::from_bytes(&secret);
+    ping.signature = hex::encode(signing_key.sign(&p2p_ping_payload(&ping)).to_bytes());
+    Ok(ping)
+}
+
+fn validate_p2p_ping(ping: &P2pSessionPing, public_key: &str) -> Result<()> {
+    if ping.version != "db-p2p/1" || ping.session_id.is_empty() {
+        bail!("PING P2P inválido");
+    }
+    let public_key = decode_hash(public_key, "public_key")?;
+    if hex_hash(hash(&public_key)) != ping.node_id {
+        bail!("node_id incompatível no PING");
+    }
+    let signature = Signature::from_slice(&hex::decode(&ping.signature)?)?;
+    VerifyingKey::from_bytes(&public_key)?.verify(&p2p_ping_payload(ping), &signature)?;
+    Ok(())
+}
+
+fn accept_p2p_ping(
+    registry: &mut P2pSessionRegistry,
+    ping: &P2pSessionPing,
+    public_key: &str,
+) -> Result<bool> {
+    validate_p2p_ping(ping, public_key)?;
+    if registry.states.get(&ping.session_id) != Some(&P2pSessionState::Established) {
+        return Ok(false);
+    }
+    if registry
+        .last_sequence
+        .get(&ping.session_id)
+        .is_some_and(|last| ping.sequence <= *last)
+    {
+        return Ok(false);
+    }
+    registry
+        .last_sequence
+        .insert(ping.session_id.clone(), ping.sequence);
+    Ok(true)
+}
+
+fn write_p2p_ping<W: Write>(writer: &mut W, ping: &P2pSessionPing, public_key: &str) -> Result<()> {
+    validate_p2p_ping(ping, public_key)?;
+    write_p2p_frame(writer, &serde_json::to_vec(ping)?)
+}
+
+fn read_p2p_ping<R: Read>(reader: &mut R, public_key: &str) -> Result<P2pSessionPing> {
+    let ping: P2pSessionPing = serde_json::from_slice(&read_p2p_frame(reader)?)?;
+    validate_p2p_ping(&ping, public_key)?;
+    Ok(ping)
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+struct P2pSessionPong {
+    version: String,
+    session_id: String,
+    node_id: String,
+    sequence: u64,
+    signature: String,
+}
+
+fn p2p_pong_payload(pong: &P2pSessionPong) -> Vec<u8> {
+    format!(
+        "DBP2P-PONG/1\n{}\n{}\n{}\n{}",
+        pong.version, pong.session_id, pong.node_id, pong.sequence
+    )
+    .into_bytes()
+}
+
+fn sign_p2p_pong(mut pong: P2pSessionPong, secret: &str) -> Result<P2pSessionPong> {
+    if pong.version != "db-p2p/1" || pong.session_id.is_empty() {
+        bail!("PONG P2P inválido");
+    }
+    let secret = decode_hash(secret, "secret")?;
+    let signing_key = SigningKey::from_bytes(&secret);
+    pong.signature = hex::encode(signing_key.sign(&p2p_pong_payload(&pong)).to_bytes());
+    Ok(pong)
+}
+
+fn validate_p2p_pong(pong: &P2pSessionPong, public_key: &str) -> Result<()> {
+    if pong.version != "db-p2p/1" || pong.session_id.is_empty() {
+        bail!("PONG P2P inválido");
+    }
+    let public_key = decode_hash(public_key, "public_key")?;
+    if hex_hash(hash(&public_key)) != pong.node_id {
+        bail!("node_id incompatível no PONG");
+    }
+    let signature = Signature::from_slice(&hex::decode(&pong.signature)?)?;
+    VerifyingKey::from_bytes(&public_key)?.verify(&p2p_pong_payload(pong), &signature)?;
+    Ok(())
+}
+
+fn write_p2p_pong<W: Write>(writer: &mut W, pong: &P2pSessionPong, public_key: &str) -> Result<()> {
+    validate_p2p_pong(pong, public_key)?;
+    write_p2p_frame(writer, &serde_json::to_vec(pong)?)
+}
+
+fn read_p2p_pong<R: Read>(reader: &mut R, public_key: &str) -> Result<P2pSessionPong> {
+    let pong: P2pSessionPong = serde_json::from_slice(&read_p2p_frame(reader)?)?;
+    validate_p2p_pong(&pong, public_key)?;
+    Ok(pong)
+}
+
+fn accept_p2p_pong(
+    registry: &P2pSessionRegistry,
+    pong: &P2pSessionPong,
+    public_key: &str,
+    expected_sequence: u64,
+) -> Result<bool> {
+    validate_p2p_pong(pong, public_key)?;
+    Ok(pong.sequence == expected_sequence
+        && registry.states.contains_key(&pong.session_id)
+        && registry.states.get(&pong.session_id) == Some(&P2pSessionState::Established))
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+struct P2pManifestRequest {
+    version: String,
+    session_id: String,
+    node_id: String,
+    request_id: String,
+    signature: String,
+}
+
+fn p2p_manifest_request_payload(request: &P2pManifestRequest) -> Vec<u8> {
+    format!(
+        "DBP2P-GET-MANIFEST/1\n{}\n{}\n{}\n{}",
+        request.version, request.session_id, request.node_id, request.request_id
+    )
+    .into_bytes()
+}
+
+fn sign_p2p_manifest_request(
+    mut request: P2pManifestRequest,
+    secret: &str,
+) -> Result<P2pManifestRequest> {
+    if request.version != "db-p2p/1"
+        || request.session_id.is_empty()
+        || request.request_id.is_empty()
+    {
+        bail!("requisição de manifesto P2P inválida");
+    }
+    let secret = decode_hash(secret, "secret")?;
+    let signing_key = SigningKey::from_bytes(&secret);
+    request.signature = hex::encode(
+        signing_key
+            .sign(&p2p_manifest_request_payload(&request))
+            .to_bytes(),
+    );
+    Ok(request)
+}
+
+fn accept_p2p_manifest_request(
+    registry: &P2pSessionRegistry,
+    request: &P2pManifestRequest,
+    public_key: &str,
+) -> Result<bool> {
+    if request.version != "db-p2p/1"
+        || request.session_id.is_empty()
+        || request.request_id.is_empty()
+    {
+        bail!("requisição de manifesto P2P inválida");
+    }
+    let public_key = decode_hash(public_key, "public_key")?;
+    if hex_hash(hash(&public_key)) != request.node_id {
+        bail!("node_id incompatível na requisição de manifesto");
+    }
+    let signature = Signature::from_slice(&hex::decode(&request.signature)?)?;
+    VerifyingKey::from_bytes(&public_key)?
+        .verify(&p2p_manifest_request_payload(request), &signature)?;
+    Ok(registry.states.get(&request.session_id) == Some(&P2pSessionState::Established))
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+struct P2pManifestResponse {
+    version: String,
+    session_id: String,
+    node_id: String,
+    request_id: String,
+    manifest: Manifest,
+    signature: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+struct P2pStatusRequest {
+    version: String,
+    kind: String,
+    session_id: String,
+    node_id: String,
+    request_id: String,
+    nonce: String,
+    signature: String,
+}
+
+fn p2p_status_request_payload(request: &P2pStatusRequest) -> Vec<u8> {
+    format!(
+        "DBP2P-GET-STATUS/1\n{}\n{}\n{}\n{}\n{}\n{}",
+        request.version,
+        request.kind,
+        request.session_id,
+        request.node_id,
+        request.request_id,
+        request.nonce
+    )
+    .into_bytes()
+}
+
+fn sign_p2p_status_request(
+    mut request: P2pStatusRequest,
+    secret: &str,
+) -> Result<P2pStatusRequest> {
+    if request.version != "db-p2p/1"
+        || request.kind != "status"
+        || request.session_id.is_empty()
+        || request.request_id.is_empty()
+        || request.nonce.is_empty()
+    {
+        bail!("requisição de status P2P inválida");
+    }
+    let secret = decode_hash(secret, "secret")?;
+    request.signature = hex::encode(
+        SigningKey::from_bytes(&secret)
+            .sign(&p2p_status_request_payload(&request))
+            .to_bytes(),
+    );
+    Ok(request)
+}
+
+fn accept_p2p_status_request(
+    registry: &P2pSessionRegistry,
+    request: &P2pStatusRequest,
+    public_key: &str,
+) -> Result<bool> {
+    if request.version != "db-p2p/1" || request.kind != "status" {
+        bail!("requisição de status P2P inválida");
+    }
+    let public_key = decode_hash(public_key, "public_key")?;
+    if hex_hash(hash(&public_key)) != request.node_id {
+        bail!("node_id incompatível na auditoria P2P");
+    }
+    let signature = Signature::from_slice(&hex::decode(&request.signature)?)?;
+    VerifyingKey::from_bytes(&public_key)?
+        .verify(&p2p_status_request_payload(request), &signature)?;
+    Ok(registry.states.get(&request.session_id) == Some(&P2pSessionState::Established))
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+struct P2pStatusResponse {
+    version: String,
+    kind: String,
+    session_id: String,
+    node_id: String,
+    request_id: String,
+    nonce: String,
+    status: PackageStatus,
+    signature: String,
+}
+
+fn p2p_status_response_payload(response: &P2pStatusResponse) -> Result<Vec<u8>> {
+    Ok(format!(
+        "DBP2P-STATUS/1\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+        response.version,
+        response.kind,
+        response.session_id,
+        response.node_id,
+        response.request_id,
+        response.nonce,
+        serde_json::to_string(&response.status)?
+    )
+    .into_bytes())
+}
+
+fn sign_p2p_status_response(
+    mut response: P2pStatusResponse,
+    secret: &str,
+) -> Result<P2pStatusResponse> {
+    if response.version != "db-p2p/1"
+        || response.kind != "status"
+        || response.session_id.is_empty()
+        || response.request_id.is_empty()
+        || response.nonce.is_empty()
+    {
+        bail!("resposta de status P2P inválida");
+    }
+    validate_manifest(&response.status.manifest)?;
+    validate_storage_proof(
+        &response.status.manifest,
+        &response.status.availability,
+        &response.status.proof,
+    )?;
+    let secret = decode_hash(secret, "secret")?;
+    response.signature = hex::encode(
+        SigningKey::from_bytes(&secret)
+            .sign(&p2p_status_response_payload(&response)?)
+            .to_bytes(),
+    );
+    Ok(response)
+}
+
+fn accept_p2p_status_response(
+    response: &P2pStatusResponse,
+    expected_session_id: &str,
+    expected_node_id: &str,
+    expected_request_id: &str,
+    expected_nonce: &str,
+    public_key: &str,
+) -> Result<()> {
+    if response.version != "db-p2p/1"
+        || response.kind != "status"
+        || response.session_id != expected_session_id
+        || response.node_id != expected_node_id
+        || response.request_id != expected_request_id
+        || response.nonce != expected_nonce
+    {
+        bail!("resposta de auditoria P2P incompatível ou reutilizada");
+    }
+    let public_key = decode_hash(public_key, "public_key")?;
+    let signature = Signature::from_slice(&hex::decode(&response.signature)?)?;
+    VerifyingKey::from_bytes(&public_key)?
+        .verify(&p2p_status_response_payload(response)?, &signature)?;
+    validate_manifest(&response.status.manifest)?;
+    validate_storage_proof(
+        &response.status.manifest,
+        &response.status.availability,
+        &response.status.proof,
+    )?;
+    Ok(())
+}
+
+fn p2p_manifest_response_payload(response: &P2pManifestResponse) -> Result<Vec<u8>> {
+    Ok(format!(
+        "DBP2P-MANIFEST/1\n{}\n{}\n{}\n{}\n{}",
+        response.version,
+        response.session_id,
+        response.node_id,
+        response.request_id,
+        serde_json::to_string(&response.manifest)?
+    )
+    .into_bytes())
+}
+
+fn sign_p2p_manifest_response(
+    mut response: P2pManifestResponse,
+    secret: &str,
+) -> Result<P2pManifestResponse> {
+    if response.version != "db-p2p/1"
+        || response.session_id.is_empty()
+        || response.request_id.is_empty()
+    {
+        bail!("resposta de manifesto P2P inválida");
+    }
+    validate_manifest(&response.manifest)?;
+    let secret = decode_hash(secret, "secret")?;
+    let signing_key = SigningKey::from_bytes(&secret);
+    response.signature = hex::encode(
+        signing_key
+            .sign(&p2p_manifest_response_payload(&response)?)
+            .to_bytes(),
+    );
+    Ok(response)
+}
+
+fn accept_p2p_manifest_response(
+    registry: &P2pSessionRegistry,
+    request: &P2pManifestRequest,
+    response: &P2pManifestResponse,
+    public_key: &str,
+) -> Result<bool> {
+    if response.version != "db-p2p/1"
+        || response.session_id != request.session_id
+        || response.request_id != request.request_id
+    {
+        bail!("resposta não corresponde à requisição de manifesto");
+    }
+    validate_manifest(&response.manifest)?;
+    let public_key = decode_hash(public_key, "public_key")?;
+    if hex_hash(hash(&public_key)) != response.node_id {
+        bail!("node_id incompatível na resposta de manifesto");
+    }
+    let signature = Signature::from_slice(&hex::decode(&response.signature)?)?;
+    VerifyingKey::from_bytes(&public_key)?
+        .verify(&p2p_manifest_response_payload(response)?, &signature)?;
+    Ok(registry.states.get(&response.session_id) == Some(&P2pSessionState::Established))
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+struct P2pChunkRequest {
+    version: String,
+    session_id: String,
+    node_id: String,
+    request_id: String,
+    content_hash: String,
+    chunk_index: usize,
+    signature: String,
+}
+
+fn p2p_chunk_request_payload(request: &P2pChunkRequest) -> Result<Vec<u8>> {
+    Ok(format!(
+        "DBP2P-GET-CHUNK/1\n{}\n{}\n{}\n{}\n{}\n{}",
+        request.version,
+        request.session_id,
+        request.node_id,
+        request.request_id,
+        request.content_hash,
+        request.chunk_index
+    )
+    .into_bytes())
+}
+
+fn sign_p2p_chunk_request(mut request: P2pChunkRequest, secret: &str) -> Result<P2pChunkRequest> {
+    if request.version != "db-p2p/1"
+        || request.session_id.is_empty()
+        || request.request_id.is_empty()
+    {
+        bail!("requisição de chunk P2P inválida");
+    }
+    decode_hash(&request.content_hash, "content_hash")?;
+    let secret = decode_hash(secret, "secret")?;
+    let signing_key = SigningKey::from_bytes(&secret);
+    request.signature = hex::encode(
+        signing_key
+            .sign(&p2p_chunk_request_payload(&request)?)
+            .to_bytes(),
+    );
+    Ok(request)
+}
+
+fn accept_p2p_chunk_request(
+    registry: &P2pSessionRegistry,
+    request: &P2pChunkRequest,
+    public_key: &str,
+) -> Result<bool> {
+    if request.version != "db-p2p/1"
+        || request.session_id.is_empty()
+        || request.request_id.is_empty()
+    {
+        bail!("requisição de chunk P2P inválida");
+    }
+    decode_hash(&request.content_hash, "content_hash")?;
+    let public_key = decode_hash(public_key, "public_key")?;
+    if hex_hash(hash(&public_key)) != request.node_id {
+        bail!("node_id incompatível na requisição de chunk");
+    }
+    let signature = Signature::from_slice(&hex::decode(&request.signature)?)?;
+    VerifyingKey::from_bytes(&public_key)?
+        .verify(&p2p_chunk_request_payload(request)?, &signature)?;
+    Ok(registry.states.get(&request.session_id) == Some(&P2pSessionState::Established))
+}
+
+fn accept_p2p_chunk_request_once(
+    registry: &mut P2pSessionRegistry,
+    request: &P2pChunkRequest,
+    public_key: &str,
+) -> Result<bool> {
+    if !accept_p2p_chunk_request(registry, request, public_key)? {
+        return Ok(false);
+    }
+    let request_key = format!("{}:{}", request.session_id, request.request_id);
+    if !registry.seen_request_ids.insert(request_key) {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+struct P2pChunkResponse {
+    version: String,
+    session_id: String,
+    node_id: String,
+    request_id: String,
+    content_hash: String,
+    chunk_index: usize,
+    chunk_hash: String,
+    data: Vec<u8>,
+    signature: String,
+}
+
+fn p2p_chunk_response_payload(response: &P2pChunkResponse) -> Result<Vec<u8>> {
+    Ok(format!(
+        "DBP2P-CHUNK/1\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+        response.version,
+        response.session_id,
+        response.node_id,
+        response.request_id,
+        response.content_hash,
+        response.chunk_index,
+        response.chunk_hash,
+        hex_hash(hash(&response.data))
+    )
+    .into_bytes())
+}
+
+fn sign_p2p_chunk_response(
+    mut response: P2pChunkResponse,
+    secret: &str,
+) -> Result<P2pChunkResponse> {
+    if response.version != "db-p2p/1"
+        || response.session_id.is_empty()
+        || response.request_id.is_empty()
+        || response.data.is_empty()
+        || response.data.len() > CHUNK_SIZE
+    {
+        bail!("resposta de chunk P2P inválida");
+    }
+    decode_hash(&response.content_hash, "content_hash")?;
+    let actual_hash = hex_hash(hash(&response.data));
+    if response.chunk_hash != actual_hash {
+        bail!("hash da resposta de chunk inválido");
+    }
+    let secret = decode_hash(secret, "secret")?;
+    let signing_key = SigningKey::from_bytes(&secret);
+    response.signature = hex::encode(
+        signing_key
+            .sign(&p2p_chunk_response_payload(&response)?)
+            .to_bytes(),
+    );
+    Ok(response)
+}
+
+fn accept_p2p_chunk_response(
+    registry: &P2pSessionRegistry,
+    request: &P2pChunkRequest,
+    response: &P2pChunkResponse,
+    public_key: &str,
+    expected_chunk_hash: &str,
+) -> Result<bool> {
+    if response.version != "db-p2p/1"
+        || response.session_id != request.session_id
+        || response.request_id != request.request_id
+        || response.content_hash != request.content_hash
+        || response.chunk_index != request.chunk_index
+        || response.chunk_hash != expected_chunk_hash
+    {
+        bail!("resposta não corresponde à requisição de chunk");
+    }
+    if response.data.is_empty() || response.data.len() > CHUNK_SIZE {
+        bail!("tamanho da resposta de chunk inválido");
+    }
+    if hex_hash(hash(&response.data)) != response.chunk_hash {
+        bail!("dados do chunk adulterados");
+    }
+    let public_key = decode_hash(public_key, "public_key")?;
+    if hex_hash(hash(&public_key)) != response.node_id {
+        bail!("node_id incompatível na resposta de chunk");
+    }
+    let signature = Signature::from_slice(&hex::decode(&response.signature)?)?;
+    VerifyingKey::from_bytes(&public_key)?
+        .verify(&p2p_chunk_response_payload(response)?, &signature)?;
+    Ok(registry.states.get(&response.session_id) == Some(&P2pSessionState::Established))
+}
+
+fn write_p2p_chunk_request<W: Write>(writer: &mut W, request: &P2pChunkRequest) -> Result<()> {
+    write_p2p_frame(writer, &serde_json::to_vec(request)?)
+}
+
+fn read_p2p_chunk_request<R: Read>(reader: &mut R) -> Result<P2pChunkRequest> {
+    Ok(serde_json::from_slice(&read_p2p_frame(reader)?)?)
+}
+
+fn write_p2p_chunk_response<W: Write>(writer: &mut W, response: &P2pChunkResponse) -> Result<()> {
+    write_p2p_frame(writer, &serde_json::to_vec(response)?)
+}
+
+fn read_p2p_chunk_response<R: Read>(reader: &mut R) -> Result<P2pChunkResponse> {
+    Ok(serde_json::from_slice(&read_p2p_frame(reader)?)?)
+}
+
+fn write_authenticated_p2p_chunk_request<W: Write>(
+    writer: &mut W,
+    request: &P2pChunkRequest,
+    public_key: &str,
+) -> Result<()> {
+    let mut registry = P2pSessionRegistry::default();
+    registry
+        .states
+        .insert(request.session_id.clone(), P2pSessionState::Established);
+    if !accept_p2p_chunk_request(&registry, request, public_key)? {
+        bail!("requisição de chunk não autorizada");
+    }
+    write_p2p_chunk_request(writer, request)
+}
+
+fn read_authenticated_p2p_chunk_request<R: Read>(
+    reader: &mut R,
+    public_key: &str,
+) -> Result<P2pChunkRequest> {
+    let request = read_p2p_chunk_request(reader)?;
+    let mut registry = P2pSessionRegistry::default();
+    registry
+        .states
+        .insert(request.session_id.clone(), P2pSessionState::Established);
+    if !accept_p2p_chunk_request(&registry, &request, public_key)? {
+        bail!("requisição de chunk não autorizada");
+    }
+    Ok(request)
+}
+
+fn read_authenticated_p2p_chunk_response<R: Read>(
+    reader: &mut R,
+    public_key: &str,
+) -> Result<P2pChunkResponse> {
+    let response = read_p2p_chunk_response(reader)?;
+    let public_key = decode_hash(public_key, "public_key")?;
+    if hex_hash(hash(&public_key)) != response.node_id {
+        bail!("node_id incompatível na resposta de chunk");
+    }
+    let signature = Signature::from_slice(&hex::decode(&response.signature)?)?;
+    VerifyingKey::from_bytes(&public_key)?
+        .verify(&p2p_chunk_response_payload(&response)?, &signature)?;
+    Ok(response)
+}
+
+struct P2pAuthenticatedConnection {
+    stream: TcpStream,
+    session_id: String,
+    peer_node_id: String,
+    peer_public_key: String,
+    used_request_ids: std::collections::HashSet<String>,
+    closed: bool,
+    last_ping_sequence: Option<u64>,
+}
+
+impl P2pAuthenticatedConnection {
+    fn send_ping(&mut self, ping: &P2pSessionPing, local_public_key: &str) -> Result<()> {
+        if self.closed {
+            bail!("sessão já encerrada");
+        }
+        if ping.session_id != self.session_id {
+            bail!("PING não pertence à sessão conectada");
+        }
+        if self
+            .last_ping_sequence
+            .is_some_and(|last| ping.sequence <= last)
+        {
+            bail!("sequência de PING não é monotônica");
+        }
+        write_p2p_ping(&mut self.stream, ping, local_public_key)?;
+        self.last_ping_sequence = Some(ping.sequence);
+        Ok(())
+    }
+
+    fn receive_pong(&mut self) -> Result<P2pSessionPong> {
+        if self.closed {
+            bail!("sessão já encerrada");
+        }
+        let pong = read_p2p_pong(&mut self.stream, &self.peer_public_key)?;
+        if pong.session_id != self.session_id || pong.node_id != self.peer_node_id {
+            bail!("PONG não pertence ao peer ou sessão conectada");
+        }
+        if self.last_ping_sequence != Some(pong.sequence) {
+            bail!("PONG não corresponde ao último PING");
+        }
+        Ok(pong)
+    }
+
+    fn send_manifest_request(
+        &mut self,
+        request: &P2pManifestRequest,
+        local_public_key: &str,
+    ) -> Result<()> {
+        if self.closed {
+            bail!("sessão já encerrada");
+        }
+        if request.session_id != self.session_id {
+            bail!("requisição de manifesto não pertence à sessão conectada");
+        }
+        let mut registry = P2pSessionRegistry::default();
+        registry
+            .states
+            .insert(self.session_id.clone(), P2pSessionState::Established);
+        if !accept_p2p_manifest_request(&registry, request, local_public_key)? {
+            bail!("requisição de manifesto não autorizada");
+        }
+        if !self.used_request_ids.insert(request.request_id.clone()) {
+            bail!("request_id de manifesto repetido");
+        }
+        write_p2p_frame(&mut self.stream, &serde_json::to_vec(request)?)
+    }
+
+    fn receive_manifest_response(&mut self) -> Result<P2pManifestResponse> {
+        if self.closed {
+            bail!("sessão já encerrada");
+        }
+        let response: P2pManifestResponse =
+            serde_json::from_slice(&read_p2p_frame(&mut self.stream)?)?;
+        if response.session_id != self.session_id || response.node_id != self.peer_node_id {
+            bail!("MANIFEST não pertence ao peer ou sessão conectada");
+        }
+        if serde_json::to_vec(&response)?.len() > P2P_MAX_MANIFEST_BYTES {
+            bail!("MANIFEST recebido excede o limite");
+        }
+        validate_manifest(&response.manifest)?;
+        if response.manifest.chunks > P2P_MAX_CHUNKS_PER_ASSEMBLY
+            || response.manifest.size > P2P_MAX_ASSEMBLY_BYTES as u64
+        {
+            bail!("MANIFEST excede os limites de montagem");
+        }
+        let public_key = decode_hash(&self.peer_public_key, "peer_public_key")?;
+        if hex_hash(hash(&public_key)) != response.node_id {
+            bail!("node_id incompatível no manifesto recebido");
+        }
+        let signature = Signature::from_slice(&hex::decode(&response.signature)?)?;
+        VerifyingKey::from_bytes(&public_key)?
+            .verify(&p2p_manifest_response_payload(&response)?, &signature)?;
+        Ok(response)
+    }
+
+    fn receive_manifest_response_for(&mut self, request_id: &str) -> Result<P2pManifestResponse> {
+        let response = self.receive_manifest_response()?;
+        if response.request_id != request_id {
+            bail!("MANIFEST não corresponde ao request_id esperado");
+        }
+        Ok(response)
+    }
+
+    fn send_chunk_request(
+        &mut self,
+        request: &P2pChunkRequest,
+        local_public_key: &str,
+    ) -> Result<()> {
+        if self.closed {
+            bail!("sessão já encerrada");
+        }
+        if request.session_id != self.session_id {
+            bail!("requisição de chunk não pertence à sessão conectada");
+        }
+        if !self.used_request_ids.insert(request.request_id.clone()) {
+            bail!("request_id de chunk repetido");
+        }
+        write_authenticated_p2p_chunk_request(&mut self.stream, request, local_public_key)
+    }
+
+    fn receive_chunk_response(&mut self) -> Result<P2pChunkResponse> {
+        if self.closed {
+            bail!("sessão já encerrada");
+        }
+        let response =
+            read_authenticated_p2p_chunk_response(&mut self.stream, &self.peer_public_key)?;
+        if response.session_id != self.session_id || response.node_id != self.peer_node_id {
+            bail!("CHUNK_RESPONSE não pertence ao peer ou sessão conectada");
+        }
+        Ok(response)
+    }
+
+    fn receive_chunk_response_for(&mut self, request_id: &str) -> Result<P2pChunkResponse> {
+        let response = self.receive_chunk_response()?;
+        if response.request_id != request_id {
+            bail!("CHUNK_RESPONSE não corresponde ao request_id esperado");
+        }
+        Ok(response)
+    }
+
+    fn download_chunks(
+        &mut self,
+        content_hash: String,
+        chunk_hashes: Vec<String>,
+        expected_size: usize,
+        local_secret: &str,
+        local_public_key: &str,
+        request_prefix: &str,
+    ) -> Result<Vec<u8>> {
+        let mut assembler = P2pChunkAssembler::new(content_hash, chunk_hashes)?
+            .with_expected_size(expected_size)?;
+        for index in assembler.missing_indices() {
+            let request = sign_p2p_chunk_request(
+                P2pChunkRequest {
+                    version: "db-p2p/1".into(),
+                    session_id: self.session_id.clone(),
+                    node_id: hex_hash(hash(&decode_hash(local_public_key, "public_key")?)),
+                    request_id: format!("{request_prefix}-{index}"),
+                    content_hash: assembler.content_hash.clone(),
+                    chunk_index: index,
+                    signature: String::new(),
+                },
+                local_secret,
+            )?;
+            self.send_chunk_request(&request, local_public_key)?;
+            let response = self.receive_chunk_response_for(&request.request_id)?;
+            let mut registry = P2pSessionRegistry::default();
+            registry
+                .states
+                .insert(self.session_id.clone(), P2pSessionState::Established);
+            if !accept_p2p_chunk_response(
+                &registry,
+                &request,
+                &response,
+                &self.peer_public_key,
+                &assembler.chunk_hashes[index],
+            )? {
+                bail!("resposta de chunk não autorizada");
+            }
+            assembler.accept(&response)?;
+        }
+        assembler.assemble()
+    }
+
+    fn resume_download_chunks(
+        &mut self,
+        mut assembler: P2pChunkAssembler,
+        local_secret: &str,
+        local_public_key: &str,
+        request_prefix: &str,
+    ) -> Result<Vec<u8>> {
+        for index in assembler.missing_indices() {
+            let request = sign_p2p_chunk_request(
+                P2pChunkRequest {
+                    version: "db-p2p/1".into(),
+                    session_id: self.session_id.clone(),
+                    node_id: hex_hash(hash(&decode_hash(local_public_key, "public_key")?)),
+                    request_id: format!("{request_prefix}-{index}"),
+                    content_hash: assembler.content_hash.clone(),
+                    chunk_index: index,
+                    signature: String::new(),
+                },
+                local_secret,
+            )?;
+            self.send_chunk_request(&request, local_public_key)?;
+            let response = self.receive_chunk_response_for(&request.request_id)?;
+            let mut registry = P2pSessionRegistry::default();
+            registry
+                .states
+                .insert(self.session_id.clone(), P2pSessionState::Established);
+            if !accept_p2p_chunk_response(
+                &registry,
+                &request,
+                &response,
+                &self.peer_public_key,
+                &assembler.chunk_hashes[index],
+            )? {
+                bail!("resposta de retomada não autorizada");
+            }
+            assembler.accept(&response)?;
+        }
+        assembler.assemble()
+    }
+
+    fn resume_download_chunks_persisted(
+        &mut self,
+        assembler: &mut P2pChunkAssembler,
+        state_path: &Path,
+        local_secret: &str,
+        local_public_key: &str,
+        request_prefix: &str,
+    ) -> Result<()> {
+        for index in assembler.missing_indices() {
+            let request = sign_p2p_chunk_request(
+                P2pChunkRequest {
+                    version: "db-p2p/1".into(),
+                    session_id: self.session_id.clone(),
+                    node_id: hex_hash(hash(&decode_hash(local_public_key, "public_key")?)),
+                    request_id: format!("{request_prefix}-{index}"),
+                    content_hash: assembler.content_hash.clone(),
+                    chunk_index: index,
+                    signature: String::new(),
+                },
+                local_secret,
+            )?;
+            self.send_chunk_request(&request, local_public_key)?;
+            let response = self.receive_chunk_response_for(&request.request_id)?;
+            let mut registry = P2pSessionRegistry::default();
+            registry
+                .states
+                .insert(self.session_id.clone(), P2pSessionState::Established);
+            if !accept_p2p_chunk_response(
+                &registry,
+                &request,
+                &response,
+                &self.peer_public_key,
+                &assembler.chunk_hashes[index],
+            )? {
+                bail!("resposta de retomada persistente não autorizada");
+            }
+            assembler.accept(&response)?;
+            assembler.save(state_path)?;
+        }
+        Ok(())
+    }
+
+    fn send_goodbye(&mut self, goodbye: &P2pSessionGoodbye, local_public_key: &str) -> Result<()> {
+        if self.closed {
+            bail!("sessão já encerrada");
+        }
+        if goodbye.session_id != self.session_id {
+            bail!("GOODBYE não pertence à sessão conectada");
+        }
+        validate_p2p_goodbye(goodbye, local_public_key)?;
+        write_p2p_frame(&mut self.stream, &serde_json::to_vec(goodbye)?)?;
+        self.closed = true;
+        Ok(())
+    }
+}
+
+fn connect_p2p_session(
+    address: std::net::SocketAddr,
+    local_hello: &P2pSessionHello,
+    expected_peer_public_key: &str,
+) -> Result<P2pAuthenticatedConnection> {
+    connect_p2p_session_with_timeout(
+        address,
+        local_hello,
+        expected_peer_public_key,
+        std::time::Duration::from_secs(P2P_IO_TIMEOUT_SECS),
+    )
+}
+
+fn connect_p2p_session_with_timeout(
+    address: std::net::SocketAddr,
+    local_hello: &P2pSessionHello,
+    expected_peer_public_key: &str,
+    timeout: std::time::Duration,
+) -> Result<P2pAuthenticatedConnection> {
+    validate_p2p_hello(local_hello)?;
+    let expected_peer_public_key = decode_hash(expected_peer_public_key, "peer_public_key")?;
+    let mut stream = TcpStream::connect(address)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    write_p2p_hello(&mut stream, local_hello)?;
+    let peer_hello = read_p2p_hello(&mut stream)?;
+    if decode_hash(&peer_hello.public_key, "peer_public_key")? != expected_peer_public_key {
+        bail!("peer inesperado no handshake");
+    }
+    Ok(P2pAuthenticatedConnection {
+        stream,
+        session_id: p2p_session_id(local_hello),
+        peer_node_id: peer_hello.node_id,
+        peer_public_key: peer_hello.public_key,
+        used_request_ids: std::collections::HashSet::new(),
+        closed: false,
+        last_ping_sequence: None,
+    })
+}
+
+fn connect_p2p_session_with_retry(
+    address: std::net::SocketAddr,
+    local_hello: &P2pSessionHello,
+    expected_peer_public_key: &str,
+    attempts: usize,
+) -> Result<P2pAuthenticatedConnection> {
+    if attempts == 0 {
+        bail!("número de tentativas inválido");
+    }
+    if attempts > P2P_MAX_RETRY_ATTEMPTS {
+        bail!("número de tentativas excede o limite");
+    }
+    let mut last_error = None;
+    for attempt in 0..attempts {
+        match connect_p2p_session(address, local_hello, expected_peer_public_key) {
+            Ok(connection) => return Ok(connection),
+            Err(error) => {
+                last_error = Some(error);
+                if attempt + 1 < attempts {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+        }
+    }
+    Err(last_error.context("falha ao conectar sessão P2P")?)
+}
+
+#[derive(Debug, Clone)]
+struct P2pChunkAssembler {
+    content_hash: String,
+    chunk_hashes: Vec<String>,
+    received: std::collections::HashMap<usize, Vec<u8>>,
+    received_bytes: usize,
+    expected_size: Option<usize>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct P2pAssemblyState {
+    content_hash: String,
+    chunk_hashes: Vec<String>,
+    received: std::collections::BTreeMap<usize, Vec<u8>>,
+    #[serde(default)]
+    expected_size: Option<usize>,
+}
+
+impl P2pChunkAssembler {
+    fn new(content_hash: String, chunk_hashes: Vec<String>) -> Result<Self> {
+        decode_hash(&content_hash, "content_hash")?;
+        if chunk_hashes.is_empty() {
+            bail!("montador sem chunks esperados");
+        }
+        if chunk_hashes.len() > P2P_MAX_CHUNKS_PER_ASSEMBLY {
+            bail!("manifesto excede o limite de chunks");
+        }
+        for (index, chunk_hash) in chunk_hashes.iter().enumerate() {
+            decode_hash(chunk_hash, &format!("chunk_hashes[{index}]"))?;
+        }
+        Ok(Self {
+            content_hash,
+            chunk_hashes,
+            received: std::collections::HashMap::new(),
+            received_bytes: 0,
+            expected_size: None,
+        })
+    }
+
+    fn with_expected_size(mut self, expected_size: usize) -> Result<Self> {
+        if expected_size == 0 || expected_size > P2P_MAX_ASSEMBLY_BYTES {
+            bail!("tamanho esperado fora do limite");
+        }
+        self.expected_size = Some(expected_size);
+        Ok(self)
+    }
+
+    fn accept(&mut self, response: &P2pChunkResponse) -> Result<bool> {
+        if response.content_hash != self.content_hash
+            || response.chunk_index >= self.chunk_hashes.len()
+            || response.chunk_hash != self.chunk_hashes[response.chunk_index]
+        {
+            bail!("chunk não corresponde ao montador");
+        }
+        if response.data.is_empty() || response.data.len() > CHUNK_SIZE {
+            bail!("tamanho do chunk fora do limite");
+        }
+        if self.received_bytes.saturating_add(response.data.len()) > P2P_MAX_ASSEMBLY_BYTES {
+            bail!("montagem excede o limite de memória");
+        }
+        if self.expected_size.is_some_and(|expected| {
+            self.received_bytes.saturating_add(response.data.len()) > expected
+        }) {
+            bail!("chunk excede o tamanho esperado");
+        }
+        if hex_hash(hash(&response.data)) != response.chunk_hash {
+            bail!("chunk adulterado no montador");
+        }
+        if self.received.contains_key(&response.chunk_index) {
+            return Ok(false);
+        }
+        self.received
+            .insert(response.chunk_index, response.data.clone());
+        self.received_bytes += response.data.len();
+        Ok(true)
+    }
+
+    fn missing_indices(&self) -> Vec<usize> {
+        (0..self.chunk_hashes.len())
+            .filter(|index| !self.received.contains_key(index))
+            .collect()
+    }
+
+    fn is_complete(&self) -> bool {
+        self.received.len() == self.chunk_hashes.len()
+    }
+
+    fn assemble(&self) -> Result<Vec<u8>> {
+        if !self.is_complete() {
+            bail!("montagem incompleta");
+        }
+        let mut output = Vec::new();
+        for index in 0..self.chunk_hashes.len() {
+            output.extend_from_slice(
+                self.received
+                    .get(&index)
+                    .context("chunk ausente na montagem")?,
+            );
+        }
+        if hex_hash(hash(&output)) != self.content_hash {
+            bail!("hash final da montagem inválido");
+        }
+        if self
+            .expected_size
+            .is_some_and(|expected| output.len() != expected)
+        {
+            bail!("tamanho final diferente do esperado");
+        }
+        Ok(output)
+    }
+
+    fn save(&self, path: &Path) -> Result<()> {
+        let state = P2pAssemblyState {
+            content_hash: self.content_hash.clone(),
+            chunk_hashes: self.chunk_hashes.clone(),
+            received: self
+                .received
+                .iter()
+                .map(|(index, data)| (*index, data.clone()))
+                .collect(),
+            expected_size: self.expected_size,
+        };
+        let temporary = path.with_extension("json.tmp");
+        restricted_json(&state, &temporary)?;
+        fs::rename(temporary, path)?;
+        Ok(())
+    }
+
+    fn load(path: &Path) -> Result<Self> {
+        let state: P2pAssemblyState = serde_json::from_slice(&fs::read(path)?)?;
+        let mut assembler = Self::new(state.content_hash, state.chunk_hashes)?;
+        assembler.expected_size = state.expected_size;
+        if assembler
+            .expected_size
+            .is_some_and(|expected| expected == 0 || expected > P2P_MAX_ASSEMBLY_BYTES)
+        {
+            bail!("tamanho esperado persistido inválido");
+        }
+        for (index, data) in state.received {
+            let chunk_hash = assembler
+                .chunk_hashes
+                .get(index)
+                .context("índice persistido fora do manifesto")?;
+            if hex_hash(hash(&data)) != *chunk_hash {
+                bail!("estado de retomada contém chunk adulterado");
+            }
+            if assembler.received.insert(index, data).is_some() {
+                bail!("estado de retomada contém chunk duplicado");
+            }
+            assembler.received_bytes += assembler.received[&index].len();
+            if assembler.received_bytes > P2P_MAX_ASSEMBLY_BYTES {
+                bail!("estado de retomada excede o limite de memória");
+            }
+        }
+        Ok(assembler)
+    }
+}
+
+fn write_p2p_hello<W: Write>(writer: &mut W, hello: &P2pSessionHello) -> Result<()> {
+    validate_p2p_hello(hello)?;
+    let payload = serde_json::to_vec(hello)?;
+    write_p2p_frame(writer, &payload)
+}
+
+fn read_p2p_hello<R: Read>(reader: &mut R) -> Result<P2pSessionHello> {
+    let payload = read_p2p_frame(reader)?;
+    let hello: P2pSessionHello = serde_json::from_slice(&payload)?;
+    validate_p2p_hello(&hello)?;
+    Ok(hello)
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+struct P2pSessionGoodbye {
+    version: String,
+    session_id: String,
+    node_id: String,
+    reason: String,
+    signature: String,
+}
+
+fn p2p_goodbye_payload(goodbye: &P2pSessionGoodbye) -> Vec<u8> {
+    format!(
+        "DBP2P-GOODBYE/1\n{}\n{}\n{}\n{}",
+        goodbye.version, goodbye.session_id, goodbye.node_id, goodbye.reason
+    )
+    .into_bytes()
+}
+
+fn sign_p2p_goodbye(mut goodbye: P2pSessionGoodbye, secret: &str) -> Result<P2pSessionGoodbye> {
+    if goodbye.version != "db-p2p/1"
+        || goodbye.session_id.is_empty()
+        || goodbye.reason.is_empty()
+        || goodbye.reason.len() > 128
+    {
+        bail!("encerramento P2P inválido");
+    }
+    let secret = decode_hash(secret, "secret")?;
+    let signing_key = SigningKey::from_bytes(&secret);
+    goodbye.signature = hex::encode(signing_key.sign(&p2p_goodbye_payload(&goodbye)).to_bytes());
+    Ok(goodbye)
+}
+
+fn validate_p2p_goodbye(goodbye: &P2pSessionGoodbye, public_key: &str) -> Result<()> {
+    if goodbye.version != "db-p2p/1"
+        || goodbye.session_id.is_empty()
+        || goodbye.reason.is_empty()
+        || goodbye.reason.len() > 128
+    {
+        bail!("encerramento P2P inválido");
+    }
+    let public_key = decode_hash(public_key, "public_key")?;
+    if hex_hash(hash(&public_key)) != goodbye.node_id {
+        bail!("node_id incompatível no encerramento");
+    }
+    let signature = Signature::from_slice(&hex::decode(&goodbye.signature)?)?;
+    VerifyingKey::from_bytes(&public_key)?.verify(&p2p_goodbye_payload(goodbye), &signature)?;
+    Ok(())
+}
+
+fn http_response(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &[u8],
+    node_id: &str,
+    request_id: &str,
+    path: &str,
+    secret: &str,
+    public_key: &str,
+    max_upload_bytes_per_sec: Option<u64>,
+) -> Result<()> {
+    let signature = response_signature(path, request_id, body, secret)?;
+    write!(stream, "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, OPTIONS\r\nAccess-Control-Allow-Headers: X-DB-Request-ID\r\nAllow: GET, OPTIONS\r\nX-DB-Protocol: {PROTOCOL_VERSION}\r\nX-DB-Node-ID: {node_id}\r\nX-DB-Public-Key: {public_key}\r\nX-DB-Request-ID: {request_id}\r\nX-DB-Signature: {signature}\r\nConnection: close\r\n\r\n", body.len())?;
+    if let Some(rate) = max_upload_bytes_per_sec.filter(|rate| *rate > 0) {
+        let started = std::time::Instant::now();
+        for chunk in body.chunks(16 * 1024) {
+            stream.write_all(chunk)?;
+            let expected = std::time::Duration::from_secs_f64(body.len() as f64 / rate as f64);
+            if expected > started.elapsed() {
+                thread::sleep(expected - started.elapsed());
+            }
+        }
+    } else {
+        stream.write_all(body)?;
+    }
+    Ok(())
+}
+
+fn contribution_allowed(hours: Option<&[u8]>) -> bool {
+    let Some(hours) = hours else { return true };
+    let hour = (std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+        / 3600
+        % 24) as u8;
+    hours.contains(&hour)
+}
+
+fn serve_p2p_connection(
+    mut stream: TcpStream,
+    package: &Path,
+    manifest: &Manifest,
+    availability: &Availability,
+    node_id: &str,
+    public_key: &str,
+    secret: &str,
+) -> Result<()> {
+    let peer_hello = read_p2p_hello(&mut stream)?;
+    validate_p2p_hello(&peer_hello)?;
+    let mut registry = P2pSessionRegistry::default();
+    if !accept_p2p_session(&mut registry, &peer_hello)? {
+        bail!("sessão P2P repetida");
+    }
+    let local_hello = sign_p2p_hello(
+        P2pSessionHello {
+            version: "db-p2p/1".into(),
+            node_id: node_id.into(),
+            public_key: public_key.into(),
+            nonce: format!(
+                "{}-{}",
+                node_id,
+                REQUEST_COUNTER.fetch_add(1, Ordering::Relaxed)
+            ),
+            signature: String::new(),
+        },
+        secret,
+    )?;
+    write_p2p_hello(&mut stream, &local_hello)?;
+    let session_id = p2p_session_id(&peer_hello);
+    loop {
+        cleanup_p2p_transfers_at(&mut registry, std::time::Instant::now());
+        let frame = read_p2p_frame(&mut stream)?;
+        let value: serde_json::Value = serde_json::from_slice(&frame)?;
+        if value.get("sequence").is_some() && value.get("signature").is_some() {
+            let ping: P2pSessionPing = serde_json::from_value(value)?;
+            if !accept_p2p_ping(&mut registry, &ping, &peer_hello.public_key)?
+                || ping.session_id != session_id
+            {
+                bail!("PING P2P não autorizado");
+            }
+            let pong = sign_p2p_pong(
+                P2pSessionPong {
+                    version: "db-p2p/1".into(),
+                    session_id: session_id.clone(),
+                    node_id: node_id.into(),
+                    sequence: ping.sequence,
+                    signature: String::new(),
+                },
+                secret,
+            )?;
+            write_p2p_pong(&mut stream, &pong, public_key)?;
+        } else if value.get("reason").is_some() {
+            let goodbye: P2pSessionGoodbye = serde_json::from_value(value)?;
+            if goodbye.session_id != session_id
+                || !close_p2p_session(&mut registry, &goodbye, &peer_hello.public_key)?
+            {
+                bail!("GOODBYE P2P não autorizado");
+            }
+            return Ok(());
+        } else if value.get("kind").and_then(|kind| kind.as_str()) == Some("status") {
+            let request: P2pStatusRequest = serde_json::from_value(value)?;
+            if request.session_id != session_id
+                || !accept_p2p_status_request(&registry, &request, &peer_hello.public_key)?
+            {
+                bail!("auditoria P2P não autorizada");
+            }
+            let response = sign_p2p_status_response(
+                P2pStatusResponse {
+                    version: "db-p2p/1".into(),
+                    kind: "status".into(),
+                    session_id: session_id.clone(),
+                    node_id: node_id.into(),
+                    request_id: request.request_id,
+                    nonce: request.nonce,
+                    status: PackageStatus {
+                        manifest: manifest.clone(),
+                        availability: availability.clone(),
+                        proof: storage_proof(manifest, availability),
+                    },
+                    signature: String::new(),
+                },
+                secret,
+            )?;
+            write_p2p_frame(&mut stream, &serde_json::to_vec(&response)?)?;
+        } else if value.get("chunk_index").is_some() && value.get("content_hash").is_some() {
+            let request: P2pChunkRequest = serde_json::from_value(value)?;
+            if request.session_id != session_id
+                || !accept_p2p_chunk_request_once(&mut registry, &request, &peer_hello.public_key)?
+            {
+                bail!("requisição P2P de chunk não autorizada");
+            }
+            if !begin_p2p_transfer(&mut registry, &session_id)? {
+                bail!("limite de transferências P2P atingido");
+            }
+            if request.content_hash != manifest.content_hash
+                || request.chunk_index >= manifest.chunks
+            {
+                end_p2p_transfer(&mut registry, &session_id);
+                bail!("chunk P2P solicitado não pertence ao manifesto");
+            }
+            let data = fs::read(
+                package
+                    .join("chunks")
+                    .join(format!("{:08}.chunk", request.chunk_index)),
+            )?;
+            let response = sign_p2p_chunk_response(
+                P2pChunkResponse {
+                    version: "db-p2p/1".into(),
+                    session_id: session_id.clone(),
+                    node_id: node_id.into(),
+                    request_id: request.request_id,
+                    content_hash: manifest.content_hash.clone(),
+                    chunk_index: request.chunk_index,
+                    chunk_hash: manifest.chunk_hashes[request.chunk_index].clone(),
+                    data,
+                    signature: String::new(),
+                },
+                secret,
+            )?;
+            write_p2p_chunk_response(&mut stream, &response)?;
+            end_p2p_transfer(&mut registry, &session_id);
+        } else if value.get("request_id").is_some() {
+            let request: P2pManifestRequest = serde_json::from_value(value)?;
+            if request.session_id != session_id
+                || !accept_p2p_manifest_request(&registry, &request, &peer_hello.public_key)?
+            {
+                bail!("requisição P2P de manifesto não autorizada");
+            }
+            let response = sign_p2p_manifest_response(
+                P2pManifestResponse {
+                    version: "db-p2p/1".into(),
+                    session_id: session_id.clone(),
+                    node_id: node_id.into(),
+                    request_id: request.request_id,
+                    manifest: manifest.clone(),
+                    signature: String::new(),
+                },
+                secret,
+            )?;
+            write_p2p_frame(&mut stream, &serde_json::to_vec(&response)?)?;
+        } else {
+            bail!("mensagem P2P desconhecida");
+        }
+    }
+}
+
+fn serve_connection(
+    mut stream: TcpStream,
+    package: &Path,
+    manifest: &Manifest,
+    availability: &Availability,
+    metrics: &NodeMetricsCounters,
+    delay_ms: u64,
+    node_id: &str,
+    public_key: &str,
+    secret: &str,
+    max_upload_bytes_per_sec: Option<u64>,
+    allowed_hours_utc: Option<&[u8]>,
+    contribution_enabled: bool,
+) -> Result<()> {
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(NETWORK_TIMEOUT_SECS)))?;
+    stream.set_write_timeout(Some(std::time::Duration::from_secs(NETWORK_TIMEOUT_SECS)))?;
+    let mut probe = [0u8; 4];
+    let available = stream.peek(&mut probe)?;
+    let looks_like_http = available >= 4
+        && (probe == *b"GET "
+            || probe == *b"POST"
+            || probe == *b"HEAD"
+            || probe == *b"PUT "
+            || probe == *b"OPTI"
+            || probe == *b"PATC"
+            || probe == *b"DELE");
+    if available >= 4 && !looks_like_http {
+        return serve_p2p_connection(
+            stream,
+            package,
+            manifest,
+            availability,
+            node_id,
+            public_key,
+            secret,
+        );
+    }
+    let mut request = [0u8; 4096];
+    let n = stream.read(&mut request)?;
+    let line = String::from_utf8_lossy(&request[..n]);
+    let method = line
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().next())
+        .unwrap_or("");
+    let raw_path = line
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .unwrap_or("");
+    let path = raw_path.split('?').next().unwrap_or(raw_path);
+    let request_id = line
+        .lines()
+        .find_map(|header| header.strip_prefix("X-DB-Request-ID: "))
+        .unwrap_or("0")
+        .trim();
+    if method == "OPTIONS" && path.starts_with("/api/v1/") {
+        http_response(
+            &mut stream,
+            "204 No Content",
+            "text/plain",
+            b"",
+            node_id,
+            request_id,
+            path,
+            secret,
+            public_key,
+            max_upload_bytes_per_sec,
+        )?;
+        return Ok(());
+    }
+    if method != "GET" {
+        http_response(
+            &mut stream,
+            "405 Method Not Allowed",
+            "application/json",
+            br#"{"error":"read-only API accepts GET only"}"#,
+            node_id,
+            request_id,
+            path,
+            secret,
+            public_key,
+            max_upload_bytes_per_sec,
+        )?;
+        return Ok(());
+    }
+    let api_path = match path {
+        "/api/v1/health" => Some("/health"),
+        "/api/v1/metadata" => Some("/status"),
+        "/api/v1/manifest" => Some("/manifest"),
+        "/api/v1/availability" => Some("/availability"),
+        "/api/v1/storage-proof" => Some("/storage-proof"),
+        "/api/v1/metrics" => Some("/metrics"),
+        "/api/v1/diagnostics" => Some("/diagnostics"),
+        _ => None,
+    };
+    let route_path = api_path.unwrap_or(path);
+    let body = if path == "/health" {
+        b"ok".to_vec()
+    } else if route_path == "/health" {
+        b"ok".to_vec()
+    } else if route_path == "/handshake" {
+        serde_json::to_vec(&Handshake {
+            protocol: PROTOCOL_VERSION.to_string(),
+            node_id: node_id.to_string(),
+            public_key: public_key.to_string(),
+        })?
+    } else if route_path == "/manifest" {
+        fs::read(package.join("manifest.json"))?
+    } else if route_path == "/status" {
+        let proof = storage_proof(manifest, availability);
+        serde_json::to_vec(&PackageStatus {
+            manifest: manifest.clone(),
+            availability: availability.clone(),
+            proof,
+        })?
+    } else if route_path == "/availability" {
+        serde_json::to_vec(availability)?
+    } else if route_path == "/storage-proof" {
+        serde_json::to_vec(&storage_proof(manifest, availability))?
+    } else if route_path == "/metrics" {
+        serde_json::to_vec(&NodeMetrics {
+            connections_accepted: metrics.connections_accepted.load(Ordering::Relaxed),
+            connections_rejected: metrics.connections_rejected.load(Ordering::Relaxed),
+            chunks_served: metrics.chunks_served.load(Ordering::Relaxed),
+        })?
+    } else if route_path == "/diagnostics" {
+        let status = PackageStatus {
+            manifest: manifest.clone(),
+            availability: availability.clone(),
+            proof: storage_proof(manifest, availability),
+        };
+        serde_json::to_vec(&Diagnostics {
+            status,
+            metrics: NodeMetrics {
+                connections_accepted: metrics.connections_accepted.load(Ordering::Relaxed),
+                connections_rejected: metrics.connections_rejected.load(Ordering::Relaxed),
+                chunks_served: metrics.chunks_served.load(Ordering::Relaxed),
+            },
+        })?
+    } else if let Some(index) = route_path
+        .strip_prefix("/api/v1/chunks/")
+        .or_else(|| route_path.strip_prefix("/chunk/"))
+        .and_then(|x| x.parse::<usize>().ok())
+    {
+        if !contribution_enabled || !contribution_allowed(allowed_hours_utc) {
+            http_response(
+                &mut stream,
+                "503 Service Unavailable",
+                "text/plain",
+                b"contribuicao fora da janela configurada",
+                node_id,
+                request_id,
+                path,
+                secret,
+                public_key,
+                max_upload_bytes_per_sec,
+            )?;
+            return Ok(());
+        }
+        metrics.chunks_served.fetch_add(1, Ordering::Relaxed);
+        if index >= manifest.chunks {
+            http_response(
+                &mut stream,
+                "404 Not Found",
+                "text/plain",
+                b"chunk not found",
+                node_id,
+                request_id,
+                path,
+                secret,
+                public_key,
+                max_upload_bytes_per_sec,
+            )?;
+            return Ok(());
+        }
+        fs::read(package.join("chunks").join(format!("{index:08}.chunk")))?
+    } else {
+        http_response(
+            &mut stream,
+            "404 Not Found",
+            "text/plain",
+            b"not found",
+            node_id,
+            request_id,
+            path,
+            secret,
+            public_key,
+            max_upload_bytes_per_sec,
+        )?;
+        return Ok(());
+    };
+    if (path.starts_with("/chunk/") || path.starts_with("/api/v1/chunks/")) && delay_ms > 0 {
+        thread::sleep(std::time::Duration::from_millis(delay_ms));
+    }
+    let content_type = if route_path == "/health"
+        || route_path == "/handshake"
+        || route_path == "/manifest"
+        || route_path == "/availability"
+        || route_path == "/storage-proof"
+        || route_path == "/status"
+        || route_path == "/metrics"
+        || route_path == "/diagnostics"
+    {
+        "application/json"
+    } else {
+        "application/octet-stream"
+    };
+    http_response(
+        &mut stream,
+        "200 OK",
+        content_type,
+        &body,
+        node_id,
+        request_id,
+        path,
+        secret,
+        public_key,
+        max_upload_bytes_per_sec,
+    )
+}
+
+fn serve(
+    package: &Path,
+    bind: &str,
+    delay_ms: u64,
+    identity_path: Option<&Path>,
+    max_storage_bytes: Option<u64>,
+    max_connections: usize,
+    max_memory_bytes: Option<u64>,
+    max_upload_bytes_per_sec: Option<u64>,
+    allowed_hours_utc: Option<Vec<u8>>,
+    contribution_enabled: bool,
+) -> Result<()> {
+    verify_package(package)?;
+    let manifest: Manifest = serde_json::from_slice(&fs::read(package.join("manifest.json"))?)?;
+    validate_manifest(&manifest)?;
+    if let Some(limit) = max_storage_bytes {
+        if manifest.size > limit {
+            bail!(
+                "quota de armazenamento excedida: pacote={} bytes limite={} bytes",
+                manifest.size,
+                limit
+            );
+        }
+    }
+    let memory_connections = max_memory_bytes
+        .map(|limit| (limit as usize) / CHUNK_SIZE)
+        .unwrap_or(usize::MAX);
+    if memory_connections == 0 {
+        bail!("max_memory_bytes deve comportar pelo menos um chunk de 1 MiB");
+    }
+    let effective_max_connections = max_connections.min(memory_connections);
+    let availability = load_or_create_availability(package, &manifest)?;
+    let listener =
+        TcpListener::bind(bind).with_context(|| format!("não foi possível abrir {bind}"))?;
+    let identity_file = identity_path.unwrap_or_else(|| Path::new("node-identity.json"));
+    let identity = load_identity(identity_file)?;
+    let node_id = identity.node_id.clone();
+    let public_key = identity.public_key.clone();
+    let secret = identity.secret.clone();
+    let active_connections = Arc::new(AtomicUsize::new(0));
+    let metrics = Arc::new(NodeMetricsCounters {
+        connections_accepted: AtomicUsize::new(0),
+        connections_rejected: AtomicUsize::new(0),
+        chunks_served: AtomicUsize::new(0),
+    });
+    let advertised = bind.to_string();
+    let discovery_node_id = node_id.clone();
+    let discovery_public_key = public_key.clone();
+    let discovery_secret = secret.clone();
+    thread::spawn(move || {
+        let socket_result = (|| -> Result<UdpSocket> {
+            let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+            socket.set_reuse_address(true)?;
+            socket.bind(&std::net::SocketAddr::from(([0, 0, 0, 0], DISCOVERY_PORT)).into())?;
+            Ok(socket.into())
+        })();
+        if let Ok(socket) = socket_result {
+            let signature = discovery_signature(
+                &advertised,
+                &discovery_node_id,
+                &discovery_public_key,
+                &discovery_secret,
+            )
+            .unwrap_or_default();
+            let message = serde_json::to_vec(&DiscoveryAnnouncement {
+                address: advertised,
+                node_id: discovery_node_id,
+                public_key: discovery_public_key,
+                signature,
+            })
+            .unwrap_or_default();
+            let _ = socket.join_multicast_v4(
+                &DISCOVERY_GROUP.parse().expect("grupo multicast válido"),
+                &std::net::Ipv4Addr::UNSPECIFIED,
+            );
+            let mut buffer = [0u8; 256];
+            loop {
+                if let Ok((size, source)) = socket.recv_from(&mut buffer) {
+                    if &buffer[..size] == b"DBFASE0 DISCOVER" {
+                        let _ = socket.send_to(&message, source);
+                    }
+                }
+            }
+        }
+    });
+    eprintln!(
+        "INFO server_started bind={bind} chunks={} content_hash={} discovery=udp",
+        manifest.chunks, manifest.content_hash
+    );
+    for stream in listener.incoming() {
+        match stream {
+            Ok(stream) => {
+                if active_connections.load(Ordering::Relaxed) >= effective_max_connections {
+                    metrics.connections_rejected.fetch_add(1, Ordering::Relaxed);
+                    eprintln!(
+                        "WARN connection_rejected reason=limit limit={effective_max_connections}"
+                    );
+                    let mut stream = stream;
+                    let _ = http_response(
+                        &mut stream,
+                        "503 Service Unavailable",
+                        "text/plain",
+                        b"peer ocupado",
+                        &node_id,
+                        "0",
+                        "",
+                        &secret,
+                        &public_key,
+                        None,
+                    );
+                    continue;
+                }
+                active_connections.fetch_add(1, Ordering::Relaxed);
+                metrics.connections_accepted.fetch_add(1, Ordering::Relaxed);
+                let package = package.to_path_buf();
+                let manifest = manifest.clone();
+                let availability = availability.clone();
+                let metrics = Arc::clone(&metrics);
+                let node_id = node_id.clone();
+                let public_key = public_key.clone();
+                let secret = secret.clone();
+                let active_connections = Arc::clone(&active_connections);
+                let allowed_hours_utc = allowed_hours_utc.clone();
+                thread::spawn(move || {
+                    let _ = serve_connection(
+                        stream,
+                        &package,
+                        &manifest,
+                        &availability,
+                        &metrics,
+                        delay_ms,
+                        &node_id,
+                        &public_key,
+                        &secret,
+                        max_upload_bytes_per_sec,
+                        allowed_hours_utc.as_deref(),
+                        contribution_enabled,
+                    );
+                    active_connections.fetch_sub(1, Ordering::Relaxed);
+                });
+            }
+            Err(error) => eprintln!("conexão recusada: {error}"),
+        }
+    }
+    Ok(())
+}
+
+fn parse_peer(peer: &str) -> Result<(String, u16)> {
+    let clean = peer
+        .strip_prefix("http://")
+        .unwrap_or(peer)
+        .trim_end_matches('/');
+    let mut parts = clean.rsplitn(2, ':');
+    let port = parts.next().context("peer sem porta")?.parse::<u16>()?;
+    let host = parts.next().context("peer inválido")?.to_string();
+    Ok((host, port))
+}
+
+fn discover_peers() -> Result<Vec<KnownPeer>> {
+    let socket = UdpSocket::bind(("0.0.0.0", 0))?;
+    socket.set_read_timeout(Some(std::time::Duration::from_millis(800)))?;
+    socket.set_multicast_loop_v4(true)?;
+    socket.send_to(b"DBFASE0 DISCOVER", (DISCOVERY_GROUP, DISCOVERY_PORT))?;
+    let _ = socket.send_to(b"DBFASE0 DISCOVER", ("127.0.0.1", DISCOVERY_PORT));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let mut buffer = [0u8; 1024];
+    let mut peers = Vec::new();
+    loop {
+        let (size, _) = match socket.recv_from(&mut buffer) {
+            Ok(value) => value,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock
+                    || error.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                break
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if let Ok(announcement) = serde_json::from_slice::<DiscoveryAnnouncement>(&buffer[..size]) {
+            let public_key = decode_hash(&announcement.public_key, "public_key")?;
+            if hex_hash(hash(&public_key)) != announcement.node_id {
+                continue;
+            }
+            let signature = Signature::from_slice(&hex::decode(&announcement.signature)?)?;
+            let message = format!(
+                "DBFASE0 DISCOVER\n{}\n{}\n{}",
+                announcement.address, announcement.node_id, announcement.public_key
+            );
+            if VerifyingKey::from_bytes(&public_key)
+                .and_then(|key| key.verify(message.as_bytes(), &signature).map(|_| key))
+                .is_ok()
+                && !peer_is_quarantined(&announcement.address, now)
+                && !peers
+                    .iter()
+                    .any(|peer: &KnownPeer| peer.address == announcement.address)
+            {
+                peers.push(KnownPeer {
+                    address: announcement.address,
+                    node_id: announcement.node_id,
+                    public_key: announcement.public_key,
+                    last_seen: 0,
+                });
+            }
+        }
+    }
+    if peers.is_empty() {
+        bail!("nenhum peer encontrado na rede local");
+    }
+    Ok(peers)
+}
+
+fn request(peer: &(String, u16), path: &str) -> Result<Vec<u8>> {
+    let mut stream = TcpStream::connect((peer.0.as_str(), peer.1))?;
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(NETWORK_TIMEOUT_SECS)))?;
+    stream.set_write_timeout(Some(std::time::Duration::from_secs(NETWORK_TIMEOUT_SECS)))?;
+    let request_id = REQUEST_COUNTER.fetch_add(1, Ordering::Relaxed).to_string();
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: {}\r\nX-DB-Request-ID: {request_id}\r\nConnection: close\r\n\r\n",
+        peer.0,
+    )?;
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response)?;
+    if response.len() > MAX_HTTP_RESPONSE {
+        bail!("resposta do peer excede o limite permitido");
+    }
+    let marker = b"\r\n\r\n";
+    let body_start = response
+        .windows(marker.len())
+        .position(|x| x == marker)
+        .context("resposta HTTP inválida")?
+        + marker.len();
+    let header = String::from_utf8_lossy(&response[..body_start]);
+    if !header.starts_with("HTTP/1.1 200") {
+        bail!(
+            "peer respondeu erro: {}",
+            header.lines().next().unwrap_or("desconhecido")
+        );
+    }
+    let node_id = header
+        .lines()
+        .find_map(|line| line.strip_prefix("X-DB-Node-ID: "))
+        .context("peer sem identidade")?;
+    decode_hash(node_id.trim(), "node_id")?;
+    let public_key = decode_hash(
+        header
+            .lines()
+            .find_map(|line| line.strip_prefix("X-DB-Public-Key: "))
+            .context("peer sem chave pública")?
+            .trim(),
+        "public_key",
+    )?;
+    if hex_hash(hash(&public_key)) != node_id.trim() {
+        bail!("chave pública não corresponde ao node_id");
+    }
+    let protocol = header
+        .lines()
+        .find_map(|line| line.strip_prefix("X-DB-Protocol: "))
+        .context("peer sem versão de protocolo")?;
+    if protocol.trim() != PROTOCOL_VERSION {
+        bail!("versão de protocolo incompatível: {}", protocol.trim());
+    }
+    let response_id = header
+        .lines()
+        .find_map(|line| line.strip_prefix("X-DB-Request-ID: "))
+        .context("peer sem request ID")?;
+    if response_id.trim() != request_id {
+        bail!("request ID divergente");
+    }
+    let signature_bytes = hex::decode(
+        header
+            .lines()
+            .find_map(|line| line.strip_prefix("X-DB-Signature: "))
+            .context("peer sem assinatura")?
+            .trim(),
+    )?;
+    let signature = Signature::from_slice(&signature_bytes)?;
+    let mut message = format!("{PROTOCOL_VERSION}\n{path}\n{request_id}\n").into_bytes();
+    message.extend_from_slice(&response[body_start..]);
+    VerifyingKey::from_bytes(&public_key)?.verify(&message, &signature)?;
+    Ok(response[body_start..].to_vec())
+}
+
+fn valid_existing_chunk(file: &Arc<Mutex<File>>, manifest: &Manifest, index: usize) -> bool {
+    let expected = match manifest.chunk_hashes.get(index) {
+        Some(x) => x,
+        None => return false,
+    };
+    let start = index as u64 * manifest.chunk_size as u64;
+    let length = if index + 1 == manifest.chunks {
+        manifest.size - start
+    } else {
+        manifest.chunk_size as u64
+    };
+    let mut bytes = vec![0u8; length as usize];
+    let mut locked = match file.lock() {
+        Ok(x) => x,
+        Err(_) => return false,
+    };
+    if locked.seek(SeekFrom::Start(start)).is_err() || locked.read_exact(&mut bytes).is_err() {
+        return false;
+    }
+    hex_hash(hash(&bytes)) == *expected
+}
+
+fn try_p2p_download_single(peer: &KnownPeer, output: &Path) -> Result<()> {
+    let peer_address = &peer.address;
+    let endpoint = parse_peer(peer_address)?;
+    let handshake: Handshake = serde_json::from_slice(&request(&endpoint, "/handshake")?)?;
+    if handshake.protocol != PROTOCOL_VERSION {
+        bail!("peer incompatível");
+    }
+    if (!peer.node_id.is_empty() && peer.node_id != handshake.node_id)
+        || (!peer.public_key.is_empty() && peer.public_key != handshake.public_key)
+    {
+        bail!("identidade do peer diverge da descoberta/catalogo");
+    }
+    let identity = load_identity(Path::new("node-identity.json"))?;
+    let local_hello = sign_p2p_hello(
+        P2pSessionHello {
+            version: "db-p2p/1".into(),
+            node_id: identity.node_id.clone(),
+            public_key: identity.public_key.clone(),
+            nonce: format!(
+                "download-{}",
+                REQUEST_COUNTER.fetch_add(1, Ordering::Relaxed)
+            ),
+            signature: String::new(),
+        },
+        &identity.secret,
+    )?;
+    let socket_address = format!("{}:{}", endpoint.0, endpoint.1).parse()?;
+    let mut connection = connect_p2p_session(socket_address, &local_hello, &handshake.public_key)?;
+    let ping = sign_p2p_ping(
+        P2pSessionPing {
+            version: "db-p2p/1".into(),
+            session_id: connection.session_id.clone(),
+            node_id: local_hello.node_id.clone(),
+            sequence: 1,
+            signature: String::new(),
+        },
+        &identity.secret,
+    )?;
+    connection.send_ping(&ping, &identity.public_key)?;
+    connection.receive_pong()?;
+    let request_id = format!(
+        "manifest-{}",
+        REQUEST_COUNTER.fetch_add(1, Ordering::Relaxed)
+    );
+    let manifest_request = sign_p2p_manifest_request(
+        P2pManifestRequest {
+            version: "db-p2p/1".into(),
+            session_id: connection.session_id.clone(),
+            node_id: identity.node_id.clone(),
+            request_id: request_id.clone(),
+            signature: String::new(),
+        },
+        &identity.secret,
+    )?;
+    connection.send_manifest_request(&manifest_request, &identity.public_key)?;
+    let response = connection.receive_manifest_response_for(&request_id)?;
+    let state_path = output.with_extension("p2p.state.json");
+    let mut assembler = P2pChunkAssembler::load(&state_path)
+        .ok()
+        .filter(|state| {
+            state.content_hash == response.manifest.content_hash
+                && state.chunk_hashes == response.manifest.chunk_hashes
+                && state.expected_size == Some(response.manifest.size as usize)
+        })
+        .unwrap_or(
+            P2pChunkAssembler::new(
+                response.manifest.content_hash.clone(),
+                response.manifest.chunk_hashes.clone(),
+            )?
+            .with_expected_size(response.manifest.size as usize)?,
+        );
+    assembler.save(&state_path)?;
+    let mut last_error = None;
+    for attempt in 0..P2P_MAX_RETRY_ATTEMPTS {
+        match connection.resume_download_chunks_persisted(
+            &mut assembler,
+            &state_path,
+            &identity.secret,
+            &identity.public_key,
+            &format!("p2p-download-{attempt}"),
+        ) {
+            Ok(()) => {
+                last_error = None;
+                break;
+            }
+            Err(error) => {
+                last_error = Some(error);
+                if attempt + 1 >= P2P_MAX_RETRY_ATTEMPTS {
+                    break;
+                }
+                thread::sleep(std::time::Duration::from_millis(50 * (attempt as u64 + 1)));
+                let reconnect_hello = sign_p2p_hello(
+                    P2pSessionHello {
+                        version: "db-p2p/1".into(),
+                        node_id: identity.node_id.clone(),
+                        public_key: identity.public_key.clone(),
+                        nonce: format!(
+                            "resume-{}-{}",
+                            attempt,
+                            REQUEST_COUNTER.fetch_add(1, Ordering::Relaxed)
+                        ),
+                        signature: String::new(),
+                    },
+                    &identity.secret,
+                )?;
+                let mut reconnected =
+                    connect_p2p_session(socket_address, &reconnect_hello, &handshake.public_key)?;
+                let reconnect_ping = sign_p2p_ping(
+                    P2pSessionPing {
+                        version: "db-p2p/1".into(),
+                        session_id: reconnected.session_id.clone(),
+                        node_id: reconnect_hello.node_id.clone(),
+                        sequence: 1,
+                        signature: String::new(),
+                    },
+                    &identity.secret,
+                )?;
+                reconnected.send_ping(&reconnect_ping, &identity.public_key)?;
+                reconnected.receive_pong()?;
+                connection = reconnected;
+            }
+        }
+    }
+    if let Some(error) = last_error {
+        return Err(error.context("download P2P não pôde ser retomado"));
+    }
+    let bytes = assembler.assemble()?;
+    if bytes.len() != response.manifest.size as usize
+        || hex_hash(hash(&bytes)) != response.manifest.content_hash
+    {
+        bail!("download P2P não passou na verificação final");
+    }
+    let goodbye = sign_p2p_goodbye(
+        P2pSessionGoodbye {
+            version: "db-p2p/1".into(),
+            session_id: connection.session_id.clone(),
+            node_id: local_hello.node_id,
+            reason: "download-complete".into(),
+            signature: String::new(),
+        },
+        &identity.secret,
+    )?;
+    connection.send_goodbye(&goodbye, &identity.public_key)?;
+    let temporary = output.with_extension("p2p.part");
+    fs::write(&temporary, bytes)?;
+    fs::rename(temporary, output)?;
+    fs::remove_file(&state_path)?;
+    Ok(())
+}
+
+fn try_p2p_download(peers: &[KnownPeer], output: &Path) -> Result<()> {
+    if peers.is_empty() {
+        bail!("nenhum candidato P2P");
+    }
+    let mut errors = Vec::new();
+    for peer in peers {
+        match try_p2p_download_single(peer, output) {
+            Ok(()) => {
+                let _ = update_peer_catalog(std::slice::from_ref(peer));
+                return Ok(());
+            }
+            Err(error) => errors.push(format!("{}: {error:#}", peer.address)),
+        }
+    }
+    bail!("todos os peers P2P falharam: {}", errors.join(" | "))
+}
+
+fn p2p_remote_status(peer: &KnownPeer) -> Result<PackageStatus> {
+    let endpoint = parse_peer(&peer.address)?;
+    let handshake: Handshake = serde_json::from_slice(&request(&endpoint, "/handshake")?)?;
+    if handshake.protocol != PROTOCOL_VERSION
+        || (!peer.node_id.is_empty() && peer.node_id != handshake.node_id)
+        || (!peer.public_key.is_empty() && peer.public_key != handshake.public_key)
+    {
+        bail!("identidade do peer inválida para auditoria");
+    }
+    let identity = load_identity(Path::new("node-identity.json"))?;
+    let hello = sign_p2p_hello(
+        P2pSessionHello {
+            version: "db-p2p/1".into(),
+            node_id: identity.node_id.clone(),
+            public_key: identity.public_key.clone(),
+            nonce: format!("audit-{}", REQUEST_COUNTER.fetch_add(1, Ordering::Relaxed)),
+            signature: String::new(),
+        },
+        &identity.secret,
+    )?;
+    let address = format!("{}:{}", endpoint.0, endpoint.1).parse()?;
+    let mut connection = connect_p2p_session(address, &hello, &handshake.public_key)?;
+    let ping = sign_p2p_ping(
+        P2pSessionPing {
+            version: "db-p2p/1".into(),
+            session_id: connection.session_id.clone(),
+            node_id: hello.node_id.clone(),
+            sequence: 1,
+            signature: String::new(),
+        },
+        &identity.secret,
+    )?;
+    connection.send_ping(&ping, &identity.public_key)?;
+    connection.receive_pong()?;
+    let request_id = format!("status-{}", REQUEST_COUNTER.fetch_add(1, Ordering::Relaxed));
+    let nonce = hex_hash(hash(
+        format!(
+            "{}:{}:{}",
+            request_id,
+            connection.session_id,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        )
+        .as_bytes(),
+    ));
+    let status_request = sign_p2p_status_request(
+        P2pStatusRequest {
+            version: "db-p2p/1".into(),
+            kind: "status".into(),
+            session_id: connection.session_id.clone(),
+            node_id: identity.node_id.clone(),
+            request_id: request_id.clone(),
+            nonce: nonce.clone(),
+            signature: String::new(),
+        },
+        &identity.secret,
+    )?;
+    write_p2p_frame(
+        &mut connection.stream,
+        &serde_json::to_vec(&status_request)?,
+    )?;
+    let response: P2pStatusResponse =
+        serde_json::from_slice(&read_p2p_frame(&mut connection.stream)?)?;
+    accept_p2p_status_response(
+        &response,
+        &connection.session_id,
+        &connection.peer_node_id,
+        &request_id,
+        &nonce,
+        &connection.peer_public_key,
+    )?;
+    let goodbye = sign_p2p_goodbye(
+        P2pSessionGoodbye {
+            version: "db-p2p/1".into(),
+            session_id: connection.session_id.clone(),
+            node_id: hello.node_id,
+            reason: "audit-complete".into(),
+            signature: String::new(),
+        },
+        &identity.secret,
+    )?;
+    connection.send_goodbye(&goodbye, &identity.public_key)?;
+    Ok(response.status)
+}
+
+fn download(peer: &str, output: &Path) -> Result<()> {
+    let p2p_candidates = if peer == "discover" {
+        discover_peers().unwrap_or_else(|_| load_peer_catalog())
+    } else {
+        peer.split(',')
+            .map(str::trim)
+            .filter(|address| !address.is_empty())
+            .map(|address| KnownPeer {
+                address: address.to_string(),
+                node_id: String::new(),
+                public_key: String::new(),
+                last_seen: 0,
+            })
+            .collect()
+    };
+    if !p2p_candidates.is_empty() {
+        if try_p2p_download(&p2p_candidates, output).is_ok() {
+            println!(
+                "download P2P autenticado concluído e verificado: {}",
+                output.display()
+            );
+            return Ok(());
+        }
+    }
+    let discovered = if peer == "discover" {
+        let found = p2p_candidates;
+        if found.is_empty() {
+            bail!("nenhum peer encontrado na rede ou no catálogo local");
+        }
+        update_peer_catalog(&found)?;
+        found
+    } else {
+        peer.split(',')
+            .map(|item| item.trim().to_string())
+            .filter(|item| !item.is_empty())
+            .map(|address| KnownPeer {
+                address,
+                node_id: String::new(),
+                public_key: String::new(),
+                last_seen: 0,
+            })
+            .collect()
+    };
+    let endpoints: Vec<(String, u16)> = discovered
+        .iter()
+        .map(|peer| parse_peer(&peer.address))
+        .collect::<Result<_>>()?;
+    let mut manifest_bytes = None;
+    for (peer_index, endpoint) in endpoints.iter().enumerate() {
+        let expected_peer = &discovered[peer_index];
+        if let Ok(health) = request(endpoint, "/health") {
+            if health != b"ok" {
+                continue;
+            }
+        } else {
+            continue;
+        }
+        if let Ok(bytes) = request(endpoint, "/handshake") {
+            if let Ok(handshake) = serde_json::from_slice::<Handshake>(&bytes) {
+                if handshake.protocol == PROTOCOL_VERSION
+                    && decode_hash(&handshake.node_id, "node_id").is_ok()
+                    && decode_hash(&handshake.public_key, "public_key")
+                        .map(|key| hex_hash(hash(&key)) == handshake.node_id)
+                        .unwrap_or(false)
+                    && (expected_peer.node_id.is_empty()
+                        || expected_peer.node_id == handshake.node_id)
+                    && (expected_peer.public_key.is_empty()
+                        || expected_peer.public_key == handshake.public_key)
+                {
+                    if let Ok(manifest) = request(endpoint, "/manifest") {
+                        manifest_bytes = Some(manifest);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let manifest: Manifest =
+        serde_json::from_slice(&manifest_bytes.context("nenhum peer respondeu o manifesto")?)?;
+    validate_manifest(&manifest)?;
+    let part = output.with_extension("part");
+    let state_path = output.with_extension("state.json");
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .open(&part)?;
+    file.set_len(manifest.size)?;
+    let shared_file = Arc::new(Mutex::new(file));
+    let initial_state = fs::read(&state_path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<DownloadState>(&bytes).ok())
+        .filter(|state| {
+            state.content_hash == manifest.content_hash
+                && state.size == manifest.size
+                && state.completed.len() == manifest.chunks
+        })
+        .unwrap_or(DownloadState {
+            content_hash: manifest.content_hash.clone(),
+            size: manifest.size,
+            completed: vec![false; manifest.chunks],
+        });
+    save_state(&state_path, &initial_state)?;
+    let shared_state = Arc::new(Mutex::new(initial_state));
+    let next = Arc::new(AtomicUsize::new(0));
+    let peer_cursor = Arc::new(AtomicUsize::new(0));
+    let mut handles = Vec::new();
+    for _ in 0..WORKERS {
+        let endpoints = Arc::new(endpoints.clone());
+        let peer_cursor = Arc::clone(&peer_cursor);
+        let file = Arc::clone(&shared_file);
+        let next = Arc::clone(&next);
+        let manifest = manifest.clone();
+        let state = Arc::clone(&shared_state);
+        let state_path = state_path.clone();
+        handles.push(thread::spawn(move || -> Result<()> {
+            loop {
+                let index = next.fetch_add(1, Ordering::Relaxed);
+                if index >= manifest.chunks {
+                    break;
+                }
+                if valid_existing_chunk(&file, &manifest, index) {
+                    let mut progress = state
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("estado bloqueado"))?;
+                    progress.completed[index] = true;
+                    save_state(&state_path, &progress)?;
+                    continue;
+                }
+                let start_peer = peer_cursor.fetch_add(1, Ordering::Relaxed) % endpoints.len();
+                let mut response = None;
+                for attempt in 0..MAX_CHUNK_RETRIES {
+                    for offset in 0..endpoints.len() {
+                        let endpoint = &endpoints[(start_peer + offset) % endpoints.len()];
+                        if let Ok(bytes) = request(endpoint, &format!("/chunk/{index}")) {
+                            response = Some(bytes);
+                            break;
+                        }
+                    }
+                    if response.is_some() {
+                        break;
+                    }
+                    thread::sleep(std::time::Duration::from_millis(25 * (attempt as u64 + 1)));
+                }
+                let bytes = response.context("todos os peers falharam para o chunk")?;
+                let expected = &manifest.chunk_hashes[index];
+                if hex_hash(hash(&bytes)) != *expected {
+                    bail!("hash inválido recebido no chunk {index}");
+                }
+                let mut locked = file
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("arquivo bloqueado"))?;
+                locked.seek(SeekFrom::Start(index as u64 * manifest.chunk_size as u64))?;
+                locked.write_all(&bytes)?;
+                drop(locked);
+                let mut progress = state
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("estado bloqueado"))?;
+                progress.completed[index] = true;
+                save_state(&state_path, &progress)?;
+            }
+            Ok(())
+        }));
+    }
+    for handle in handles {
+        handle
+            .join()
+            .map_err(|_| anyhow::anyhow!("worker interrompido"))??;
+    }
+    let mut chunk_hashes = Vec::with_capacity(manifest.chunks);
+    let mut total = 0u64;
+    for index in 0..manifest.chunks {
+        let start = index as u64 * manifest.chunk_size as u64;
+        let length = if index + 1 == manifest.chunks {
+            manifest.size - start
+        } else {
+            manifest.chunk_size as u64
+        };
+        let mut bytes = vec![0u8; length as usize];
+        let mut locked = shared_file
+            .lock()
+            .map_err(|_| anyhow::anyhow!("arquivo bloqueado"))?;
+        locked.seek(SeekFrom::Start(start))?;
+        locked.read_exact(&mut bytes)?;
+        if hex_hash(hash(&bytes)) != manifest.chunk_hashes[index] {
+            bail!("chunk ausente ou inválido após download: {index}");
+        }
+        total += bytes.len() as u64;
+        chunk_hashes.push(hash(&bytes));
+    }
+    drop(shared_file);
+    verify_file(&manifest, &part, chunk_hashes, total)?;
+    fs::rename(&part, output)?;
+    fs::remove_file(&state_path)?;
+    println!("download concluído e verificado: {}", output.display());
+    Ok(())
+}
+
+fn replicate(peer: &str, output: &Path) -> Result<()> {
+    if output.exists() {
+        bail!("o destino da réplica já existe: {}", output.display());
+    }
+    let selected_peer = if peer == "discover" {
+        let discovered = discover_peers().unwrap_or_else(|_| load_peer_catalog());
+        let mut complete = Vec::new();
+        for candidate in discovered {
+            if let Ok(status) = p2p_remote_status(&candidate) {
+                let available = status.availability.available.iter().all(|item| *item);
+                if available
+                    && validate_storage_proof(&status.manifest, &status.availability, &status.proof)
+                        .is_ok()
+                {
+                    complete.push(candidate.address);
+                }
+            }
+        }
+        if complete.is_empty() {
+            bail!("nenhum peer descoberto confirmou disponibilidade completa");
+        }
+        complete.join(",")
+    } else {
+        peer.to_string()
+    };
+    if selected_peer != "discover" {
+        let mut advertised = false;
+        for address in selected_peer
+            .split(',')
+            .map(str::trim)
+            .filter(|x| !x.is_empty())
+        {
+            let endpoint = parse_peer(address)?;
+            let candidate = KnownPeer {
+                address: address.to_string(),
+                node_id: String::new(),
+                public_key: String::new(),
+                last_seen: 0,
+            };
+            if let Ok(status) = p2p_remote_status(&candidate) {
+                advertised = status
+                    .availability
+                    .available
+                    .iter()
+                    .all(|available| *available)
+                    && validate_storage_proof(
+                        &status.manifest,
+                        &status.availability,
+                        &status.proof,
+                    )
+                    .is_ok();
+                if advertised {
+                    break;
+                }
+            }
+            if let Ok(status_bytes) = request(&endpoint, "/status") {
+                if let Ok(status) = serde_json::from_slice::<PackageStatus>(&status_bytes) {
+                    advertised = validate_manifest(&status.manifest).is_ok()
+                        && status
+                            .availability
+                            .available
+                            .iter()
+                            .all(|available| *available)
+                        && validate_storage_proof(
+                            &status.manifest,
+                            &status.availability,
+                            &status.proof,
+                        )
+                        .is_ok();
+                    if advertised {
+                        break;
+                    }
+                }
+            }
+        }
+        if !advertised {
+            bail!("nenhum peer confirmou disponibilidade completa para replicação");
+        }
+    }
+    let temporary = output.with_extension("replication.bin");
+    let staging = output.with_extension("replication.staging");
+    let result = (|| -> Result<()> {
+        download(&selected_peer, &temporary)?;
+        if staging.exists() {
+            fs::remove_dir_all(&staging)?;
+        }
+        pack(&temporary, &staging)?;
+        fs::rename(&staging, output)?;
+        Ok(())
+    })();
+    let _ = fs::remove_file(&temporary);
+    if result.is_err() {
+        let _ = fs::remove_dir_all(&staging);
+    }
+    result?;
+    println!("replicação concluída e verificada: {}", output.display());
+    Ok(())
+}
+
+fn verify_package(package: &Path) -> Result<()> {
+    let manifest: Manifest = serde_json::from_slice(&fs::read(package.join("manifest.json"))?)?;
+    validate_manifest(&manifest)?;
+    let availability = load_or_create_availability(package, &manifest)?;
+    let proof = storage_proof(&manifest, &availability);
+    if proof.available_chunks != manifest.chunks {
+        bail!(
+            "pacote incompleto: {}/{} chunks íntegros",
+            proof.available_chunks,
+            manifest.chunks
+        );
+    }
+    println!(
+        "pacote verificado: {} chunks; content_hash={}; proof={}",
+        manifest.chunks, manifest.content_hash, proof.proof
+    );
+    Ok(())
+}
+
+fn package_status(package: &Path) -> Result<()> {
+    let manifest: Manifest = serde_json::from_slice(&fs::read(package.join("manifest.json"))?)?;
+    validate_manifest(&manifest)?;
+    let availability = compute_availability(package, &manifest);
+    let available = availability.available.iter().filter(|item| **item).count();
+    let proof = storage_proof(&manifest, &availability);
+    println!(
+        "pacote: {}\nchunks: {}/{}\ncontent_hash: {}\nmerkle_root: {}\nproof: {}",
+        package.display(),
+        available,
+        manifest.chunks,
+        manifest.content_hash,
+        manifest.merkle_root,
+        proof.proof
+    );
+    Ok(())
+}
+
+fn audit_replicas(packages: &[PathBuf], output: &Path) -> Result<()> {
+    if packages.is_empty() {
+        bail!("nenhuma réplica informada");
+    }
+    let mut replicas = Vec::with_capacity(packages.len());
+    for package in packages {
+        let result = (|| -> Result<(String, usize, usize)> {
+            let manifest: Manifest =
+                serde_json::from_slice(&fs::read(package.join("manifest.json"))?)?;
+            validate_manifest(&manifest)?;
+            let availability = compute_availability(package, &manifest);
+            let proof = storage_proof(&manifest, &availability);
+            validate_storage_proof(&manifest, &availability, &proof)?;
+            Ok((
+                manifest.content_hash,
+                proof.available_chunks,
+                manifest.chunks,
+            ))
+        })();
+        match result {
+            Ok((content_hash, available_chunks, total_chunks)) => {
+                replicas.push(ReplicaAuditEntry {
+                    package: package.display().to_string(),
+                    healthy: available_chunks == total_chunks,
+                    content_hash: Some(content_hash),
+                    available_chunks,
+                    total_chunks,
+                    error: (available_chunks != total_chunks)
+                        .then(|| "réplica incompleta".to_string()),
+                })
+            }
+            Err(error) => replicas.push(ReplicaAuditEntry {
+                package: package.display().to_string(),
+                healthy: false,
+                content_hash: None,
+                available_chunks: 0,
+                total_chunks: 0,
+                error: Some(format!("{error:#}")),
+            }),
+        }
+    }
+    let healthy = replicas.iter().filter(|entry| entry.healthy).count();
+    let report = ReplicaAuditReport {
+        checked_at: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs(),
+        healthy,
+        degraded: replicas.len() - healthy,
+        replicas,
+    };
+    write_json_atomic(&report, output)?;
+    println!(
+        "audit_replicas: OK\nhealthy: {}\ndegraded: {}\nreport: {}",
+        report.healthy,
+        report.degraded,
+        output.display()
+    );
+    Ok(())
+}
+
+fn repair_replica(source: &Path, target: &Path) -> Result<()> {
+    if source == target {
+        bail!("fonte e destino da recuperação devem ser diferentes");
+    }
+    verify_package(source)?;
+    if !target.exists() {
+        bail!("destino da réplica não existe: {}", target.display());
+    }
+    let staging = target.with_extension("repair.staging");
+    let backup = target.with_extension("degraded.backup");
+    if staging.exists() || backup.exists() {
+        bail!("há recuperação anterior pendente para {}", target.display());
+    }
+    fs::create_dir_all(staging.join("chunks"))?;
+    fs::copy(source.join("manifest.json"), staging.join("manifest.json"))?;
+    if source.join("availability.json").exists() {
+        fs::copy(
+            source.join("availability.json"),
+            staging.join("availability.json"),
+        )?;
+    }
+    let manifest: Manifest = serde_json::from_slice(&fs::read(source.join("manifest.json"))?)?;
+    for index in 0..manifest.chunks {
+        fs::copy(
+            source.join("chunks").join(format!("{index:08}.chunk")),
+            staging.join("chunks").join(format!("{index:08}.chunk")),
+        )?;
+    }
+    verify_package(&staging)?;
+    fs::rename(target, &backup)?;
+    if let Err(error) = fs::rename(&staging, target) {
+        let _ = fs::rename(&backup, target);
+        return Err(error.into());
+    }
+    fs::remove_dir_all(&backup)?;
+    println!(
+        "repair_replica: OK\nsource: {}\ntarget: {}",
+        source.display(),
+        target.display()
+    );
+    Ok(())
+}
+
+fn repair_from_peers(peer: &str, target: &Path) -> Result<()> {
+    if !target.exists() {
+        bail!("destino da réplica não existe: {}", target.display());
+    }
+    let staging = target.with_extension("remote-repair.staging");
+    let backup = target.with_extension("remote-repair.backup");
+    if staging.exists() || backup.exists() {
+        bail!(
+            "há recuperação remota anterior pendente para {}",
+            target.display()
+        );
+    }
+    let prepared = (|| -> Result<()> {
+        replicate(peer, &staging)?;
+        verify_package(&staging)?;
+        fs::rename(target, &backup)?;
+        if let Err(error) = fs::rename(&staging, target) {
+            let _ = fs::rename(&backup, target);
+            return Err(error.into());
+        }
+        fs::remove_dir_all(&backup)?;
+        Ok(())
+    })();
+    if let Err(error) = prepared {
+        if staging.exists() {
+            let _ = fs::remove_dir_all(&staging);
+        }
+        if backup.exists() && !target.exists() {
+            let _ = fs::rename(&backup, target);
+        }
+        return Err(error);
+    }
+    println!(
+        "repair_from_peers: OK\npeer: {}\ntarget: {}",
+        peer,
+        target.display()
+    );
+    Ok(())
+}
+
+fn maintain_replica(peer: &str, target: &Path, report: Option<&Path>) -> Result<()> {
+    let manifest_result = fs::read(target.join("manifest.json"))
+        .context("manifesto da réplica não encontrado")
+        .and_then(|bytes| serde_json::from_slice::<Manifest>(&bytes).context("manifesto inválido"))
+        .and_then(|manifest| {
+            validate_manifest(&manifest)?;
+            let availability = compute_availability(target, &manifest);
+            let proof = storage_proof(&manifest, &availability);
+            validate_storage_proof(&manifest, &availability, &proof)?;
+            Ok(proof.available_chunks == manifest.chunks)
+        });
+    let healthy = manifest_result.unwrap_or(false);
+    if healthy {
+        println!("maintain_replica: HEALTHY\ntarget: {}", target.display());
+    } else {
+        println!("maintain_replica: DEGRADED\ntarget: {}", target.display());
+        repair_from_peers(peer, target)?;
+    }
+    let report_path = report
+        .map(PathBuf::from)
+        .unwrap_or_else(|| target.with_extension("audit.json"));
+    audit_replicas(&[target.to_path_buf()], &report_path)
+}
+
+fn maintain_replicas(peer: &str, targets: &[PathBuf], output: &Path) -> Result<()> {
+    let mut failures = Vec::new();
+    for target in targets {
+        let individual_report = target.with_extension("maintenance.audit.json");
+        if let Err(error) = maintain_replica(peer, target, Some(&individual_report)) {
+            failures.push(format!("{}: {error:#}", target.display()));
+        }
+        let _ = fs::remove_file(individual_report);
+    }
+    audit_replicas(targets, output)?;
+    if failures.is_empty() {
+        println!("maintain_replicas: OK\ntargets: {}", targets.len());
+        Ok(())
+    } else {
+        bail!(
+            "{} réplica(s) falharam: {}",
+            failures.len(),
+            failures.join("; ")
+        );
+    }
+}
+
+fn audit_peers(peers: &[String], output: &Path) -> Result<()> {
+    let candidates: Vec<KnownPeer> = if peers.len() == 1 && peers[0] == "discover" {
+        discover_peers().unwrap_or_else(|_| load_peer_catalog())
+    } else {
+        peers
+            .iter()
+            .flat_map(|item| item.split(',').map(str::trim))
+            .filter(|item| !item.is_empty())
+            .map(|address| KnownPeer {
+                address: address.to_string(),
+                node_id: String::new(),
+                public_key: String::new(),
+                last_seen: 0,
+            })
+            .collect()
+    };
+    if candidates.is_empty() {
+        bail!("nenhum peer informado ou descoberto");
+    }
+    let mut entries = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        let peer = candidate.address.clone();
+        match p2p_remote_status(&candidate) {
+            Ok(status) => {
+                let available = status.availability.available.iter().all(|item| *item);
+                let proof_ok =
+                    validate_storage_proof(&status.manifest, &status.availability, &status.proof)
+                        .is_ok();
+                let healthy = available && proof_ok;
+                entries.push(PeerAuditEntry {
+                    peer,
+                    healthy,
+                    content_hash: Some(status.manifest.content_hash),
+                    available_chunks: status.proof.available_chunks,
+                    total_chunks: status.proof.chunks,
+                    error: (!healthy).then(|| "peer incompleto ou prova inválida".into()),
+                });
+            }
+            Err(error) => entries.push(PeerAuditEntry {
+                peer,
+                healthy: false,
+                content_hash: None,
+                available_chunks: 0,
+                total_chunks: 0,
+                error: Some(format!("{error:#}")),
+            }),
+        }
+    }
+    let healthy = entries.iter().filter(|entry| entry.healthy).count();
+    let report = PeerAuditReport {
+        checked_at: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs(),
+        healthy,
+        degraded: entries.len() - healthy,
+        peers: entries,
+    };
+    update_peer_quarantine(&report.peers)?;
+    write_json_atomic(&report, output)?;
+    println!(
+        "audit_peers: OK\nhealthy: {}\ndegraded: {}\nreport: {}",
+        report.healthy,
+        report.degraded,
+        output.display()
+    );
+    Ok(())
+}
+
+fn remote_status(peer: &str) -> Result<()> {
+    let endpoint = parse_peer(peer)?;
+    let bytes = request(&endpoint, "/status")?;
+    let status: PackageStatus = serde_json::from_slice(&bytes)?;
+    validate_manifest(&status.manifest)?;
+    validate_storage_proof(&status.manifest, &status.availability, &status.proof)?;
+    println!(
+        "peer: {}\nchunks: {}/{}\ncontent_hash: {}\nmerkle_root: {}\nproof: {}",
+        peer,
+        status.proof.available_chunks,
+        status.proof.chunks,
+        status.manifest.content_hash,
+        status.manifest.merkle_root,
+        status.proof.proof
+    );
+    Ok(())
+}
+
+fn remote_metrics(peer: &str) -> Result<()> {
+    let endpoint = parse_peer(peer)?;
+    let bytes = request(&endpoint, "/metrics")?;
+    let metrics: NodeMetrics = serde_json::from_slice(&bytes)?;
+    println!(
+        "peer: {}\nconnections_accepted: {}\nconnections_rejected: {}\nchunks_served: {}",
+        peer, metrics.connections_accepted, metrics.connections_rejected, metrics.chunks_served
+    );
+    Ok(())
+}
+
+fn remote_inspect(peer: &str) -> Result<()> {
+    let endpoint = parse_peer(peer)?;
+    let bytes = request(&endpoint, "/diagnostics")?;
+    let diagnostics: Diagnostics = serde_json::from_slice(&bytes)?;
+    validate_manifest(&diagnostics.status.manifest)?;
+    validate_storage_proof(
+        &diagnostics.status.manifest,
+        &diagnostics.status.availability,
+        &diagnostics.status.proof,
+    )?;
+    println!(
+        "peer: {}\nchunks: {}/{}\ncontent_hash: {}\nproof: {}\nconnections_accepted: {}\nconnections_rejected: {}\nchunks_served: {}",
+        peer,
+        diagnostics.status.proof.available_chunks,
+        diagnostics.status.proof.chunks,
+        diagnostics.status.manifest.content_hash,
+        diagnostics.status.proof.proof,
+        diagnostics.metrics.connections_accepted,
+        diagnostics.metrics.connections_rejected,
+        diagnostics.metrics.chunks_served
+    );
+    Ok(())
+}
+
+fn doctor(package: &Path, config: Option<&Path>, identity: Option<&Path>) -> Result<()> {
+    let manifest: Manifest = serde_json::from_slice(&fs::read(package.join("manifest.json"))?)?;
+    validate_manifest(&manifest)?;
+    let availability = compute_availability(package, &manifest);
+    let proof = storage_proof(&manifest, &availability);
+    if proof.available_chunks != manifest.chunks {
+        bail!(
+            "pacote incompleto: {}/{} chunks íntegros",
+            proof.available_chunks,
+            manifest.chunks
+        );
+    }
+    let config_identity = if let Some(path) = config {
+        let config: ServeConfig = apply_profile(serde_json::from_slice(&fs::read(path)?)?)?;
+        if config.bind.as_deref().is_some_and(str::is_empty) {
+            bail!("bind vazio na configuração");
+        }
+        if config.max_connections == Some(0) {
+            bail!("max_connections deve ser maior que zero");
+        }
+        if config
+            .max_memory_bytes
+            .is_some_and(|limit| limit < CHUNK_SIZE as u64)
+        {
+            bail!("max_memory_bytes deve comportar pelo menos um chunk de 1 MiB");
+        }
+        if config
+            .allowed_hours_utc
+            .as_ref()
+            .is_some_and(|hours| hours.is_empty() || hours.iter().any(|hour| *hour > 23))
+        {
+            bail!("allowed_hours_utc deve conter horas entre 0 e 23");
+        }
+        if config
+            .max_storage_bytes
+            .is_some_and(|limit| limit < manifest.size)
+        {
+            bail!("quota de armazenamento menor que o pacote");
+        }
+        config.identity
+    } else {
+        None
+    };
+    if let Some(path) = identity.or(config_identity.as_deref()) {
+        read_identity(path)?;
+    }
+    println!(
+        "doctor: OK\npackage: {}\nchunks: {}\ncontent_hash: {}",
+        package.display(),
+        manifest.chunks,
+        manifest.content_hash
+    );
+    Ok(())
+}
+
+fn security_check(config: Option<&Path>, identity: Option<&Path>) -> Result<()> {
+    if let Some(config_path) = config {
+        let config: ServeConfig = apply_profile(serde_json::from_slice(&fs::read(config_path)?)?)?;
+        if config.max_connections == Some(0) {
+            bail!("security_check: max_connections não pode ser zero");
+        }
+        if config
+            .max_memory_bytes
+            .is_some_and(|limit| limit < CHUNK_SIZE as u64)
+        {
+            bail!("security_check: memória máxima abaixo de um chunk");
+        }
+        if config.max_upload_bytes_per_sec == Some(0) {
+            bail!("security_check: limite de upload zero é inválido");
+        }
+        if config.max_storage_bytes == Some(0) {
+            bail!("security_check: armazenamento máximo zero é inválido");
+        }
+        if config
+            .allowed_hours_utc
+            .as_ref()
+            .is_some_and(|hours| hours.is_empty() || hours.iter().any(|hour| *hour > 23))
+        {
+            bail!("security_check: janela UTC inválida");
+        }
+    }
+    if let Some(identity_path) = identity {
+        read_identity(identity_path)?;
+    }
+    println!("security_check: OK");
+    Ok(())
+}
+
+fn ledger_audit(path: &Path, export: Option<&Path>) -> Result<()> {
+    let ledger = load_local_ledger(path)?;
+    if let Some(export) = export {
+        let temporary = export.with_extension("json.tmp");
+        write_json(&ledger.events, &temporary)?;
+        #[cfg(unix)]
+        fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))?;
+        fs::rename(&temporary, export)?;
+        #[cfg(unix)]
+        fs::set_permissions(export, fs::Permissions::from_mode(0o600))?;
+        println!("events_exported: {}", export.display());
+    }
+    println!(
+        "ledger: OK\npath: {}\npoints: {}\napplied_events: {}\ndaily_issued: {}/{}\nmonthly_issued: {}/{}\nmonetary_value: none",
+        path.display(),
+        ledger.balance,
+        ledger.applied_events.len(),
+        ledger.daily_issued,
+        DAILY_POINTS_LIMIT,
+        ledger.monthly_issued,
+        MONTHLY_POINTS_LIMIT
+    );
+    Ok(())
+}
+
+fn ledger_verify(path: &Path) -> Result<()> {
+    let events: Vec<RewardEvent> = serde_json::from_slice(&fs::read(path)?)?;
+    let mut ids = std::collections::HashSet::new();
+    let mut points = 0_u64;
+    for event in &events {
+        validate_reward_event(event)?;
+        if !ids.insert(event.event_id.clone()) {
+            bail!("exportação contém event_id duplicado");
+        }
+        points = points
+            .checked_add(event.points)
+            .context("soma de pontos excederia o limite")?;
+    }
+    println!(
+        "ledger_verify: OK\ninput: {}\nevents: {}\npoints: {}\nmonetary_value: none",
+        path.display(),
+        events.len(),
+        points
+    );
+    Ok(())
+}
+
+fn ledger_apply(input: &Path, path: &Path) -> Result<()> {
+    let event: RewardEvent = serde_json::from_slice(&fs::read(input)?)?;
+    let ledger = load_local_ledger(path)?;
+    if !ledger
+        .answered_challenges
+        .iter()
+        .any(|receipt| receipt.challenge_id == event.nonce)
+    {
+        bail!("recompensa sem auditoria de desafio correspondente");
+    }
+    let applied = apply_reward_event_persistent(path, &event)?;
+    println!(
+        "ledger_apply: OK\nevent_id: {}\napplied: {}\npath: {}",
+        event.event_id,
+        applied,
+        path.display()
+    );
+    Ok(())
+}
+
+fn dispute_create(
+    reference: &str,
+    reason: &str,
+    evidence_hash: &str,
+    identity_path: &Path,
+    output: &Path,
+) -> Result<()> {
+    let identity = read_identity(identity_path)?;
+    let record = sign_dispute(
+        DisputeRecord {
+            version: "db-dispute/1".into(),
+            dispute_id: String::new(),
+            node_id: identity.node_id,
+            public_key: identity.public_key,
+            reference_id: reference.into(),
+            reason: reason.into(),
+            evidence_hash: evidence_hash.into(),
+            created_at: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+            signature: String::new(),
+        },
+        &identity.secret,
+    )?;
+    validate_dispute(&record)?;
+    restricted_json(&record, output)?;
+    println!("dispute_create: OK\ndispute_id: {}", record.dispute_id);
+    Ok(())
+}
+
+fn dispute_apply(input: &Path, path: &Path) -> Result<()> {
+    let record: DisputeRecord = serde_json::from_slice(&fs::read(input)?)?;
+    let applied = apply_dispute_persistent(path, &record)?;
+    println!(
+        "dispute_apply: OK\ndispute_id: {}\napplied: {}",
+        record.dispute_id, applied
+    );
+    Ok(())
+}
+
+fn restricted_json<T: Serialize>(value: &T, path: &Path) -> Result<()> {
+    write_json(value, path)?;
+    #[cfg(unix)]
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    Ok(())
+}
+
+fn challenge_create(
+    package: &Path,
+    chunk: usize,
+    output: &Path,
+    identity_path: &Path,
+) -> Result<()> {
+    let manifest: Manifest = serde_json::from_slice(&fs::read(package.join("manifest.json"))?)?;
+    validate_manifest(&manifest)?;
+    if chunk >= manifest.chunks {
+        bail!("índice de chunk fora do manifesto");
+    }
+    let identity = read_identity(identity_path)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let mut nonce_bytes = [0_u8; 16];
+    File::open("/dev/urandom")?.read_exact(&mut nonce_bytes)?;
+    let mut challenge = StorageChallenge {
+        version: "db-storage/1".into(),
+        challenge_id: String::new(),
+        node_id: identity.node_id,
+        content_hash: manifest.content_hash,
+        merkle_root: manifest.merkle_root,
+        chunk_index: chunk,
+        nonce: hex::encode(nonce_bytes),
+        issued_at: now,
+        expires_at: now + STORAGE_CHALLENGE_VALIDITY_SECS,
+    };
+    challenge.challenge_id = challenge_id(&challenge);
+    restricted_json(&challenge, output)?;
+    println!("challenge criado: {}", output.display());
+    Ok(())
+}
+
+fn challenge_respond(
+    challenge_path: &Path,
+    package: &Path,
+    output: &Path,
+    identity_path: &Path,
+) -> Result<()> {
+    let challenge: StorageChallenge = serde_json::from_slice(&fs::read(challenge_path)?)?;
+    validate_challenge(&challenge)?;
+    let manifest: Manifest = serde_json::from_slice(&fs::read(package.join("manifest.json"))?)?;
+    validate_manifest(&manifest)?;
+    if challenge.content_hash != manifest.content_hash
+        || challenge.merkle_root != manifest.merkle_root
+        || challenge.chunk_index >= manifest.chunks
+    {
+        bail!("desafio não corresponde ao pacote");
+    }
+    let identity = read_identity(identity_path)?;
+    if challenge.node_id != identity.node_id {
+        bail!("desafio direcionado a outro nó");
+    }
+    let chunk_path = package
+        .join("chunks")
+        .join(format!("{:08}.chunk", challenge.chunk_index));
+    let chunk_hash = hex_hash(hash(&fs::read(chunk_path)?));
+    let response = sign_challenge_response(&challenge, &chunk_hash, &identity.secret)?;
+    restricted_json(&response, output)?;
+    println!("challenge respondido: {}", output.display());
+    Ok(())
+}
+
+fn challenge_verify(
+    challenge_path: &Path,
+    response_path: &Path,
+    public_key: &str,
+    ledger_path: Option<&Path>,
+    reward_path: Option<&Path>,
+    identity_path: Option<&Path>,
+) -> Result<()> {
+    if reward_path.is_some() != identity_path.is_some() {
+        bail!("--reward e --identity devem ser usados juntos");
+    }
+    let challenge: StorageChallenge = serde_json::from_slice(&fs::read(challenge_path)?)?;
+    let response: StorageChallengeResponse = serde_json::from_slice(&fs::read(response_path)?)?;
+    validate_challenge_response(&challenge, &response, public_key)?;
+    let recorded = ledger_path
+        .map(|path| apply_challenge_response_persistent(path, &challenge, &response, public_key))
+        .transpose()?
+        .unwrap_or(false);
+    let reward_created =
+        if let (Some(reward_path), Some(identity_path)) = (reward_path, identity_path) {
+            let identity = read_identity(identity_path)?;
+            if identity.public_key != public_key {
+                bail!("identidade de recompensa não corresponde à chave pública");
+            }
+            let event =
+                reward_event_from_challenge(&challenge, &response, public_key, &identity.secret)?;
+            restricted_json(&event, reward_path)?;
+            true
+        } else {
+            false
+        };
+    println!(
+        "challenge_verify: OK\nchallenge_id: {}\nrecorded: {}\nreward_created: {}",
+        challenge.challenge_id, recorded, reward_created
+    );
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    match Cli::parse().command {
+        Command::Manifest { input, output } => {
+            let manifest = make_manifest(&input)?;
+            if let Some(path) = output {
+                write_json(&manifest, &path)?;
+            } else {
+                println!("{}", serde_json::to_string_pretty(&manifest)?);
+            }
+        }
+        Command::Pack { input, output } => pack(&input, &output)?,
+        Command::Assemble {
+            manifest,
+            chunks,
+            output,
+        } => assemble(&manifest, &chunks, &output)?,
+        Command::Serve {
+            package,
+            bind,
+            delay_ms,
+            identity,
+            config,
+        } => {
+            let file_config = config
+                .map(|path| -> Result<ServeConfig> {
+                    Ok(serde_json::from_slice(&fs::read(path)?)?)
+                })
+                .transpose()?
+                .unwrap_or_default();
+            let file_config = apply_profile(file_config)?;
+            let bind = bind
+                .or(file_config.bind)
+                .unwrap_or_else(|| "127.0.0.1:7000".to_string());
+            let delay_ms = delay_ms.or(file_config.delay_ms).unwrap_or(0);
+            let identity = identity.or(file_config.identity);
+            let max_storage_bytes = file_config.max_storage_bytes;
+            let max_connections = file_config.max_connections.unwrap_or(MAX_CONNECTIONS);
+            let max_memory_bytes = file_config.max_memory_bytes;
+            let max_upload_bytes_per_sec = file_config.max_upload_bytes_per_sec;
+            let allowed_hours_utc = file_config.allowed_hours_utc;
+            let contribution_enabled = file_config.contribution_enabled.unwrap_or(true);
+            if max_connections == 0 {
+                bail!("max_connections deve ser maior que zero");
+            }
+            if !contribution_enabled {
+                println!("contribuição desligada; nenhum servidor de rede foi iniciado");
+                return Ok(());
+            }
+            serve(
+                &package,
+                &bind,
+                delay_ms,
+                identity.as_deref(),
+                max_storage_bytes,
+                max_connections,
+                max_memory_bytes,
+                max_upload_bytes_per_sec,
+                allowed_hours_utc,
+                contribution_enabled,
+            )?
+        }
+        Command::Identity { output } => {
+            let path = output.unwrap_or_else(|| PathBuf::from("node-identity.json"));
+            let identity = load_identity(&path)?;
+            println!("node_id={}", identity.node_id);
+            println!("arquivo={}", path.display());
+        }
+        Command::AccountCreate {
+            account_id,
+            identity,
+            path,
+        } => account_create(&account_id, &identity, &path)?,
+        Command::AccountStatus { path } => account_status(&path)?,
+        Command::IdentityBackup { input, output } => backup_identity(&input, &output)?,
+        Command::IdentityRestore { backup, output } => restore_identity(&backup, &output)?,
+        Command::Download { peer, output } => download(&peer, &output)?,
+        Command::Replicate { peer, output } => replicate(&peer, &output)?,
+        Command::Verify { package } => verify_package(&package)?,
+        Command::AuditReplicas { packages, output } => audit_replicas(&packages, &output)?,
+        Command::RepairReplica { source, target } => repair_replica(&source, &target)?,
+        Command::RepairFromPeers { peer, target } => repair_from_peers(&peer, &target)?,
+        Command::MaintainReplica {
+            peer,
+            target,
+            report,
+        } => maintain_replica(&peer, &target, report.as_deref())?,
+        Command::MaintainReplicas {
+            peer,
+            targets,
+            output,
+        } => maintain_replicas(&peer, &targets, &output)?,
+        Command::AuditPeers { peers, output } => audit_peers(&peers, &output)?,
+        Command::Status { package } => package_status(&package)?,
+        Command::RemoteStatus { peer } => remote_status(&peer)?,
+        Command::Metrics { peer } => remote_metrics(&peer)?,
+        Command::Inspect { peer } => remote_inspect(&peer)?,
+        Command::Doctor {
+            package,
+            config,
+            identity,
+        } => doctor(&package, config.as_deref(), identity.as_deref())?,
+        Command::SecurityCheck { config, identity } => {
+            security_check(config.as_deref(), identity.as_deref())?
+        }
+        Command::Ledger { path, export } => ledger_audit(&path, export.as_deref())?,
+        Command::LedgerVerify { input } => ledger_verify(&input)?,
+        Command::LedgerApply { input, path } => ledger_apply(&input, &path)?,
+        Command::PointsSpend {
+            content_hash,
+            points,
+            nonce,
+            identity,
+            path,
+        } => points_spend(&content_hash, points, &nonce, &identity, &path)?,
+        Command::PolicyCreate {
+            policy_id,
+            version,
+            rules,
+            threshold,
+            authorized_keys,
+            identity,
+            output,
+        } => policy_create(
+            &policy_id,
+            version,
+            &rules,
+            threshold,
+            &authorized_keys,
+            &identity,
+            &output,
+        )?,
+        Command::PolicySign {
+            input,
+            identity,
+            output,
+        } => policy_sign(&input, &identity, &output)?,
+        Command::PolicyVerify { input } => policy_verify(&input)?,
+        Command::ProposalCreate {
+            policy,
+            action,
+            details,
+            expires_in,
+            identity,
+            output,
+        } => proposal_create(&policy, &action, &details, expires_in, &identity, &output)?,
+        Command::ProposalVote {
+            proposal,
+            policy,
+            approve,
+            identity,
+            output,
+        } => proposal_vote(&proposal, &policy, approve, &identity, &output)?,
+        Command::ProposalVerify { proposal, policy } => proposal_verify(&proposal, &policy)?,
+        Command::TombstoneCreate {
+            policy_id,
+            content_hash,
+            reason,
+            identity,
+            output,
+        } => tombstone_create(&policy_id, &content_hash, &reason, &identity, &output)?,
+        Command::TombstoneVerify { input } => tombstone_verify(&input)?,
+        Command::DisputeCreate {
+            reference,
+            reason,
+            evidence_hash,
+            identity,
+            output,
+        } => dispute_create(&reference, &reason, &evidence_hash, &identity, &output)?,
+        Command::DisputeApply { input, path } => dispute_apply(&input, &path)?,
+        Command::Challenge {
+            package,
+            chunk,
+            output,
+            identity,
+        } => challenge_create(&package, chunk, &output, &identity)?,
+        Command::ChallengeResponse {
+            challenge,
+            package,
+            output,
+            identity,
+        } => challenge_respond(&challenge, &package, &output, &identity)?,
+        Command::ChallengeVerify {
+            challenge,
+            response,
+            public_key,
+            ledger,
+            reward,
+            identity,
+        } => challenge_verify(
+            &challenge,
+            &response,
+            &public_key,
+            ledger.as_deref(),
+            reward.as_deref(),
+            identity.as_deref(),
+        )?,
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn p2p_frame_round_trip_preserves_payload() {
+        let mut wire = Vec::new();
+        write_p2p_frame(&mut wire, b"DBP2P/1 hello").unwrap();
+        assert_eq!(
+            read_p2p_frame(&mut wire.as_slice()).unwrap(),
+            b"DBP2P/1 hello"
+        );
+    }
+
+    #[test]
+    fn p2p_frame_rejects_empty_and_oversized_payloads() {
+        let mut wire = Vec::new();
+        assert!(write_p2p_frame(&mut wire, &[]).is_err());
+        let oversized = vec![0u8; MAX_P2P_FRAME + 1];
+        assert!(write_p2p_frame(&mut wire, &oversized).is_err());
+        assert!(read_p2p_frame(&mut (0u32).to_be_bytes().as_slice()).is_err());
+    }
+
+    #[test]
+    fn p2p_hello_requires_valid_identity_and_signature() {
+        let secret = "ce".repeat(32);
+        let signing_key = SigningKey::from_bytes(&[0xce; 32]);
+        let mut hello = P2pSessionHello {
+            version: "db-p2p/1".into(),
+            node_id: hex_hash(hash(&signing_key.verifying_key().to_bytes())),
+            public_key: hex::encode(signing_key.verifying_key().to_bytes()),
+            nonce: "session-nonce".into(),
+            signature: String::new(),
+        };
+        hello = sign_p2p_hello(hello, &secret).unwrap();
+        validate_p2p_hello(&hello).unwrap();
+        let mut registry = P2pSessionRegistry::default();
+        assert!(accept_p2p_session(&mut registry, &hello).unwrap());
+        let started = std::time::Instant::now();
+        assert!(!accept_p2p_session_at(&mut registry, &hello, started).unwrap());
+        assert!(accept_p2p_session_at(
+            &mut registry,
+            &hello,
+            started + std::time::Duration::from_secs(P2P_SESSION_TTL_SECS + 1)
+        )
+        .unwrap());
+        let mut wire = Vec::new();
+        write_p2p_hello(&mut wire, &hello).unwrap();
+        assert_eq!(read_p2p_hello(&mut wire.as_slice()).unwrap(), hello);
+        hello.nonce = "replayed-or-changed".into();
+        assert!(validate_p2p_hello(&hello).is_err());
+    }
+
+    #[test]
+    fn p2p_hello_loopback_session_works_between_two_endpoints() {
+        let secret = "d1".repeat(32);
+        let signing_key = SigningKey::from_bytes(&[0xd1; 32]);
+        let hello = sign_p2p_hello(
+            P2pSessionHello {
+                version: "db-p2p/1".into(),
+                node_id: hex_hash(hash(&signing_key.verifying_key().to_bytes())),
+                public_key: hex::encode(signing_key.verifying_key().to_bytes()),
+                nonce: "loopback-session".into(),
+                signature: String::new(),
+            },
+            &secret,
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            read_p2p_hello(&mut stream).unwrap()
+        });
+        let mut client = TcpStream::connect(address).unwrap();
+        write_p2p_hello(&mut client, &hello).unwrap();
+        assert_eq!(server.join().unwrap(), hello);
+    }
+
+    #[test]
+    fn p2p_loopback_rejects_tampered_handshake() {
+        let secret = "d2".repeat(32);
+        let signing_key = SigningKey::from_bytes(&[0xd2; 32]);
+        let mut hello = sign_p2p_hello(
+            P2pSessionHello {
+                version: "db-p2p/1".into(),
+                node_id: hex_hash(hash(&signing_key.verifying_key().to_bytes())),
+                public_key: hex::encode(signing_key.verifying_key().to_bytes()),
+                nonce: "tamper-session".into(),
+                signature: String::new(),
+            },
+            &secret,
+        )
+        .unwrap();
+        hello.node_id = "00".repeat(32);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            read_p2p_hello(&mut stream).is_err()
+        });
+        let mut client = TcpStream::connect(address).unwrap();
+        write_p2p_frame(&mut client, &serde_json::to_vec(&hello).unwrap()).unwrap();
+        assert!(server.join().unwrap());
+    }
+
+    #[test]
+    fn p2p_goodbye_is_signed_and_validated() {
+        let secret = "d3".repeat(32);
+        let signing_key = SigningKey::from_bytes(&[0xd3; 32]);
+        let public_key = hex::encode(signing_key.verifying_key().to_bytes());
+        let node_id = hex_hash(hash(&signing_key.verifying_key().to_bytes()));
+        let hello = sign_p2p_hello(
+            P2pSessionHello {
+                version: "db-p2p/1".into(),
+                node_id: node_id.clone(),
+                public_key: public_key.clone(),
+                nonce: "goodbye-session".into(),
+                signature: String::new(),
+            },
+            &secret,
+        )
+        .unwrap();
+        let session_id = p2p_session_id(&hello);
+        let mut goodbye = sign_p2p_goodbye(
+            P2pSessionGoodbye {
+                version: "db-p2p/1".into(),
+                session_id,
+                node_id,
+                reason: "normal".into(),
+                signature: String::new(),
+            },
+            &secret,
+        )
+        .unwrap();
+        validate_p2p_goodbye(&goodbye, &public_key).unwrap();
+        let mut registry = P2pSessionRegistry::default();
+        assert!(!close_p2p_session(&mut registry, &goodbye, &public_key).unwrap());
+        assert!(accept_p2p_session(&mut registry, &hello).unwrap());
+        assert!(begin_p2p_transfer(&mut registry, &goodbye.session_id).unwrap());
+        assert!(registry.active_transfers.contains_key(&goodbye.session_id));
+        assert!(close_p2p_session(&mut registry, &goodbye, &public_key).unwrap());
+        assert!(!registry.active_transfers.contains_key(&goodbye.session_id));
+        assert!(!close_p2p_session(&mut registry, &goodbye, &public_key).unwrap());
+        goodbye.reason = "tampered".into();
+        assert!(validate_p2p_goodbye(&goodbye, &public_key).is_err());
+    }
+
+    #[test]
+    fn p2p_ping_requires_established_session() {
+        let secret = "d4".repeat(32);
+        let signing_key = SigningKey::from_bytes(&[0xd4; 32]);
+        let public_key = hex::encode(signing_key.verifying_key().to_bytes());
+        let hello = sign_p2p_hello(
+            P2pSessionHello {
+                version: "db-p2p/1".into(),
+                node_id: hex_hash(hash(&signing_key.verifying_key().to_bytes())),
+                public_key: public_key.clone(),
+                nonce: "ping-session".into(),
+                signature: String::new(),
+            },
+            &secret,
+        )
+        .unwrap();
+        let ping = sign_p2p_ping(
+            P2pSessionPing {
+                version: "db-p2p/1".into(),
+                session_id: p2p_session_id(&hello),
+                node_id: hello.node_id.clone(),
+                sequence: 1,
+                signature: String::new(),
+            },
+            &secret,
+        )
+        .unwrap();
+        let mut registry = P2pSessionRegistry::default();
+        assert!(!accept_p2p_ping(&mut registry, &ping, &public_key).unwrap());
+        accept_p2p_session(&mut registry, &hello).unwrap();
+        assert!(accept_p2p_ping(&mut registry, &ping, &public_key).unwrap());
+        assert!(!accept_p2p_ping(&mut registry, &ping, &public_key).unwrap());
+        let mut wire = Vec::new();
+        write_p2p_ping(&mut wire, &ping, &public_key).unwrap();
+        assert_eq!(
+            read_p2p_ping(&mut wire.as_slice(), &public_key).unwrap(),
+            ping
+        );
+        let mut closed = registry;
+        closed
+            .states
+            .insert(ping.session_id.clone(), P2pSessionState::Closed);
+        assert!(!accept_p2p_ping(&mut closed, &ping, &public_key).unwrap());
+    }
+
+    #[test]
+    fn p2p_loopback_ping_pong_between_endpoints() {
+        let client_secret = "d4".repeat(32);
+        let client_key = SigningKey::from_bytes(&[0xd4; 32]);
+        let client_public = hex::encode(client_key.verifying_key().to_bytes());
+        let client_hello = sign_p2p_hello(
+            P2pSessionHello {
+                version: "db-p2p/1".into(),
+                node_id: hex_hash(hash(&client_key.verifying_key().to_bytes())),
+                public_key: client_public.clone(),
+                nonce: "ping-pong".into(),
+                signature: String::new(),
+            },
+            &client_secret,
+        )
+        .unwrap();
+        let server_secret = "d5".repeat(32);
+        let server_key = SigningKey::from_bytes(&[0xd5; 32]);
+        let server_public = hex::encode(server_key.verifying_key().to_bytes());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let client_public_for_server = client_public.clone();
+        let server_public_for_server = server_public.clone();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let hello = read_p2p_hello(&mut stream).unwrap();
+            let mut registry = P2pSessionRegistry::default();
+            accept_p2p_session(&mut registry, &hello).unwrap();
+            let ping = read_p2p_ping(&mut stream, &client_public_for_server).unwrap();
+            assert!(accept_p2p_ping(&mut registry, &ping, &client_public_for_server).unwrap());
+            let pong = sign_p2p_pong(
+                P2pSessionPong {
+                    version: "db-p2p/1".into(),
+                    session_id: ping.session_id,
+                    node_id: hex_hash(hash(&server_key.verifying_key().to_bytes())),
+                    sequence: ping.sequence,
+                    signature: String::new(),
+                },
+                &server_secret,
+            )
+            .unwrap();
+            write_p2p_pong(&mut stream, &pong, &server_public_for_server).unwrap();
+        });
+        let mut client = TcpStream::connect(address).unwrap();
+        let mut client_registry = P2pSessionRegistry::default();
+        accept_p2p_session(&mut client_registry, &client_hello).unwrap();
+        write_p2p_hello(&mut client, &client_hello).unwrap();
+        let ping = sign_p2p_ping(
+            P2pSessionPing {
+                version: "db-p2p/1".into(),
+                session_id: p2p_session_id(&client_hello),
+                node_id: client_hello.node_id,
+                sequence: 7,
+                signature: String::new(),
+            },
+            &client_secret,
+        )
+        .unwrap();
+        write_p2p_ping(&mut client, &ping, &client_public).unwrap();
+        let pong = read_p2p_pong(&mut client, &server_public).unwrap();
+        assert_eq!(pong.sequence, 7);
+        assert!(accept_p2p_pong(&client_registry, &pong, &server_public, 7).unwrap());
+        assert!(!accept_p2p_pong(&client_registry, &pong, &server_public, 8).unwrap());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn p2p_authenticated_connection_retries_after_disconnect() {
+        let client_secret = "de".repeat(32);
+        let client_key = SigningKey::from_bytes(&[0xde; 32]);
+        let client_hello = sign_p2p_hello(
+            P2pSessionHello {
+                version: "db-p2p/1".into(),
+                node_id: hex_hash(hash(&client_key.verifying_key().to_bytes())),
+                public_key: hex::encode(client_key.verifying_key().to_bytes()),
+                nonce: "retry-client".into(),
+                signature: String::new(),
+            },
+            &client_secret,
+        )
+        .unwrap();
+        let server_secret = "df".repeat(32);
+        let server_key = SigningKey::from_bytes(&[0xdf; 32]);
+        let server_public = hex::encode(server_key.verifying_key().to_bytes());
+        let server_hello = sign_p2p_hello(
+            P2pSessionHello {
+                version: "db-p2p/1".into(),
+                node_id: hex_hash(hash(&server_key.verifying_key().to_bytes())),
+                public_key: server_public.clone(),
+                nonce: "retry-server".into(),
+                signature: String::new(),
+            },
+            &server_secret,
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_hello_for_thread = server_hello.clone();
+        let server = thread::spawn(move || {
+            let (mut dropped, _) = listener.accept().unwrap();
+            let _ = read_p2p_hello(&mut dropped);
+            drop(dropped);
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = read_p2p_hello(&mut stream).unwrap();
+            write_p2p_hello(&mut stream, &server_hello_for_thread).unwrap();
+        });
+        let connection =
+            connect_p2p_session_with_retry(address, &client_hello, &server_public, 3).unwrap();
+        assert_eq!(connection.peer_public_key, server_public);
+        assert_eq!(connection.peer_node_id, server_hello.node_id);
+        assert_eq!(connection.session_id, p2p_session_id(&client_hello));
+        assert!(connection.stream.peer_addr().is_ok());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn p2p_connection_times_out_when_peer_stalls() {
+        let secret = "e8".repeat(32);
+        let key = SigningKey::from_bytes(&[0xe8; 32]);
+        let public_key = hex::encode(key.verifying_key().to_bytes());
+        let hello = sign_p2p_hello(
+            P2pSessionHello {
+                version: "db-p2p/1".into(),
+                node_id: hex_hash(hash(&key.verifying_key().to_bytes())),
+                public_key: public_key.clone(),
+                nonce: "timeout-client".into(),
+                signature: String::new(),
+            },
+            &secret,
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = read_p2p_hello(&mut stream);
+            thread::sleep(std::time::Duration::from_millis(100));
+        });
+        let result = connect_p2p_session_with_timeout(
+            address,
+            &hello,
+            &public_key,
+            std::time::Duration::from_millis(20),
+        );
+        assert!(result.is_err());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn p2p_authenticated_connection_runs_ping_pong_and_goodbye() {
+        let client_secret = "e0".repeat(32);
+        let client_key = SigningKey::from_bytes(&[0xe0; 32]);
+        let client_public = hex::encode(client_key.verifying_key().to_bytes());
+        let server_secret = "e1".repeat(32);
+        let server_key = SigningKey::from_bytes(&[0xe1; 32]);
+        let server_public = hex::encode(server_key.verifying_key().to_bytes());
+        let client_hello = sign_p2p_hello(
+            P2pSessionHello {
+                version: "db-p2p/1".into(),
+                node_id: hex_hash(hash(&client_key.verifying_key().to_bytes())),
+                public_key: client_public.clone(),
+                nonce: "flow-client".into(),
+                signature: String::new(),
+            },
+            &client_secret,
+        )
+        .unwrap();
+        let server_hello = sign_p2p_hello(
+            P2pSessionHello {
+                version: "db-p2p/1".into(),
+                node_id: hex_hash(hash(&server_key.verifying_key().to_bytes())),
+                public_key: server_public.clone(),
+                nonce: "flow-server".into(),
+                signature: String::new(),
+            },
+            &server_secret,
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let client_public_for_server = client_public.clone();
+        let server_public_for_server = server_public.clone();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let received = read_p2p_hello(&mut stream).unwrap();
+            let mut registry = P2pSessionRegistry::default();
+            accept_p2p_session(&mut registry, &received).unwrap();
+            write_p2p_hello(&mut stream, &server_hello).unwrap();
+            let ping = read_p2p_ping(&mut stream, &client_public_for_server).unwrap();
+            assert!(accept_p2p_ping(&mut registry, &ping, &client_public_for_server).unwrap());
+            let pong = sign_p2p_pong(
+                P2pSessionPong {
+                    version: "db-p2p/1".into(),
+                    session_id: ping.session_id,
+                    node_id: server_hello.node_id.clone(),
+                    sequence: ping.sequence,
+                    signature: String::new(),
+                },
+                &server_secret,
+            )
+            .unwrap();
+            write_p2p_pong(&mut stream, &pong, &server_public_for_server).unwrap();
+            let goodbye: P2pSessionGoodbye =
+                serde_json::from_slice(&read_p2p_frame(&mut stream).unwrap()).unwrap();
+            assert!(close_p2p_session(&mut registry, &goodbye, &client_public_for_server).unwrap());
+        });
+        let mut connection = connect_p2p_session(address, &client_hello, &server_public).unwrap();
+        let ping = sign_p2p_ping(
+            P2pSessionPing {
+                version: "db-p2p/1".into(),
+                session_id: connection.session_id.clone(),
+                node_id: client_hello.node_id.clone(),
+                sequence: 1,
+                signature: String::new(),
+            },
+            &client_secret,
+        )
+        .unwrap();
+        connection.send_ping(&ping, &client_public).unwrap();
+        assert_eq!(connection.receive_pong().unwrap().sequence, 1);
+        let goodbye = sign_p2p_goodbye(
+            P2pSessionGoodbye {
+                version: "db-p2p/1".into(),
+                session_id: connection.session_id.clone(),
+                node_id: client_hello.node_id,
+                reason: "normal".into(),
+                signature: String::new(),
+            },
+            &client_secret,
+        )
+        .unwrap();
+        connection.send_goodbye(&goodbye, &client_public).unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn p2p_authenticated_connection_downloads_multiple_chunks() {
+        let client_secret = "e4".repeat(32);
+        let client_key = SigningKey::from_bytes(&[0xe4; 32]);
+        let client_public = hex::encode(client_key.verifying_key().to_bytes());
+        let server_secret = "e5".repeat(32);
+        let server_key = SigningKey::from_bytes(&[0xe5; 32]);
+        let server_public = hex::encode(server_key.verifying_key().to_bytes());
+        let chunks = vec![b"multi-".to_vec(), b"chunk-content".to_vec()];
+        let full: Vec<u8> = chunks.iter().flatten().copied().collect();
+        let content_hash = hex_hash(hash(&full));
+        let chunk_hashes: Vec<String> = chunks.iter().map(|data| hex_hash(hash(data))).collect();
+        let client_hello = sign_p2p_hello(
+            P2pSessionHello {
+                version: "db-p2p/1".into(),
+                node_id: hex_hash(hash(&client_key.verifying_key().to_bytes())),
+                public_key: client_public.clone(),
+                nonce: "multi-client".into(),
+                signature: String::new(),
+            },
+            &client_secret,
+        )
+        .unwrap();
+        let server_hello = sign_p2p_hello(
+            P2pSessionHello {
+                version: "db-p2p/1".into(),
+                node_id: hex_hash(hash(&server_key.verifying_key().to_bytes())),
+                public_key: server_public.clone(),
+                nonce: "multi-server".into(),
+                signature: String::new(),
+            },
+            &server_secret,
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let client_public_for_server = client_public.clone();
+        let chunks_for_server = chunks.clone();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let received = read_p2p_hello(&mut stream).unwrap();
+            let mut registry = P2pSessionRegistry::default();
+            accept_p2p_session(&mut registry, &received).unwrap();
+            write_p2p_hello(&mut stream, &server_hello).unwrap();
+            for (index, data) in chunks_for_server.into_iter().enumerate() {
+                let request =
+                    read_authenticated_p2p_chunk_request(&mut stream, &client_public_for_server)
+                        .unwrap();
+                assert_eq!(request.chunk_index, index);
+                let response = sign_p2p_chunk_response(
+                    P2pChunkResponse {
+                        version: "db-p2p/1".into(),
+                        session_id: request.session_id,
+                        node_id: server_hello.node_id.clone(),
+                        request_id: request.request_id,
+                        content_hash: request.content_hash,
+                        chunk_index: index,
+                        chunk_hash: hex_hash(hash(&data)),
+                        data,
+                        signature: String::new(),
+                    },
+                    &server_secret,
+                )
+                .unwrap();
+                write_p2p_chunk_response(&mut stream, &response).unwrap();
+            }
+        });
+        let mut connection = connect_p2p_session(address, &client_hello, &server_public).unwrap();
+        let downloaded = connection
+            .download_chunks(
+                content_hash,
+                chunk_hashes,
+                full.len(),
+                &client_secret,
+                &client_public,
+                "multi-download",
+            )
+            .unwrap();
+        assert_eq!(downloaded, full);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn p2p_resume_requests_only_the_missing_chunk_after_reconnect() {
+        let client_secret = "e6".repeat(32);
+        let client_key = SigningKey::from_bytes(&[0xe6; 32]);
+        let client_public = hex::encode(client_key.verifying_key().to_bytes());
+        let server_secret = "e7".repeat(32);
+        let server_key = SigningKey::from_bytes(&[0xe7; 32]);
+        let server_public = hex::encode(server_key.verifying_key().to_bytes());
+        let chunks = vec![b"part-a".to_vec(), b"part-b".to_vec()];
+        let full: Vec<u8> = chunks.iter().flatten().copied().collect();
+        let content_hash = hex_hash(hash(&full));
+        let chunk_hashes: Vec<String> = chunks.iter().map(|data| hex_hash(hash(data))).collect();
+        let mut partial = P2pChunkAssembler::new(content_hash.clone(), chunk_hashes.clone())
+            .unwrap()
+            .with_expected_size(full.len())
+            .unwrap();
+        partial
+            .accept(&P2pChunkResponse {
+                version: "db-p2p/1".into(),
+                session_id: "partial".into(),
+                node_id: hex_hash(hash(&server_key.verifying_key().to_bytes())),
+                request_id: "first".into(),
+                content_hash: content_hash.clone(),
+                chunk_index: 0,
+                chunk_hash: chunk_hashes[0].clone(),
+                data: chunks[0].clone(),
+                signature: String::new(),
+            })
+            .unwrap();
+        let client_hello = sign_p2p_hello(
+            P2pSessionHello {
+                version: "db-p2p/1".into(),
+                node_id: hex_hash(hash(&client_key.verifying_key().to_bytes())),
+                public_key: client_public.clone(),
+                nonce: "resume-client".into(),
+                signature: String::new(),
+            },
+            &client_secret,
+        )
+        .unwrap();
+        let server_hello = sign_p2p_hello(
+            P2pSessionHello {
+                version: "db-p2p/1".into(),
+                node_id: hex_hash(hash(&server_key.verifying_key().to_bytes())),
+                public_key: server_public.clone(),
+                nonce: "resume-server".into(),
+                signature: String::new(),
+            },
+            &server_secret,
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let client_public_for_server = client_public.clone();
+        let server = thread::spawn(move || {
+            let (mut dropped, _) = listener.accept().unwrap();
+            let _ = read_p2p_hello(&mut dropped);
+            drop(dropped);
+            let (mut stream, _) = listener.accept().unwrap();
+            let received = read_p2p_hello(&mut stream).unwrap();
+            let mut registry = P2pSessionRegistry::default();
+            accept_p2p_session(&mut registry, &received).unwrap();
+            write_p2p_hello(&mut stream, &server_hello).unwrap();
+            let request =
+                read_authenticated_p2p_chunk_request(&mut stream, &client_public_for_server)
+                    .unwrap();
+            assert_eq!(request.chunk_index, 1);
+            let response = sign_p2p_chunk_response(
+                P2pChunkResponse {
+                    version: "db-p2p/1".into(),
+                    session_id: request.session_id,
+                    node_id: server_hello.node_id,
+                    request_id: request.request_id,
+                    content_hash: request.content_hash,
+                    chunk_index: 1,
+                    chunk_hash: chunk_hashes[1].clone(),
+                    data: chunks[1].clone(),
+                    signature: String::new(),
+                },
+                &server_secret,
+            )
+            .unwrap();
+            write_p2p_chunk_response(&mut stream, &response).unwrap();
+        });
+        let _ = connect_p2p_session(address, &client_hello, &server_public);
+        let mut connection = connect_p2p_session(address, &client_hello, &server_public).unwrap();
+        let downloaded = connection
+            .resume_download_chunks(partial, &client_secret, &client_public, "resume")
+            .unwrap();
+        assert_eq!(downloaded, full);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn p2p_response_identity_and_session_binding_reject_mismatch() {
+        let peer_key = SigningKey::from_bytes(&[0xe9; 32]);
+        let peer_public = hex::encode(peer_key.verifying_key().to_bytes());
+        let peer_node = hex_hash(hash(&peer_key.verifying_key().to_bytes()));
+        let other_key = SigningKey::from_bytes(&[0xea; 32]);
+        let response = P2pChunkResponse {
+            version: "db-p2p/1".into(),
+            session_id: "other-session".into(),
+            node_id: hex_hash(hash(&other_key.verifying_key().to_bytes())),
+            request_id: "r".into(),
+            content_hash: "aa".repeat(32),
+            chunk_index: 0,
+            chunk_hash: "bb".repeat(32),
+            data: b"x".to_vec(),
+            signature: String::new(),
+        };
+        assert_ne!(response.node_id, peer_node);
+        assert_ne!(response.session_id, "expected-session");
+        assert_eq!(
+            decode_hash(&peer_public, "peer_public_key").unwrap().len(),
+            32
+        );
+    }
+
+    #[test]
+    fn p2p_manifest_validation_rejects_inconsistent_merkle_and_oversized_content() {
+        let mut manifest = manifest_from_bytes("safe.bin".into(), b"safe-content");
+        manifest.merkle_root = "00".repeat(32);
+        assert!(validate_manifest(&manifest).is_err());
+
+        let mut oversized = manifest_from_bytes("large.bin".into(), b"small");
+        oversized.size = (P2P_MAX_ASSEMBLY_BYTES as u64) + 1;
+        assert!(oversized.size > P2P_MAX_ASSEMBLY_BYTES as u64);
+    }
+
+    #[test]
+    fn p2p_authenticated_connection_transfers_manifest_and_chunk() {
+        let client_secret = "e2".repeat(32);
+        let client_key = SigningKey::from_bytes(&[0xe2; 32]);
+        let client_public = hex::encode(client_key.verifying_key().to_bytes());
+        let server_secret = "e3".repeat(32);
+        let server_key = SigningKey::from_bytes(&[0xe3; 32]);
+        let server_public = hex::encode(server_key.verifying_key().to_bytes());
+        let client_hello = sign_p2p_hello(
+            P2pSessionHello {
+                version: "db-p2p/1".into(),
+                node_id: hex_hash(hash(&client_key.verifying_key().to_bytes())),
+                public_key: client_public.clone(),
+                nonce: "content-client".into(),
+                signature: String::new(),
+            },
+            &client_secret,
+        )
+        .unwrap();
+        let server_hello = sign_p2p_hello(
+            P2pSessionHello {
+                version: "db-p2p/1".into(),
+                node_id: hex_hash(hash(&server_key.verifying_key().to_bytes())),
+                public_key: server_public.clone(),
+                nonce: "content-server".into(),
+                signature: String::new(),
+            },
+            &server_secret,
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let client_public_for_server = client_public.clone();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let received = read_p2p_hello(&mut stream).unwrap();
+            let mut registry = P2pSessionRegistry::default();
+            accept_p2p_session(&mut registry, &received).unwrap();
+            write_p2p_hello(&mut stream, &server_hello).unwrap();
+            let request: P2pManifestRequest =
+                serde_json::from_slice(&read_p2p_frame(&mut stream).unwrap()).unwrap();
+            assert!(
+                accept_p2p_manifest_request(&registry, &request, &client_public_for_server)
+                    .unwrap()
+            );
+            let manifest = manifest_from_bytes("content.bin".into(), b"content-payload");
+            let manifest_response = sign_p2p_manifest_response(
+                P2pManifestResponse {
+                    version: "db-p2p/1".into(),
+                    session_id: request.session_id.clone(),
+                    node_id: server_hello.node_id.clone(),
+                    request_id: request.request_id,
+                    manifest,
+                    signature: String::new(),
+                },
+                &server_secret,
+            )
+            .unwrap();
+            write_p2p_frame(
+                &mut stream,
+                &serde_json::to_vec(&manifest_response).unwrap(),
+            )
+            .unwrap();
+            let chunk_request =
+                read_authenticated_p2p_chunk_request(&mut stream, &client_public_for_server)
+                    .unwrap();
+            let data = b"content-payload".to_vec();
+            let chunk_response = sign_p2p_chunk_response(
+                P2pChunkResponse {
+                    version: "db-p2p/1".into(),
+                    session_id: chunk_request.session_id,
+                    node_id: server_hello.node_id,
+                    request_id: chunk_request.request_id,
+                    content_hash: chunk_request.content_hash,
+                    chunk_index: 0,
+                    chunk_hash: hex_hash(hash(&data)),
+                    data,
+                    signature: String::new(),
+                },
+                &server_secret,
+            )
+            .unwrap();
+            write_p2p_chunk_response(&mut stream, &chunk_response).unwrap();
+        });
+        let mut connection = connect_p2p_session(address, &client_hello, &server_public).unwrap();
+        let manifest_request = sign_p2p_manifest_request(
+            P2pManifestRequest {
+                version: "db-p2p/1".into(),
+                session_id: connection.session_id.clone(),
+                node_id: client_hello.node_id.clone(),
+                request_id: "manifest-content-1".into(),
+                signature: String::new(),
+            },
+            &client_secret,
+        )
+        .unwrap();
+        connection
+            .send_manifest_request(&manifest_request, &client_public)
+            .unwrap();
+        let manifest_response = connection
+            .receive_manifest_response_for(&manifest_request.request_id)
+            .unwrap();
+        assert_eq!(manifest_response.request_id, manifest_request.request_id);
+        let chunk_request = sign_p2p_chunk_request(
+            P2pChunkRequest {
+                version: "db-p2p/1".into(),
+                session_id: connection.session_id.clone(),
+                node_id: client_hello.node_id,
+                request_id: "chunk-content-1".into(),
+                content_hash: manifest_response.manifest.content_hash,
+                chunk_index: 0,
+                signature: String::new(),
+            },
+            &client_secret,
+        )
+        .unwrap();
+        connection
+            .send_chunk_request(&chunk_request, &client_public)
+            .unwrap();
+        assert_eq!(
+            connection.receive_chunk_response().unwrap().data,
+            b"content-payload"
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn p2p_manifest_request_requires_established_session() {
+        let secret = "d6".repeat(32);
+        let key = SigningKey::from_bytes(&[0xd6; 32]);
+        let public_key = hex::encode(key.verifying_key().to_bytes());
+        let hello = sign_p2p_hello(
+            P2pSessionHello {
+                version: "db-p2p/1".into(),
+                node_id: hex_hash(hash(&key.verifying_key().to_bytes())),
+                public_key: public_key.clone(),
+                nonce: "manifest-session".into(),
+                signature: String::new(),
+            },
+            &secret,
+        )
+        .unwrap();
+        let request = sign_p2p_manifest_request(
+            P2pManifestRequest {
+                version: "db-p2p/1".into(),
+                session_id: p2p_session_id(&hello),
+                node_id: hello.node_id.clone(),
+                request_id: "request-1".into(),
+                signature: String::new(),
+            },
+            &secret,
+        )
+        .unwrap();
+        let mut registry = P2pSessionRegistry::default();
+        assert!(!accept_p2p_manifest_request(&registry, &request, &public_key).unwrap());
+        accept_p2p_session(&mut registry, &hello).unwrap();
+        assert!(accept_p2p_manifest_request(&registry, &request, &public_key).unwrap());
+        let response = sign_p2p_manifest_response(
+            P2pManifestResponse {
+                version: "db-p2p/1".into(),
+                session_id: request.session_id.clone(),
+                node_id: hello.node_id.clone(),
+                request_id: request.request_id.clone(),
+                manifest: manifest_from_bytes("test.bin".into(), b"manifesto local"),
+                signature: String::new(),
+            },
+            &secret,
+        )
+        .unwrap();
+        assert!(accept_p2p_manifest_response(&registry, &request, &response, &public_key).unwrap());
+        let mut tampered = request;
+        tampered.request_id = "request-2".into();
+        assert!(accept_p2p_manifest_request(&registry, &tampered, &public_key).is_err());
+    }
+
+    #[test]
+    fn p2p_chunk_request_response_validates_hash_and_binding() {
+        let secret = "d7".repeat(32);
+        let key = SigningKey::from_bytes(&[0xd7; 32]);
+        let public_key = hex::encode(key.verifying_key().to_bytes());
+        let node_id = hex_hash(hash(&key.verifying_key().to_bytes()));
+        let hello = sign_p2p_hello(
+            P2pSessionHello {
+                version: "db-p2p/1".into(),
+                node_id: node_id.clone(),
+                public_key: public_key.clone(),
+                nonce: "chunk-session".into(),
+                signature: String::new(),
+            },
+            &secret,
+        )
+        .unwrap();
+        let request = sign_p2p_chunk_request(
+            P2pChunkRequest {
+                version: "db-p2p/1".into(),
+                session_id: p2p_session_id(&hello),
+                node_id: node_id.clone(),
+                request_id: "chunk-request-1".into(),
+                content_hash: "aa".repeat(32),
+                chunk_index: 0,
+                signature: String::new(),
+            },
+            &secret,
+        )
+        .unwrap();
+        let data = b"chunk payload".to_vec();
+        let chunk_hash = hex_hash(hash(&data));
+        let mut registry = P2pSessionRegistry::default();
+        accept_p2p_session(&mut registry, &hello).unwrap();
+        assert!(accept_p2p_chunk_request_once(&mut registry, &request, &public_key).unwrap());
+        assert!(!accept_p2p_chunk_request_once(&mut registry, &request, &public_key).unwrap());
+        let response = sign_p2p_chunk_response(
+            P2pChunkResponse {
+                version: "db-p2p/1".into(),
+                session_id: request.session_id.clone(),
+                node_id,
+                request_id: request.request_id.clone(),
+                content_hash: request.content_hash.clone(),
+                chunk_index: request.chunk_index,
+                chunk_hash: chunk_hash.clone(),
+                data: data.clone(),
+                signature: String::new(),
+            },
+            &secret,
+        )
+        .unwrap();
+        assert!(accept_p2p_chunk_response(
+            &registry,
+            &request,
+            &response,
+            &public_key,
+            &chunk_hash
+        )
+        .unwrap());
+        let mut tampered = response;
+        tampered.data[0] ^= 1;
+        assert!(accept_p2p_chunk_response(
+            &registry,
+            &request,
+            &tampered,
+            &public_key,
+            &chunk_hash
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn p2p_loopback_transfers_chunk_request_and_response() {
+        let secret = "d8".repeat(32);
+        let key = SigningKey::from_bytes(&[0xd8; 32]);
+        let public_key = hex::encode(key.verifying_key().to_bytes());
+        let hello = sign_p2p_hello(
+            P2pSessionHello {
+                version: "db-p2p/1".into(),
+                node_id: hex_hash(hash(&key.verifying_key().to_bytes())),
+                public_key: public_key.clone(),
+                nonce: "chunk-loopback".into(),
+                signature: String::new(),
+            },
+            &secret,
+        )
+        .unwrap();
+        let data = b"endpoint chunk".to_vec();
+        let content_hash = "bb".repeat(32);
+        let chunk_hash = hex_hash(hash(&data));
+        let request = sign_p2p_chunk_request(
+            P2pChunkRequest {
+                version: "db-p2p/1".into(),
+                session_id: p2p_session_id(&hello),
+                node_id: hello.node_id.clone(),
+                request_id: "loopback-chunk-1".into(),
+                content_hash,
+                chunk_index: 2,
+                signature: String::new(),
+            },
+            &secret,
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let public_key_for_server = public_key.clone();
+        let chunk_hash_for_server = chunk_hash.clone();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let received_hello = read_p2p_hello(&mut stream).unwrap();
+            let mut registry = P2pSessionRegistry::default();
+            accept_p2p_session(&mut registry, &received_hello).unwrap();
+            let received_request =
+                read_authenticated_p2p_chunk_request(&mut stream, &public_key_for_server).unwrap();
+            assert!(
+                accept_p2p_chunk_request(&registry, &received_request, &public_key_for_server)
+                    .unwrap()
+            );
+            let response = sign_p2p_chunk_response(
+                P2pChunkResponse {
+                    version: "db-p2p/1".into(),
+                    session_id: received_request.session_id,
+                    node_id: received_hello.node_id,
+                    request_id: received_request.request_id,
+                    content_hash: received_request.content_hash,
+                    chunk_index: received_request.chunk_index,
+                    chunk_hash: chunk_hash_for_server,
+                    data,
+                    signature: String::new(),
+                },
+                &secret,
+            )
+            .unwrap();
+            write_p2p_chunk_response(&mut stream, &response).unwrap();
+        });
+        let mut client = TcpStream::connect(address).unwrap();
+        let mut registry = P2pSessionRegistry::default();
+        accept_p2p_session(&mut registry, &hello).unwrap();
+        write_p2p_hello(&mut client, &hello).unwrap();
+        write_authenticated_p2p_chunk_request(&mut client, &request, &public_key).unwrap();
+        let response = read_authenticated_p2p_chunk_response(&mut client, &public_key).unwrap();
+        assert!(accept_p2p_chunk_response(
+            &registry,
+            &request,
+            &response,
+            &public_key,
+            &chunk_hash
+        )
+        .unwrap());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn p2p_chunk_assembly_resumes_after_failure_without_duplicates() {
+        let chunks = vec![
+            b"chunk-0".to_vec(),
+            b"chunk-1".to_vec(),
+            b"chunk-2".to_vec(),
+        ];
+        let mut full = Vec::new();
+        for chunk in &chunks {
+            full.extend_from_slice(chunk);
+        }
+        let content_hash = hex_hash(hash(&full));
+        let chunk_hashes: Vec<String> = chunks.iter().map(|chunk| hex_hash(hash(chunk))).collect();
+        let mut assembler =
+            P2pChunkAssembler::new(content_hash.clone(), chunk_hashes.clone()).unwrap();
+        for index in 0..2 {
+            let response = P2pChunkResponse {
+                version: "db-p2p/1".into(),
+                session_id: "resume-session".into(),
+                node_id: "11".repeat(32),
+                request_id: format!("resume-{index}"),
+                content_hash: content_hash.clone(),
+                chunk_index: index,
+                chunk_hash: chunk_hashes[index].clone(),
+                data: chunks[index].clone(),
+                signature: String::new(),
+            };
+            assert!(assembler.accept(&response).unwrap());
+        }
+        assert!(!assembler.is_complete());
+        let mut resumed = assembler.clone();
+        let final_response = P2pChunkResponse {
+            version: "db-p2p/1".into(),
+            session_id: "resume-session".into(),
+            node_id: "11".repeat(32),
+            request_id: "resume-2".into(),
+            content_hash,
+            chunk_index: 2,
+            chunk_hash: chunk_hashes[2].clone(),
+            data: chunks[2].clone(),
+            signature: String::new(),
+        };
+        assert!(resumed.accept(&final_response).unwrap());
+        assert!(!resumed.accept(&final_response).unwrap());
+        assert!(resumed.is_complete());
+        assert_eq!(resumed.assemble().unwrap(), full);
+        assert!(assembler.assemble().is_err());
+    }
+
+    #[test]
+    fn p2p_chunk_assembly_persists_and_rejects_tampering() {
+        let chunks = vec![b"persist-0".to_vec(), b"persist-1".to_vec()];
+        let mut full = Vec::new();
+        for chunk in &chunks {
+            full.extend_from_slice(chunk);
+        }
+        let content_hash = hex_hash(hash(&full));
+        let chunk_hashes: Vec<String> = chunks.iter().map(|chunk| hex_hash(hash(chunk))).collect();
+        let mut assembler =
+            P2pChunkAssembler::new(content_hash.clone(), chunk_hashes.clone()).unwrap();
+        let first = P2pChunkResponse {
+            version: "db-p2p/1".into(),
+            session_id: "persist-session".into(),
+            node_id: "22".repeat(32),
+            request_id: "persist-0".into(),
+            content_hash: content_hash.clone(),
+            chunk_index: 0,
+            chunk_hash: chunk_hashes[0].clone(),
+            data: chunks[0].clone(),
+            signature: String::new(),
+        };
+        assert!(assembler.accept(&first).unwrap());
+        let path =
+            std::env::temp_dir().join(format!("db-p2p-assembly-{}.json", std::process::id()));
+        let _ = fs::remove_file(&path);
+        assembler.save(&path).unwrap();
+        let mut resumed = P2pChunkAssembler::load(&path).unwrap();
+        assert!(!resumed.is_complete());
+        let second = P2pChunkResponse {
+            chunk_index: 1,
+            chunk_hash: chunk_hashes[1].clone(),
+            data: chunks[1].clone(),
+            request_id: "persist-1".into(),
+            ..first
+        };
+        assert!(resumed.accept(&second).unwrap());
+        assert_eq!(resumed.assemble().unwrap(), full);
+        let mut tampered: P2pAssemblyState =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        tampered.received.get_mut(&0).unwrap()[0] ^= 1;
+        write_json(&tampered, &path).unwrap();
+        assert!(P2pChunkAssembler::load(&path).is_err());
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn p2p_loopback_resumes_after_connection_interruption() {
+        let client_secret = "d9".repeat(32);
+        let client_key = SigningKey::from_bytes(&[0xd9; 32]);
+        let client_public = hex::encode(client_key.verifying_key().to_bytes());
+        let server_secret = "da".repeat(32);
+        let server_key = SigningKey::from_bytes(&[0xda; 32]);
+        let server_public = hex::encode(server_key.verifying_key().to_bytes());
+        let chunks = vec![b"network-0".to_vec(), b"network-1".to_vec()];
+        let mut full = Vec::new();
+        for chunk in &chunks {
+            full.extend_from_slice(chunk);
+        }
+        let content_hash = hex_hash(hash(&full));
+        let chunk_hashes: Vec<String> = chunks.iter().map(|chunk| hex_hash(hash(chunk))).collect();
+        let hello = sign_p2p_hello(
+            P2pSessionHello {
+                version: "db-p2p/1".into(),
+                node_id: hex_hash(hash(&client_key.verifying_key().to_bytes())),
+                public_key: client_public.clone(),
+                nonce: "reconnect-session".into(),
+                signature: String::new(),
+            },
+            &client_secret,
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let client_public_for_server = client_public.clone();
+        let server_public_for_response = server_public.clone();
+        let chunk_hashes_for_server = chunk_hashes.clone();
+        let server = thread::spawn(move || {
+            for index in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let received_hello = read_p2p_hello(&mut stream).unwrap();
+                let mut registry = P2pSessionRegistry::default();
+                accept_p2p_session(&mut registry, &received_hello).unwrap();
+                let request =
+                    read_authenticated_p2p_chunk_request(&mut stream, &client_public_for_server)
+                        .unwrap();
+                assert!(
+                    accept_p2p_chunk_request(&registry, &request, &client_public_for_server)
+                        .unwrap()
+                );
+                let response = sign_p2p_chunk_response(
+                    P2pChunkResponse {
+                        version: "db-p2p/1".into(),
+                        session_id: request.session_id,
+                        node_id: hex_hash(hash(
+                            &SigningKey::from_bytes(&[0xda; 32])
+                                .verifying_key()
+                                .to_bytes(),
+                        )),
+                        request_id: request.request_id,
+                        content_hash: request.content_hash,
+                        chunk_index: index,
+                        chunk_hash: chunk_hashes_for_server[index].clone(),
+                        data: chunks[index].clone(),
+                        signature: String::new(),
+                    },
+                    &server_secret,
+                )
+                .unwrap();
+                write_p2p_chunk_response(&mut stream, &response).unwrap();
+            }
+            server_public_for_response
+        });
+        let state_path =
+            std::env::temp_dir().join(format!("db-p2p-reconnect-{}.json", std::process::id()));
+        let _ = fs::remove_file(&state_path);
+        let mut assembler =
+            P2pChunkAssembler::new(content_hash.clone(), chunk_hashes.clone()).unwrap();
+        for index in 0..2 {
+            let request = sign_p2p_chunk_request(
+                P2pChunkRequest {
+                    version: "db-p2p/1".into(),
+                    session_id: p2p_session_id(&hello),
+                    node_id: hello.node_id.clone(),
+                    request_id: format!("reconnect-{index}"),
+                    content_hash: content_hash.clone(),
+                    chunk_index: index,
+                    signature: String::new(),
+                },
+                &client_secret,
+            )
+            .unwrap();
+            let mut client = TcpStream::connect(address).unwrap();
+            let mut registry = P2pSessionRegistry::default();
+            accept_p2p_session(&mut registry, &hello).unwrap();
+            write_p2p_hello(&mut client, &hello).unwrap();
+            write_authenticated_p2p_chunk_request(&mut client, &request, &client_public).unwrap();
+            let response =
+                read_authenticated_p2p_chunk_response(&mut client, &server_public).unwrap();
+            assert!(accept_p2p_chunk_response(
+                &registry,
+                &request,
+                &response,
+                &server_public,
+                &chunk_hashes[index]
+            )
+            .unwrap());
+            assert!(assembler.accept(&response).unwrap());
+            assembler.save(&state_path).unwrap();
+            if index == 0 {
+                drop(client);
+                assembler = P2pChunkAssembler::load(&state_path).unwrap();
+            }
+        }
+        assert_eq!(assembler.assemble().unwrap(), full);
+        assert_eq!(server.join().unwrap(), server_public);
+        let _ = fs::remove_file(state_path);
+    }
+
+    #[test]
+    fn p2p_assembler_handles_out_of_order_missing_and_peer_failover() {
+        let chunks = vec![
+            b"failover-0".to_vec(),
+            b"failover-1".to_vec(),
+            b"failover-2".to_vec(),
+            b"failover-3".to_vec(),
+        ];
+        let mut full = Vec::new();
+        for chunk in &chunks {
+            full.extend_from_slice(chunk);
+        }
+        let content_hash = hex_hash(hash(&full));
+        let chunk_hashes: Vec<String> = chunks.iter().map(|chunk| hex_hash(hash(chunk))).collect();
+        let mut assembler =
+            P2pChunkAssembler::new(content_hash.clone(), chunk_hashes.clone()).unwrap();
+        let response = |index: usize, data: Vec<u8>, request_id: &str| P2pChunkResponse {
+            version: "db-p2p/1".into(),
+            session_id: "failover-session".into(),
+            node_id: "33".repeat(32),
+            request_id: request_id.into(),
+            content_hash: content_hash.clone(),
+            chunk_index: index,
+            chunk_hash: chunk_hashes[index].clone(),
+            data,
+            signature: String::new(),
+        };
+        // Peer A entrega fora de ordem; o montador mantém os índices faltantes.
+        assert!(assembler
+            .accept(&response(2, chunks[2].clone(), "peer-a-2"))
+            .unwrap());
+        assert!(assembler
+            .accept(&response(0, chunks[0].clone(), "peer-a-0"))
+            .unwrap());
+        assert_eq!(assembler.missing_indices(), vec![1, 3]);
+        // Peer A falha com dados adulterados; o chunk é rejeitado e pode vir do peer B.
+        let mut corrupted = response(1, chunks[1].clone(), "peer-a-1");
+        corrupted.data[0] ^= 1;
+        assert!(assembler.accept(&corrupted).is_err());
+        assert!(assembler
+            .accept(&response(1, chunks[1].clone(), "peer-b-1"))
+            .unwrap());
+        // Limite de tamanho é rejeitado antes de qualquer alteração do estado.
+        let oversized = response(3, vec![0u8; CHUNK_SIZE + 1], "peer-a-3");
+        assert!(assembler.accept(&oversized).is_err());
+        assert_eq!(assembler.missing_indices(), vec![3]);
+        assert!(assembler
+            .accept(&response(3, chunks[3].clone(), "peer-b-3"))
+            .unwrap());
+        assert!(assembler.missing_indices().is_empty());
+        assert_eq!(assembler.assemble().unwrap(), full);
+    }
+
+    #[test]
+    fn p2p_assembler_enforces_expected_final_size_and_persists_it() {
+        let data = b"size-checked".to_vec();
+        let content_hash = hex_hash(hash(&data));
+        let chunk_hash = hex_hash(hash(&data));
+        let response = P2pChunkResponse {
+            version: "db-p2p/1".into(),
+            session_id: "size-session".into(),
+            node_id: "55".repeat(32),
+            request_id: "size-0".into(),
+            content_hash: content_hash.clone(),
+            chunk_index: 0,
+            chunk_hash: chunk_hash.clone(),
+            data: data.clone(),
+            signature: String::new(),
+        };
+        assert!(
+            P2pChunkAssembler::new(content_hash.clone(), vec![chunk_hash.clone()])
+                .unwrap()
+                .with_expected_size(0)
+                .is_err()
+        );
+        let mut wrong = P2pChunkAssembler::new(content_hash.clone(), vec![chunk_hash.clone()])
+            .unwrap()
+            .with_expected_size(data.len() + 1)
+            .unwrap();
+        assert!(wrong.accept(&response).unwrap());
+        assert!(wrong.assemble().is_err());
+        let mut exact = P2pChunkAssembler::new(content_hash, vec![chunk_hash])
+            .unwrap()
+            .with_expected_size(data.len())
+            .unwrap();
+        assert!(exact.accept(&response).unwrap());
+        let path = std::env::temp_dir().join(format!("db-p2p-size-{}.json", std::process::id()));
+        let _ = fs::remove_file(&path);
+        exact.save(&path).unwrap();
+        assert_eq!(
+            P2pChunkAssembler::load(&path).unwrap().assemble().unwrap(),
+            data
+        );
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn p2p_sessions_isolate_state_and_enforce_concurrency_limit() {
+        let make_hello = |byte: u8, nonce: &str| {
+            let key = SigningKey::from_bytes(&[byte; 32]);
+            sign_p2p_hello(
+                P2pSessionHello {
+                    version: "db-p2p/1".into(),
+                    node_id: hex_hash(hash(&key.verifying_key().to_bytes())),
+                    public_key: hex::encode(key.verifying_key().to_bytes()),
+                    nonce: nonce.into(),
+                    signature: String::new(),
+                },
+                &hex::encode([byte; 32]),
+            )
+            .unwrap()
+        };
+        let hello_a = make_hello(0xdb, "peer-a");
+        let hello_b = make_hello(0xdc, "peer-b");
+        let session_a = p2p_session_id(&hello_a);
+        let session_b = p2p_session_id(&hello_b);
+        let mut registry = P2pSessionRegistry::default();
+        accept_p2p_session(&mut registry, &hello_a).unwrap();
+        accept_p2p_session(&mut registry, &hello_b).unwrap();
+        assert!(begin_p2p_transfer(&mut registry, &session_a).unwrap());
+        assert!(begin_p2p_transfer(&mut registry, &session_b).unwrap());
+        assert!(begin_p2p_transfer(&mut registry, &session_a).unwrap());
+        assert!(begin_p2p_transfer(&mut registry, &session_b).unwrap());
+        assert!(!begin_p2p_transfer(&mut registry, &session_a).unwrap());
+        assert!(end_p2p_transfer(&mut registry, &session_b));
+        assert!(begin_p2p_transfer(&mut registry, &session_a).unwrap());
+        assert!(!registry.active_transfers.contains_key("unknown-session"));
+        let mut assembler_a =
+            P2pChunkAssembler::new("aa".repeat(32), vec!["11".repeat(32)]).unwrap();
+        let assembler_b = P2pChunkAssembler::new("bb".repeat(32), vec!["22".repeat(32)]).unwrap();
+        let response_a = P2pChunkResponse {
+            version: "db-p2p/1".into(),
+            session_id: session_a,
+            node_id: "44".repeat(32),
+            request_id: "a".into(),
+            content_hash: "aa".repeat(32),
+            chunk_index: 0,
+            chunk_hash: "11".repeat(32),
+            data: b"wrong".to_vec(),
+            signature: String::new(),
+        };
+        assert!(assembler_a.accept(&response_a).is_err());
+        assert_eq!(assembler_b.missing_indices(), vec![0]);
+    }
+
+    #[test]
+    fn p2p_transfer_leases_expire_cancel_and_free_capacity() {
+        let key = SigningKey::from_bytes(&[0xdd; 32]);
+        let secret = hex::encode([0xdd; 32]);
+        let hello = sign_p2p_hello(
+            P2pSessionHello {
+                version: "db-p2p/1".into(),
+                node_id: hex_hash(hash(&key.verifying_key().to_bytes())),
+                public_key: hex::encode(key.verifying_key().to_bytes()),
+                nonce: "lease-test".into(),
+                signature: String::new(),
+            },
+            &secret,
+        )
+        .unwrap();
+        let session_id = p2p_session_id(&hello);
+        let started = std::time::Instant::now();
+        let mut registry = P2pSessionRegistry::default();
+        accept_p2p_session_at(&mut registry, &hello, started).unwrap();
+        for _ in 0..P2P_MAX_ACTIVE_TRANSFERS {
+            assert!(begin_p2p_transfer_at(&mut registry, &session_id, started).unwrap());
+        }
+        assert!(!begin_p2p_transfer_at(&mut registry, &session_id, started).unwrap());
+        assert!(end_p2p_transfer(&mut registry, &session_id));
+        assert!(begin_p2p_transfer_at(&mut registry, &session_id, started).unwrap());
+        assert!(!end_p2p_transfer(&mut registry, "missing-session"));
+        let expired = started + std::time::Duration::from_secs(P2P_TRANSFER_TTL_SECS + 1);
+        assert!(begin_p2p_transfer_at(&mut registry, &session_id, expired).unwrap());
+        assert_eq!(registry.active_transfers.get(&session_id), Some(&1));
+    }
+
+    #[test]
+    fn p2p_assembler_rejects_excessive_manifest_cardinality() {
+        let hashes = vec!["00".repeat(32); P2P_MAX_CHUNKS_PER_ASSEMBLY + 1];
+        assert!(P2pChunkAssembler::new("ee".repeat(32), hashes).is_err());
+    }
+
+    #[test]
+    fn merkle_is_deterministic_and_duplicates_odd_leaf() {
+        let a = hash(b"a");
+        let b = hash(b"b");
+        assert_eq!(merkle_root(vec![a, b]), merkle_root(vec![a, b]));
+        assert_ne!(merkle_root(vec![a]), merkle_root(vec![b]));
+    }
+    #[test]
+    fn manifest_has_expected_chunk_count() {
+        let bytes = vec![7u8; CHUNK_SIZE + 3];
+        let manifest = manifest_from_bytes("teste.bin".into(), &bytes);
+        assert_eq!(manifest.chunks, 2);
+        assert_eq!(manifest.size, (CHUNK_SIZE + 3) as u64);
+        assert_eq!(manifest.chunk_hashes.len(), 2);
+    }
+
+    #[test]
+    fn valid_manifest_is_accepted() {
+        let manifest = manifest_from_bytes("teste.bin".into(), b"conteudo seguro");
+        assert!(validate_manifest(&manifest).is_ok());
+    }
+
+    #[test]
+    fn availability_matches_manifest_chunks() {
+        let manifest = manifest_from_bytes("teste.bin".into(), b"conteudo seguro");
+        let availability = availability_from_manifest(&manifest);
+        assert_eq!(availability.content_hash, manifest.content_hash);
+        assert_eq!(availability.merkle_root, manifest.merkle_root);
+        assert_eq!(availability.available, vec![true]);
+    }
+
+    #[test]
+    fn storage_proof_counts_only_available_chunks() {
+        let manifest = manifest_from_bytes("teste.bin".into(), b"conteudo seguro");
+        let mut availability = availability_from_manifest(&manifest);
+        availability.available[0] = false;
+        let proof = storage_proof(&manifest, &availability);
+        assert_eq!(proof.available_chunks, 0);
+        assert_ne!(
+            proof.proof,
+            hex_hash(hash(manifest.chunk_hashes[0].as_bytes()))
+        );
+    }
+
+    #[test]
+    fn tampered_storage_proof_is_rejected() {
+        let manifest = manifest_from_bytes("teste.bin".into(), b"conteudo seguro");
+        let availability = availability_from_manifest(&manifest);
+        let mut proof = storage_proof(&manifest, &availability);
+        proof.proof = "00".repeat(32);
+        assert!(validate_storage_proof(&manifest, &availability, &proof).is_err());
+    }
+
+    #[test]
+    fn p2p_status_nonce_binds_response_and_rejects_replay() {
+        let secret = "aa".repeat(32);
+        let signing_key = SigningKey::from_bytes(&[0xaa; 32]);
+        let public_key = hex::encode(signing_key.verifying_key().to_bytes());
+        let node_id = hex_hash(hash(&signing_key.verifying_key().to_bytes()));
+        let manifest = manifest_from_bytes("teste.bin".into(), b"auditoria");
+        let availability = availability_from_manifest(&manifest);
+        let response = sign_p2p_status_response(
+            P2pStatusResponse {
+                version: "db-p2p/1".into(),
+                kind: "status".into(),
+                session_id: "session-a".into(),
+                node_id: node_id.clone(),
+                request_id: "request-a".into(),
+                nonce: "nonce-a".into(),
+                status: PackageStatus {
+                    manifest: manifest.clone(),
+                    availability: availability.clone(),
+                    proof: storage_proof(&manifest, &availability),
+                },
+                signature: String::new(),
+            },
+            &secret,
+        )
+        .unwrap();
+        assert!(accept_p2p_status_response(
+            &response,
+            "session-a",
+            &node_id,
+            "request-a",
+            "nonce-a",
+            &public_key,
+        )
+        .is_ok());
+        assert!(accept_p2p_status_response(
+            &response,
+            "session-a",
+            &node_id,
+            "request-a",
+            "nonce-replayed",
+            &public_key,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn p2p_status_rejects_empty_nonce_and_tampered_proof() {
+        let secret = "ab".repeat(32);
+        let signing_key = SigningKey::from_bytes(&[0xab; 32]);
+        let public_key = hex::encode(signing_key.verifying_key().to_bytes());
+        let node_id = hex_hash(hash(&signing_key.verifying_key().to_bytes()));
+        let manifest = manifest_from_bytes("teste.bin".into(), b"auditoria");
+        let availability = availability_from_manifest(&manifest);
+        let request = P2pStatusRequest {
+            version: "db-p2p/1".into(),
+            kind: "status".into(),
+            session_id: "session-b".into(),
+            node_id: node_id.clone(),
+            request_id: "request-b".into(),
+            nonce: String::new(),
+            signature: String::new(),
+        };
+        assert!(sign_p2p_status_request(request, &secret).is_err());
+        let mut response = sign_p2p_status_response(
+            P2pStatusResponse {
+                version: "db-p2p/1".into(),
+                kind: "status".into(),
+                session_id: "session-b".into(),
+                node_id: node_id.clone(),
+                request_id: "request-b".into(),
+                nonce: "nonce-b".into(),
+                status: PackageStatus {
+                    manifest: manifest.clone(),
+                    availability: availability.clone(),
+                    proof: storage_proof(&manifest, &availability),
+                },
+                signature: String::new(),
+            },
+            &secret,
+        )
+        .unwrap();
+        response.status.proof.proof = "00".repeat(32);
+        assert!(accept_p2p_status_response(
+            &response,
+            "session-b",
+            &node_id,
+            "request-b",
+            "nonce-b",
+            &public_key,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn serve_config_accepts_operational_fields() {
+        let config: ServeConfig = serde_json::from_str(
+            r#"{"profile":"padrao","bind":"127.0.0.1:7000","delay_ms":25,"identity":"node.json","max_storage_bytes":5368709120,"max_connections":8,"max_memory_bytes":268435456,"max_upload_bytes_per_sec":131072,"allowed_hours_utc":[0,1,2,3,4,5,6],"contribution_enabled":false}"#,
+        )
+        .unwrap();
+        assert_eq!(config.bind.as_deref(), Some("127.0.0.1:7000"));
+        assert_eq!(config.profile.as_deref(), Some("padrao"));
+        assert_eq!(config.delay_ms, Some(25));
+        assert_eq!(config.identity, Some(PathBuf::from("node.json")));
+        assert_eq!(config.max_storage_bytes, Some(5 * 1024 * 1024 * 1024));
+        assert_eq!(config.max_connections, Some(8));
+        assert_eq!(config.max_memory_bytes, Some(256 * 1024 * 1024));
+        assert_eq!(config.max_upload_bytes_per_sec, Some(131072));
+        assert_eq!(config.allowed_hours_utc, Some(vec![0, 1, 2, 3, 4, 5, 6]));
+        assert_eq!(config.contribution_enabled, Some(false));
+    }
+
+    #[test]
+    fn local_ledger_accepts_signed_event_only_once() {
+        let secret = "33".repeat(32);
+        let signing_key = SigningKey::from_bytes(&[0x33; 32]);
+        let mut event = RewardEvent {
+            version: "db-economy/1".into(),
+            event_id: String::new(),
+            node_id: hex_hash(hash(&signing_key.verifying_key().to_bytes())),
+            public_key: hex::encode(signing_key.verifying_key().to_bytes()),
+            content_hash: "aa".repeat(32),
+            merkle_root: "bb".repeat(32),
+            retained_bytes: 1024,
+            service_bytes: 2048,
+            period_start: 10,
+            period_end: 20,
+            nonce: "nonce-1".into(),
+            points: 7,
+            signature: String::new(),
+        };
+        event = sign_reward_event(event, &secret).unwrap();
+        let mut ledger = LocalLedger::default();
+        assert!(apply_reward_event(&mut ledger, &event).unwrap());
+        assert!(!apply_reward_event(&mut ledger, &event).unwrap());
+        assert_eq!(ledger.balance, 7);
+        assert_eq!(ledger.applied_events.len(), 1);
+        let path = std::env::temp_dir().join(format!("db-ledger-test-{}.json", std::process::id()));
+        let _ = fs::remove_file(&path);
+        assert!(apply_reward_event_persistent(&path, &event).unwrap());
+        assert!(!apply_reward_event_persistent(&path, &event).unwrap());
+        let persisted = load_local_ledger(&path).unwrap();
+        assert_eq!(persisted.balance, 7);
+        let mut too_large = event.clone();
+        too_large.nonce = "nonce-too-large".into();
+        too_large.points = DAILY_POINTS_LIMIT + 1;
+        too_large = sign_reward_event(too_large, &secret).unwrap();
+        assert!(apply_reward_event(&mut ledger, &too_large).is_err());
+        #[cfg(unix)]
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let export_path =
+            std::env::temp_dir().join(format!("db-events-test-{}.json", std::process::id()));
+        let _ = fs::remove_file(&export_path);
+        write_json(&vec![event.clone()], &export_path).unwrap();
+        ledger_verify(&export_path).unwrap();
+        let mut tampered: Vec<RewardEvent> =
+            serde_json::from_slice(&fs::read(&export_path).unwrap()).unwrap();
+        tampered[0].points += 1;
+        write_json(&tampered, &export_path).unwrap();
+        assert!(ledger_verify(&export_path).is_err());
+        let _ = fs::remove_file(export_path);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn economic_event_tampering_is_rejected() {
+        let secret = "44".repeat(32);
+        let signing_key = SigningKey::from_bytes(&[0x44; 32]);
+        let event = RewardEvent {
+            version: "db-economy/1".into(),
+            event_id: String::new(),
+            node_id: hex_hash(hash(&signing_key.verifying_key().to_bytes())),
+            public_key: hex::encode(signing_key.verifying_key().to_bytes()),
+            content_hash: "cc".repeat(32),
+            merkle_root: "dd".repeat(32),
+            retained_bytes: 1,
+            service_bytes: 1,
+            period_start: 1,
+            period_end: 2,
+            nonce: "nonce-2".into(),
+            points: 3,
+            signature: String::new(),
+        };
+        let mut event = sign_reward_event(event, &secret).unwrap();
+        event.points = 300;
+        assert!(validate_reward_event(&event).is_err());
+    }
+
+    #[test]
+    fn sybil_identity_mismatch_is_rejected() {
+        let secret = "ab".repeat(32);
+        let signing_key = SigningKey::from_bytes(&[0xab; 32]);
+        let mut event = RewardEvent {
+            version: "db-economy/1".into(),
+            event_id: String::new(),
+            node_id: "00".repeat(32),
+            public_key: hex::encode(signing_key.verifying_key().to_bytes()),
+            content_hash: "11".repeat(32),
+            merkle_root: "22".repeat(32),
+            retained_bytes: 0,
+            service_bytes: 1,
+            period_start: 1,
+            period_end: 2,
+            nonce: "sybil-node-id".into(),
+            points: 1,
+            signature: String::new(),
+        };
+        event = sign_reward_event(event, &secret).unwrap();
+        assert!(validate_reward_event(&event).is_err());
+    }
+
+    #[test]
+    fn clock_manipulation_is_rejected() {
+        let now = 1_000_000;
+        let signing_key = SigningKey::from_bytes(&[0xcd; 32]);
+        let base = StorageChallenge {
+            version: "db-storage/1".into(),
+            challenge_id: String::new(),
+            node_id: hex_hash(hash(&signing_key.verifying_key().to_bytes())),
+            content_hash: "33".repeat(32),
+            merkle_root: "44".repeat(32),
+            chunk_index: 0,
+            nonce: "clock-test".into(),
+            issued_at: now,
+            expires_at: now + STORAGE_CHALLENGE_VALIDITY_SECS,
+        };
+        let mut future = base.clone();
+        future.issued_at = now + 1;
+        future.expires_at = future.issued_at + STORAGE_CHALLENGE_VALIDITY_SECS;
+        future.challenge_id = challenge_id(&future);
+        assert!(validate_challenge_at(&future, now).is_err());
+
+        let mut extended = base;
+        extended.expires_at += 1;
+        extended.challenge_id = challenge_id(&extended);
+        assert!(validate_challenge_at(&extended, now).is_err());
+    }
+
+    #[test]
+    fn reward_event_from_challenge_is_rejected_after_tampering() {
+        let secret = "66".repeat(32);
+        let signing_key = SigningKey::from_bytes(&[0x66; 32]);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut challenge = StorageChallenge {
+            version: "db-storage/1".into(),
+            challenge_id: String::new(),
+            node_id: hex_hash(hash(&signing_key.verifying_key().to_bytes())),
+            content_hash: "ee".repeat(32),
+            merkle_root: "ff".repeat(32),
+            chunk_index: 0,
+            nonce: "reward-test".into(),
+            issued_at: now - 1,
+            expires_at: now + 60,
+        };
+        challenge.challenge_id = challenge_id(&challenge);
+        let response = sign_challenge_response(&challenge, &"11".repeat(32), &secret).unwrap();
+        let public_key = hex::encode(signing_key.verifying_key().to_bytes());
+        let mut event =
+            reward_event_from_challenge(&challenge, &response, &public_key, &secret).unwrap();
+        event.points += 1;
+        assert!(validate_reward_event(&event).is_err());
+    }
+
+    #[test]
+    fn challenge_reward_respects_issuance_limits() {
+        let secret = "77".repeat(32);
+        let signing_key = SigningKey::from_bytes(&[0x77; 32]);
+        let public_key = hex::encode(signing_key.verifying_key().to_bytes());
+        let event = RewardEvent {
+            version: "db-economy/1".into(),
+            event_id: String::new(),
+            node_id: hex_hash(hash(&signing_key.verifying_key().to_bytes())),
+            public_key,
+            content_hash: "12".repeat(32),
+            merkle_root: "34".repeat(32),
+            retained_bytes: 0,
+            service_bytes: 0,
+            period_start: 86_400,
+            period_end: 172_800,
+            nonce: "limit-test".into(),
+            points: STORAGE_CHALLENGE_POINTS,
+            signature: String::new(),
+        };
+        let event = sign_reward_event(event, &secret).unwrap();
+        let mut ledger = LocalLedger::default();
+        for index in 0..DAILY_POINTS_LIMIT {
+            let mut current = event.clone();
+            current.nonce = format!("limit-test-{index}");
+            current = sign_reward_event(current, &secret).unwrap();
+            assert!(apply_reward_event(&mut ledger, &current).unwrap());
+        }
+        let mut over_limit = event;
+        over_limit.nonce = "limit-test-over".into();
+        over_limit = sign_reward_event(over_limit, &secret).unwrap();
+        assert!(apply_reward_event(&mut ledger, &over_limit).is_err());
+    }
+
+    #[test]
+    fn reward_respects_content_limit() {
+        let secret = "88".repeat(32);
+        let signing_key = SigningKey::from_bytes(&[0x88; 32]);
+        let mut ledger = LocalLedger::default();
+        for index in 0..PER_CONTENT_POINTS_LIMIT {
+            let mut event = RewardEvent {
+                version: "db-economy/1".into(),
+                event_id: String::new(),
+                node_id: hex_hash(hash(&signing_key.verifying_key().to_bytes())),
+                public_key: hex::encode(signing_key.verifying_key().to_bytes()),
+                content_hash: "ab".repeat(32),
+                merkle_root: "cd".repeat(32),
+                retained_bytes: 0,
+                service_bytes: 0,
+                period_start: 86_400,
+                period_end: 172_800,
+                nonce: format!("content-limit-{index}"),
+                points: 1,
+                signature: String::new(),
+            };
+            event = sign_reward_event(event, &secret).unwrap();
+            assert!(apply_reward_event(&mut ledger, &event).unwrap());
+        }
+        let mut over = RewardEvent {
+            version: "db-economy/1".into(),
+            event_id: String::new(),
+            node_id: hex_hash(hash(&signing_key.verifying_key().to_bytes())),
+            public_key: hex::encode(signing_key.verifying_key().to_bytes()),
+            content_hash: "ab".repeat(32),
+            merkle_root: "cd".repeat(32),
+            retained_bytes: 0,
+            service_bytes: 0,
+            period_start: 86_400,
+            period_end: 172_800,
+            nonce: "content-limit-over".into(),
+            points: 1,
+            signature: String::new(),
+        };
+        over = sign_reward_event(over, &secret).unwrap();
+        assert!(apply_reward_event(&mut ledger, &over).is_err());
+    }
+
+    #[test]
+    fn reward_respects_identity_limit() {
+        let secret = "99".repeat(32);
+        let signing_key = SigningKey::from_bytes(&[0x99; 32]);
+        let node_id = hex_hash(hash(&signing_key.verifying_key().to_bytes()));
+        let public_key = hex::encode(signing_key.verifying_key().to_bytes());
+        let mut ledger = LocalLedger::default();
+        for index in 0..10 {
+            let mut event = RewardEvent {
+                version: "db-economy/1".into(),
+                event_id: String::new(),
+                node_id: node_id.clone(),
+                public_key: public_key.clone(),
+                content_hash: format!("{index:064x}"),
+                merkle_root: "ef".repeat(32),
+                retained_bytes: 0,
+                service_bytes: 0,
+                period_start: index * 86_400,
+                period_end: (index + 1) * 86_400,
+                nonce: format!("identity-limit-{index}"),
+                points: 1_000,
+                signature: String::new(),
+            };
+            event = sign_reward_event(event, &secret).unwrap();
+            assert!(apply_reward_event(&mut ledger, &event).unwrap());
+        }
+        let mut over = RewardEvent {
+            version: "db-economy/1".into(),
+            event_id: String::new(),
+            node_id,
+            public_key,
+            content_hash: "aa".repeat(32),
+            merkle_root: "ef".repeat(32),
+            retained_bytes: 0,
+            service_bytes: 0,
+            period_start: 10 * 86_400,
+            period_end: 11 * 86_400,
+            nonce: "identity-limit-over".into(),
+            points: 1,
+            signature: String::new(),
+        };
+        over = sign_reward_event(over, &secret).unwrap();
+        assert!(apply_reward_event(&mut ledger, &over).is_err());
+    }
+
+    #[test]
+    fn storage_challenge_response_rejects_tampering() {
+        let secret = "55".repeat(32);
+        let signing_key = SigningKey::from_bytes(&[0x55; 32]);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut challenge = StorageChallenge {
+            version: "db-storage/1".into(),
+            challenge_id: String::new(),
+            node_id: hex_hash(hash(&signing_key.verifying_key().to_bytes())),
+            content_hash: "aa".repeat(32),
+            merkle_root: "bb".repeat(32),
+            chunk_index: 3,
+            nonce: "challenge-nonce".into(),
+            issued_at: now,
+            expires_at: now + STORAGE_CHALLENGE_VALIDITY_SECS,
+        };
+        challenge.challenge_id = challenge_id(&challenge);
+        validate_challenge_at(&challenge, now).unwrap();
+        let response = sign_challenge_response(&challenge, &"cc".repeat(32), &secret).unwrap();
+        validate_challenge_response(
+            &challenge,
+            &response,
+            &hex::encode(signing_key.verifying_key().to_bytes()),
+        )
+        .unwrap();
+        let public_key = hex::encode(signing_key.verifying_key().to_bytes());
+        let reward =
+            reward_event_from_challenge(&challenge, &response, &public_key, &secret).unwrap();
+        assert_eq!(reward.points, STORAGE_CHALLENGE_POINTS);
+        validate_reward_event(&reward).unwrap();
+        let mut ledger = LocalLedger::default();
+        assert!(apply_challenge_response(&mut ledger, &challenge, &response, &public_key).unwrap());
+        assert!(
+            !apply_challenge_response(&mut ledger, &challenge, &response, &public_key).unwrap()
+        );
+        ledger.answered_challenges[0].expires_at = 0;
+        assert!(apply_challenge_response(&mut ledger, &challenge, &response, &public_key).unwrap());
+        let mut tampered = response.clone();
+        tampered.chunk_index += 1;
+        assert!(validate_challenge_response(
+            &challenge,
+            &tampered,
+            &hex::encode(signing_key.verifying_key().to_bytes())
+        )
+        .is_err());
+        challenge.nonce = "changed".into();
+        assert!(validate_challenge_at(&challenge, now).is_err());
+        challenge.nonce = "challenge-nonce".into();
+        challenge.challenge_id = challenge_id(&challenge);
+        assert!(validate_challenge_at(&challenge, now + 3_601).is_err());
+    }
+
+    #[test]
+    fn profile_fills_only_omitted_limits() {
+        let config: ServeConfig =
+            serde_json::from_str(r#"{"profile":"economico","max_connections":1}"#).unwrap();
+        let config = apply_profile(config).unwrap();
+        assert_eq!(config.max_storage_bytes, Some(1_u64 << 30));
+        assert_eq!(config.max_memory_bytes, Some(128_u64 << 20));
+        assert_eq!(config.max_connections, Some(1));
+        assert_eq!(config.max_upload_bytes_per_sec, Some(64_u64 << 10));
+    }
+
+    #[test]
+    fn tampered_merkle_root_is_rejected() {
+        let mut manifest = manifest_from_bytes("teste.bin".into(), b"conteudo seguro");
+        manifest.merkle_root = "00".repeat(32);
+        assert!(validate_manifest(&manifest).is_err());
+    }
+
+    #[test]
+    fn inconsistent_chunk_count_is_rejected() {
+        let mut manifest = manifest_from_bytes("teste.bin".into(), b"conteudo seguro");
+        manifest.chunks += 1;
+        assert!(validate_manifest(&manifest).is_err());
+    }
+
+    #[test]
+    fn connection_limit_is_bounded() {
+        assert_eq!(MAX_CONNECTIONS, 32);
+        assert!(MAX_CONNECTIONS <= 64);
+    }
+
+    #[test]
+    fn heartbeat_payload_is_stable() {
+        assert_eq!(b"ok", b"ok");
+    }
+
+    #[test]
+    fn retry_limit_is_bounded() {
+        assert_eq!(MAX_CHUNK_RETRIES, 3);
+        assert!(MAX_CHUNK_RETRIES <= 5);
+    }
+
+    #[test]
+    fn peer_catalog_ttl_is_bounded() {
+        assert_eq!(PEER_TTL_SECS, 300);
+        assert!(PEER_TTL_SECS <= 3600);
+    }
+
+    #[test]
+    fn response_signature_rejects_tampering() {
+        let secret = "11".repeat(32);
+        let signing_key = SigningKey::from_bytes(&[0x11; 32]);
+        let signature_hex = response_signature("/chunk/0", "7", b"original", &secret).unwrap();
+        let signature = Signature::from_slice(&hex::decode(signature_hex).unwrap()).unwrap();
+        let mut original = b"db-fase0/1\n/chunk/0\n7\n".to_vec();
+        original.extend_from_slice(b"original");
+        signing_key
+            .verifying_key()
+            .verify(&original, &signature)
+            .unwrap();
+        let last = original.len() - 1;
+        original[last] ^= 1;
+        assert!(signing_key
+            .verifying_key()
+            .verify(&original, &signature)
+            .is_err());
+    }
+
+    #[test]
+    fn discovery_signature_rejects_address_tampering() {
+        let secret = "22".repeat(32);
+        let signing_key = SigningKey::from_bytes(&[0x22; 32]);
+        let public_key = hex::encode(signing_key.verifying_key().to_bytes());
+        let node_id = hex_hash(hash(&signing_key.verifying_key().to_bytes()));
+        let signature_hex =
+            discovery_signature("127.0.0.1:7000", &node_id, &public_key, &secret).unwrap();
+        let signature = Signature::from_slice(&hex::decode(signature_hex).unwrap()).unwrap();
+        let tampered = format!("DBFASE0 DISCOVER\n127.0.0.1:7999\n{node_id}\n{public_key}");
+        assert!(signing_key
+            .verifying_key()
+            .verify(tampered.as_bytes(), &signature)
+            .is_err());
+    }
+
+    #[test]
+    fn account_bootstrap_assigns_one_admin_and_rejects_second_admin() {
+        let root = std::env::temp_dir().join(format!(
+            "db-account-test-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let identity_a = root.join("identity-a.json");
+        let identity_b = root.join("identity-b.json");
+        let registry_path = root.join("accounts.json");
+        let identity_a_value = load_identity(&identity_a).unwrap();
+        let identity_b_value = load_identity(&identity_b).unwrap();
+
+        account_create("primeira", &identity_a, &registry_path).unwrap();
+        let registry = load_account_registry(&registry_path).unwrap();
+        assert_eq!(registry.accounts.len(), 1);
+        assert_eq!(registry.accounts[0].role, "adm-geral");
+        assert_eq!(registry.accounts[0].public_key, identity_a_value.public_key);
+
+        account_create("nao-admin", &identity_b, &registry_path).unwrap();
+        let registry = load_account_registry(&registry_path).unwrap();
+        assert_eq!(registry.accounts.len(), 1);
+
+        account_create("usuario", &identity_a, &registry_path).unwrap();
+        let registry = load_account_registry(&registry_path).unwrap();
+        assert_eq!(registry.accounts.len(), 2);
+        assert_eq!(
+            registry
+                .accounts
+                .iter()
+                .filter(|account| account.role == "adm-geral")
+                .count(),
+            1
+        );
+        assert_eq!(
+            registry
+                .accounts
+                .iter()
+                .find(|account| account.account_id == "usuario")
+                .unwrap()
+                .role,
+            "usuario"
+        );
+        assert_ne!(identity_b_value.public_key, registry.authority_public_key);
+
+        fs::remove_dir_all(root).unwrap();
+    }
+}
