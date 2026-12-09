@@ -137,6 +137,75 @@ enum Command {
         #[arg(long, default_value = ACCOUNT_REGISTRY)]
         path: PathBuf,
     },
+    /// Inicializa a governança global com o criador como ADM master fundador.
+    NetworkInit {
+        #[arg(long)]
+        network_id: String,
+        #[arg(long)]
+        identity: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    /// Adiciona um conselheiro durante o modo fundador.
+    CouncilAdd {
+        input: PathBuf,
+        #[arg(long)]
+        member_id: String,
+        #[arg(long)]
+        member_key: String,
+        #[arg(long)]
+        identity: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    /// Ativa o modo conselho com quórum quase absoluto.
+    CouncilActivate {
+        input: PathBuf,
+        #[arg(long)]
+        identity: PathBuf,
+        #[arg(long)]
+        threshold: Option<u32>,
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    /// Exibe e valida a governança global.
+    CouncilStatus { input: PathBuf },
+    /// Cria proposta assinada para adicionar ou remover conselheiro.
+    CouncilPropose {
+        input: PathBuf,
+        #[arg(long)]
+        action: String,
+        #[arg(long)]
+        member_id: String,
+        #[arg(long)]
+        member_key: Option<String>,
+        #[arg(long)]
+        expires_in: u64,
+        #[arg(long)]
+        identity: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    /// Adiciona voto distinto de um conselheiro.
+    CouncilVote {
+        proposal: PathBuf,
+        governance: PathBuf,
+        #[arg(long)]
+        approve: bool,
+        #[arg(long)]
+        identity: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    /// Aplica proposta de conselho depois do quórum.
+    CouncilApply {
+        governance: PathBuf,
+        proposal: PathBuf,
+        #[arg(long)]
+        identity: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+    },
     /// Cria backup restrito e verificável da identidade do nó.
     IdentityBackup { input: PathBuf, output: PathBuf },
     /// Restaura uma identidade previamente validada para um caminho explícito.
@@ -519,6 +588,47 @@ struct AccountRegistry {
     authority_public_key: String,
     accounts: Vec<AccountRecord>,
     signature: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+struct CouncilMember {
+    member_id: String,
+    public_key: String,
+    joined_at: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+struct NetworkGovernance {
+    version: String,
+    network_id: String,
+    master_public_key: String,
+    signed_by: String,
+    mode: String,
+    council: Vec<CouncilMember>,
+    threshold: u32,
+    sequence: u64,
+    signature: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+struct CouncilVote {
+    voter: String,
+    approve: bool,
+    signature: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+struct CouncilProposal {
+    version: String,
+    proposal_id: String,
+    action: String,
+    member_id: String,
+    member_key: Option<String>,
+    created_at: u64,
+    expires_at: u64,
+    proposer: String,
+    signature: String,
+    votes: Vec<CouncilVote>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
@@ -1470,6 +1580,403 @@ fn account_status(path: &Path) -> Result<()> {
         admin.account_id,
         admin.node_id,
         path.display()
+    );
+    Ok(())
+}
+
+fn network_governance_payload(governance: &NetworkGovernance) -> Result<Vec<u8>> {
+    let mut unsigned = governance.clone();
+    unsigned.signature.clear();
+    Ok(serde_json::to_vec(&unsigned)?)
+}
+
+fn council_proposal_payload(proposal: &CouncilProposal) -> Result<Vec<u8>> {
+    let mut unsigned = proposal.clone();
+    unsigned.signature.clear();
+    unsigned.votes.clear();
+    Ok(serde_json::to_vec(&unsigned)?)
+}
+
+fn council_vote_payload(vote: &CouncilVote, proposal_id: &str) -> Result<Vec<u8>> {
+    let mut unsigned = vote.clone();
+    unsigned.signature.clear();
+    Ok(serde_json::to_vec(&(proposal_id, unsigned))?)
+}
+
+fn sign_network_governance(governance: &mut NetworkGovernance, secret: &str) -> Result<()> {
+    let secret = decode_hash(secret, "secret")?;
+    governance.signature = hex::encode(
+        SigningKey::from_bytes(&secret)
+            .sign(&network_governance_payload(governance)?)
+            .to_bytes(),
+    );
+    Ok(())
+}
+
+fn sign_council_proposal(proposal: &mut CouncilProposal, secret: &str) -> Result<()> {
+    let secret = decode_hash(secret, "secret")?;
+    proposal.signature = hex::encode(
+        SigningKey::from_bytes(&secret)
+            .sign(&council_proposal_payload(proposal)?)
+            .to_bytes(),
+    );
+    Ok(())
+}
+
+fn sign_council_vote(vote: &mut CouncilVote, proposal_id: &str, secret: &str) -> Result<()> {
+    let secret = decode_hash(secret, "secret")?;
+    vote.signature = hex::encode(
+        SigningKey::from_bytes(&secret)
+            .sign(&council_vote_payload(vote, proposal_id)?)
+            .to_bytes(),
+    );
+    Ok(())
+}
+
+fn validate_member_id(member_id: &str) -> Result<()> {
+    validate_account_id(member_id)
+}
+
+fn validate_network_governance(governance: &NetworkGovernance) -> Result<()> {
+    if governance.version != "db-network-governance/1" {
+        bail!("versão de governança global inválida");
+    }
+    let master = decode_hash(&governance.master_public_key, "master_public_key")?;
+    let signer = decode_hash(&governance.signed_by, "signed_by")?;
+    if governance.mode != "founder" && governance.mode != "council" {
+        bail!("modo de governança inválido");
+    }
+    let mut ids = std::collections::HashSet::new();
+    let mut keys = std::collections::HashSet::new();
+    for member in &governance.council {
+        validate_member_id(&member.member_id)?;
+        decode_hash(&member.public_key, "chave de conselheiro")?;
+        if !ids.insert(member.member_id.as_str()) || !keys.insert(member.public_key.as_str()) {
+            bail!("conselheiro duplicado");
+        }
+    }
+    if governance.mode == "council" {
+        if governance.council.len() < 3 {
+            bail!("conselho exige pelo menos três membros");
+        }
+        if governance.threshold < 2 || governance.threshold as usize > governance.council.len() {
+            bail!("quórum do conselho inválido");
+        }
+        let signed_by_council = governance
+            .council
+            .iter()
+            .any(|member| member.public_key == governance.signed_by);
+        let founder_transition = governance.signed_by == governance.master_public_key
+            && governance.sequence == governance.council.len() as u64 + 1;
+        if !signed_by_council && !founder_transition {
+            bail!("governança do conselho deve ser assinada por conselheiro");
+        }
+    } else if governance.signed_by != governance.master_public_key {
+        bail!("bootstrap fundador deve ser assinado pelo ADM master");
+    }
+    let signature = Signature::from_slice(&hex::decode(&governance.signature)?)?;
+    VerifyingKey::from_bytes(&signer)?
+        .verify(&network_governance_payload(governance)?, &signature)?;
+    let _ = master;
+    Ok(())
+}
+
+fn load_network_governance(path: &Path) -> Result<NetworkGovernance> {
+    let governance: NetworkGovernance = serde_json::from_slice(&fs::read(path)?)?;
+    validate_network_governance(&governance)?;
+    Ok(governance)
+}
+
+fn network_init(network_id: &str, identity_path: &Path, output: &Path) -> Result<()> {
+    if network_id.is_empty() || output.exists() {
+        bail!("network_id vazio ou registro de governança já existente");
+    }
+    let identity = read_identity(identity_path)?;
+    let mut governance = NetworkGovernance {
+        version: "db-network-governance/1".into(),
+        network_id: network_id.into(),
+        master_public_key: identity.public_key.clone(),
+        signed_by: identity.public_key,
+        mode: "founder".into(),
+        council: Vec::new(),
+        threshold: 0,
+        sequence: 0,
+        signature: String::new(),
+    };
+    sign_network_governance(&mut governance, &identity.secret)?;
+    validate_network_governance(&governance)?;
+    write_json_atomic(&governance, output)?;
+    println!(
+        "network_init: OK\nmode: fundador\npath: {}",
+        output.display()
+    );
+    Ok(())
+}
+
+fn council_add(
+    input: &Path,
+    member_id: &str,
+    member_key: &str,
+    identity_path: &Path,
+    output: &Path,
+) -> Result<()> {
+    let mut governance = load_network_governance(input)?;
+    let identity = read_identity(identity_path)?;
+    if governance.mode != "founder" || identity.public_key != governance.master_public_key {
+        bail!("somente o ADM master pode criar o conselho no modo fundador");
+    }
+    validate_member_id(member_id)?;
+    decode_hash(member_key, "member_key")?;
+    if governance
+        .council
+        .iter()
+        .any(|member| member.member_id == member_id || member.public_key == member_key)
+    {
+        bail!("conselheiro já cadastrado");
+    }
+    governance.council.push(CouncilMember {
+        member_id: member_id.into(),
+        public_key: member_key.into(),
+        joined_at: now_secs(),
+    });
+    governance.sequence += 1;
+    sign_network_governance(&mut governance, &identity.secret)?;
+    validate_network_governance(&governance)?;
+    write_json_atomic(&governance, output)?;
+    println!("council_add: OK\nmembers: {}", governance.council.len());
+    Ok(())
+}
+
+fn council_activate(
+    input: &Path,
+    identity_path: &Path,
+    threshold: Option<u32>,
+    output: &Path,
+) -> Result<()> {
+    let mut governance = load_network_governance(input)?;
+    let identity = read_identity(identity_path)?;
+    if governance.mode != "founder" || identity.public_key != governance.master_public_key {
+        bail!("somente o ADM master pode ativar o conselho");
+    }
+    if governance.council.len() < 3 {
+        bail!("adicione pelo menos três conselheiros antes da ativação");
+    }
+    governance.mode = "council".into();
+    governance.threshold = threshold.unwrap_or(governance.council.len() as u32 - 1);
+    governance.sequence += 1;
+    sign_network_governance(&mut governance, &identity.secret)?;
+    validate_network_governance(&governance)?;
+    write_json_atomic(&governance, output)?;
+    println!(
+        "council_activate: OK\nthreshold: {}/{}",
+        governance.threshold,
+        governance.council.len()
+    );
+    Ok(())
+}
+
+fn council_status(input: &Path) -> Result<()> {
+    let governance = load_network_governance(input)?;
+    println!(
+        "council_status: OK\nnetwork_id: {}\nmode: {}\nmembers: {}\nthreshold: {}/{}\nsequence: {}",
+        governance.network_id,
+        governance.mode,
+        governance.council.len(),
+        governance.threshold,
+        governance.council.len(),
+        governance.sequence
+    );
+    Ok(())
+}
+
+fn validate_council_proposal(
+    proposal: &CouncilProposal,
+    governance: &NetworkGovernance,
+) -> Result<()> {
+    if proposal.version != "db-council-proposal/1"
+        || proposal.action != "add" && proposal.action != "remove"
+    {
+        bail!("proposta de conselho inválida");
+    }
+    validate_member_id(&proposal.member_id)?;
+    if proposal.action == "add" {
+        decode_hash(
+            proposal.member_key.as_deref().unwrap_or_default(),
+            "member_key",
+        )?;
+    }
+    if !governance
+        .council
+        .iter()
+        .any(|member| member.public_key == proposal.proposer)
+    {
+        bail!("proponente não pertence ao conselho");
+    }
+    let signature = Signature::from_slice(&hex::decode(&proposal.signature)?)?;
+    VerifyingKey::from_bytes(&decode_hash(&proposal.proposer, "proposer")?)?
+        .verify(&council_proposal_payload(proposal)?, &signature)?;
+    let mut voters = std::collections::HashSet::new();
+    for vote in &proposal.votes {
+        if !voters.insert(vote.voter.as_str()) {
+            bail!("voto duplicado");
+        }
+        if !governance
+            .council
+            .iter()
+            .any(|member| member.public_key == vote.voter)
+        {
+            bail!("voto fora do conselho");
+        }
+        let signature = Signature::from_slice(&hex::decode(&vote.signature)?)?;
+        VerifyingKey::from_bytes(&decode_hash(&vote.voter, "voter")?)?.verify(
+            &council_vote_payload(vote, &proposal.proposal_id)?,
+            &signature,
+        )?;
+    }
+    Ok(())
+}
+
+fn council_propose(
+    input: &Path,
+    action: &str,
+    member_id: &str,
+    member_key: Option<&str>,
+    expires_in: u64,
+    identity_path: &Path,
+    output: &Path,
+) -> Result<()> {
+    let governance = load_network_governance(input)?;
+    if governance.mode != "council" {
+        bail!("o conselho ainda não foi ativado");
+    }
+    let identity = read_identity(identity_path)?;
+    if !governance
+        .council
+        .iter()
+        .any(|member| member.public_key == identity.public_key)
+    {
+        bail!("identidade não pertence ao conselho");
+    }
+    let mut proposal = CouncilProposal {
+        version: "db-council-proposal/1".into(),
+        proposal_id: String::new(),
+        action: action.into(),
+        member_id: member_id.into(),
+        member_key: member_key.map(str::to_string),
+        created_at: now_secs(),
+        expires_at: now_secs() + expires_in,
+        proposer: identity.public_key,
+        signature: String::new(),
+        votes: Vec::new(),
+    };
+    proposal.proposal_id = hex_hash(hash(&council_proposal_payload(&proposal)?));
+    sign_council_proposal(&mut proposal, &identity.secret)?;
+    validate_council_proposal(&proposal, &governance)?;
+    write_json_atomic(&proposal, output)?;
+    println!("council_propose: OK\nproposal_id: {}", proposal.proposal_id);
+    Ok(())
+}
+
+fn council_vote(
+    proposal_path: &Path,
+    governance_path: &Path,
+    approve: bool,
+    identity_path: &Path,
+    output: &Path,
+) -> Result<()> {
+    let governance = load_network_governance(governance_path)?;
+    let mut proposal: CouncilProposal = serde_json::from_slice(&fs::read(proposal_path)?)?;
+    validate_council_proposal(&proposal, &governance)?;
+    let identity = read_identity(identity_path)?;
+    if !governance
+        .council
+        .iter()
+        .any(|member| member.public_key == identity.public_key)
+    {
+        bail!("identidade não pertence ao conselho");
+    }
+    if proposal
+        .votes
+        .iter()
+        .any(|vote| vote.voter == identity.public_key)
+    {
+        bail!("conselheiro já votou");
+    }
+    let mut vote = CouncilVote {
+        voter: identity.public_key,
+        approve,
+        signature: String::new(),
+    };
+    sign_council_vote(&mut vote, &proposal.proposal_id, &identity.secret)?;
+    proposal.votes.push(vote);
+    validate_council_proposal(&proposal, &governance)?;
+    write_json_atomic(&proposal, output)?;
+    println!("council_vote: OK\nvotes: {}", proposal.votes.len());
+    Ok(())
+}
+
+fn council_apply(
+    governance_path: &Path,
+    proposal_path: &Path,
+    identity_path: &Path,
+    output: &Path,
+) -> Result<()> {
+    let mut governance = load_network_governance(governance_path)?;
+    let proposal: CouncilProposal = serde_json::from_slice(&fs::read(proposal_path)?)?;
+    validate_council_proposal(&proposal, &governance)?;
+    if proposal.expires_at < now_secs() {
+        bail!("proposta expirada");
+    }
+    let approvals = proposal.votes.iter().filter(|vote| vote.approve).count() as u32;
+    if approvals < governance.threshold {
+        bail!("quórum insuficiente: {approvals}/{}", governance.threshold);
+    }
+    let identity = read_identity(identity_path)?;
+    if !governance
+        .council
+        .iter()
+        .any(|member| member.public_key == identity.public_key)
+    {
+        bail!("identidade de aplicação não pertence ao conselho");
+    }
+    if proposal.action == "add" {
+        let key = proposal
+            .member_key
+            .as_deref()
+            .context("proposta de adição sem chave")?;
+        if governance
+            .council
+            .iter()
+            .any(|member| member.member_id == proposal.member_id || member.public_key == key)
+        {
+            bail!("conselheiro já existe");
+        }
+        governance.council.push(CouncilMember {
+            member_id: proposal.member_id,
+            public_key: key.into(),
+            joined_at: now_secs(),
+        });
+    } else {
+        let before = governance.council.len();
+        governance
+            .council
+            .retain(|member| member.member_id != proposal.member_id);
+        if before == governance.council.len() {
+            bail!("conselheiro não encontrado");
+        }
+        if governance.council.len() < 3 || governance.threshold as usize > governance.council.len()
+        {
+            bail!("remoção deixaria conselho inválido");
+        }
+    }
+    governance.sequence += 1;
+    governance.signed_by = identity.public_key;
+    sign_network_governance(&mut governance, &identity.secret)?;
+    validate_network_governance(&governance)?;
+    write_json_atomic(&governance, output)?;
+    println!(
+        "council_apply: OK\nmode: conselho\nmembers: {}",
+        governance.council.len()
     );
     Ok(())
 }
@@ -5651,6 +6158,55 @@ fn main() -> Result<()> {
             path,
         } => account_create(&account_id, &identity, &path)?,
         Command::AccountStatus { path } => account_status(&path)?,
+        Command::NetworkInit {
+            network_id,
+            identity,
+            output,
+        } => network_init(&network_id, &identity, &output)?,
+        Command::CouncilAdd {
+            input,
+            member_id,
+            member_key,
+            identity,
+            output,
+        } => council_add(&input, &member_id, &member_key, &identity, &output)?,
+        Command::CouncilActivate {
+            input,
+            identity,
+            threshold,
+            output,
+        } => council_activate(&input, &identity, threshold, &output)?,
+        Command::CouncilStatus { input } => council_status(&input)?,
+        Command::CouncilPropose {
+            input,
+            action,
+            member_id,
+            member_key,
+            expires_in,
+            identity,
+            output,
+        } => council_propose(
+            &input,
+            &action,
+            &member_id,
+            member_key.as_deref(),
+            expires_in,
+            &identity,
+            &output,
+        )?,
+        Command::CouncilVote {
+            proposal,
+            governance,
+            approve,
+            identity,
+            output,
+        } => council_vote(&proposal, &governance, approve, &identity, &output)?,
+        Command::CouncilApply {
+            governance,
+            proposal,
+            identity,
+            output,
+        } => council_apply(&governance, &proposal, &identity, &output)?,
         Command::IdentityBackup { input, output } => backup_identity(&input, &output)?,
         Command::IdentityRestore { backup, output } => restore_identity(&backup, &output)?,
         Command::Download { peer, output } => download(&peer, &output)?,

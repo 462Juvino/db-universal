@@ -42,4 +42,4 @@ Moderadores cuidam de denúncias e análise de conteúdo. Guardiões técnicos c
 
 ## Estado de implementação
 
-O núcleo já possui Ed25519, políticas M/N, propostas, votos, tombstones, auditoria e proteção contra replay. O próximo componente executável é o registro global assinado com os estados `fundador` e `conselho`, comandos de ativação, propostas de composição, votação N-1, revogação de chaves e testes de restauração. Blockchain não é necessária para essa etapa.
+O núcleo já possui Ed25519, políticas M/N, propostas, votos, tombstones, auditoria e proteção contra replay. O registro global assinado agora possui os estados `fundador` e `conselho`, comandos de ativação, propostas de composição, votação N-1 e aplicação de mudanças com validação de chaves. A regressão `scripts/test_network_governance.sh` cobre bootstrap, ativação, entrada de conselheiro e quórum. Blockchain não é necessária para essa etapa.
