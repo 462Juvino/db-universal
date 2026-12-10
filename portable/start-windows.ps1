@@ -21,5 +21,10 @@ Start-Process $Ui
 Write-Host 'DB Universal iniciado.'
 Write-Host 'A vitrine foi aberta no navegador.'
 Write-Host 'Digite a senha master nesta mesma janela quando o núcleo solicitar.'
-Write-Host 'Para encerrar, pressione Ctrl+C ou feche esta janela.'
+Write-Host 'Para encerrar normalmente, digite exit e pressione Enter.'
 & $Binary serve $Package --bind '127.0.0.1:7000' --identity $Vault
+Write-Host ''
+Write-Host 'O núcleo foi encerrado ou encontrou um erro. Esta janela ficará aberta para você copiar a mensagem.' -ForegroundColor Yellow
+do {
+  $command = Read-Host 'Digite exit e pressione Enter para fechar'
+} while ($command -cne 'exit')
