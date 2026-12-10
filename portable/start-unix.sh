@@ -12,10 +12,10 @@ if [[ ! -f "$PACKAGE/manifest.json" ]]; then
   echo "Primeiro uso: informe o caminho do arquivo que deseja preservar."
   read -r -p "Arquivo: " INPUT
   [[ -f "$INPUT" ]] || { echo "Arquivo não encontrado."; exit 1; }
-  "$BIN" pack "$INPUT" "$PACKAGE"
+  "$BIN" pack "$INPUT" --output "$PACKAGE"
 fi
 if [[ ! -f "$VAULT" ]]; then
-  "$BIN" identity-secure-init --output "$VAULT"
+  "$BIN" identity-secure-init "$VAULT"
 fi
 "$BIN" serve "$PACKAGE" --bind 127.0.0.1:7000 --identity "$VAULT" &
 PID=$!

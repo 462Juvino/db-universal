@@ -14,9 +14,9 @@ if (!(Test-Path (Join-Path $Package 'manifest.json'))) {
   $dialog.Title = 'Escolha o primeiro arquivo para preservar'
   $dialog.Filter = 'Todos os arquivos (*.*)|*.*'
   if ($dialog.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { Write-Host 'Nenhum arquivo escolhido.'; exit 0 }
-  & $Binary pack $dialog.FileName $Package
+  & $Binary pack $dialog.FileName --output $Package
 }
-if (!(Test-Path $Vault)) { & $Binary identity-secure-init --output $Vault | Out-Host }
+if (!(Test-Path $Vault)) { & $Binary identity-secure-init $Vault | Out-Host }
 Start-Process $Binary -ArgumentList 'serve', $Package, '--bind', '127.0.0.1:7000', '--identity', $Vault -WorkingDirectory $Root
 Start-Sleep -Seconds 2
 Start-Process $Ui
