@@ -483,6 +483,23 @@ struct PackageStatus {
     proof: StorageProof,
 }
 
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+struct CatalogItem {
+    title: String,
+    content_hash: String,
+    merkle_root: String,
+    size: u64,
+    chunks: usize,
+    available_chunks: usize,
+    availability_percent: f64,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+struct CatalogResponse {
+    scope: String,
+    items: Vec<CatalogItem>,
+}
+
 #[derive(Debug, Serialize, Deserialize, Default)]
 struct ServeConfig {
     profile: Option<String>,
@@ -4554,6 +4571,7 @@ fn serve_connection(
         return Ok(());
     }
     let api_path = match path {
+        "/api/v1/catalog" => Some("/catalog"),
         "/api/v1/health" => Some("/health"),
         "/api/v1/metadata" => Some("/status"),
         "/api/v1/manifest" => Some("/manifest"),
@@ -4573,6 +4591,25 @@ fn serve_connection(
             protocol: PROTOCOL_VERSION.to_string(),
             node_id: node_id.to_string(),
             public_key: public_key.to_string(),
+        })?
+    } else if route_path == "/catalog" {
+        let proof = storage_proof(manifest, availability);
+        let availability_percent = if manifest.chunks == 0 {
+            0.0
+        } else {
+            (proof.available_chunks as f64 / manifest.chunks as f64) * 100.0
+        };
+        serde_json::to_vec(&CatalogResponse {
+            scope: "connected-node".to_string(),
+            items: vec![CatalogItem {
+                title: manifest.name.clone(),
+                content_hash: manifest.content_hash.clone(),
+                merkle_root: manifest.merkle_root.clone(),
+                size: manifest.size,
+                chunks: manifest.chunks,
+                available_chunks: proof.available_chunks,
+                availability_percent,
+            }],
         })?
     } else if route_path == "/manifest" {
         fs::read(package.join("manifest.json"))?
@@ -4664,6 +4701,7 @@ fn serve_connection(
     }
     let content_type = if route_path == "/health"
         || route_path == "/handshake"
+        || route_path == "/catalog"
         || route_path == "/manifest"
         || route_path == "/availability"
         || route_path == "/storage-proof"
