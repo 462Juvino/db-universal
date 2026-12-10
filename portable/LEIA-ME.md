@@ -18,10 +18,7 @@
 
 ## macOS
 
-1. Baixe e extraia o pacote macOS.
-2. Abra o Terminal nessa pasta.
-3. Execute `chmod +x db-fase0 portable/start-unix.sh portable/Iniciar-DB-Universal.command` uma única vez.
-4. Clique duas vezes em `portable/Iniciar-DB-Universal.command` ou execute o script no Terminal.
+O pacote portátil automático desta versão está disponível para Windows e Linux. O macOS pode usar o código-fonte, mas ainda não tem um pacote pré-compilado nesta release porque o runner macOS não está disponível na conta do GitHub.
 
 Na primeira execução, o programa pede uma senha master. Essa senha não é salva. O arquivo `data/master-identity.vault` fica trancado e é usado para assinar as ações do ADM master.
 

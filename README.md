@@ -7,7 +7,7 @@ Base P2P autenticada para preservação, auditoria e distribuição verificável
 A pessoa que só quer usar o programa não precisa instalar Rust, Cargo ou configurar comandos.
 
 1. Abra a aba [Releases](https://github.com/462Juvino/db-universal/releases).
-2. Baixe o pacote do sistema: Windows, Linux ou macOS.
+2. Baixe o pacote do seu sistema: Windows ou Linux.
 3. Extraia o ZIP ou `.tar.gz` para uma pasta.
 4. No Windows, clique duas vezes em `portable/Iniciar-DB-Universal.bat`.
 5. No macOS, abra `portable/Iniciar-DB-Universal.command`. No Linux, execute `portable/start-unix.sh`.
@@ -19,6 +19,8 @@ A pasta `data/` será criada ao lado do executável. Ela guarda a identidade do 
 Na primeira execução, o programa pede uma senha master com pelo menos 12 caracteres e a confirmação. A senha não é salva. A identidade fica no arquivo criptografado `data/master-identity.vault`; guarde uma cópia desse arquivo separada do computador e mantenha a senha em local seguro.
 
 Os pacotes portáteis são gerados automaticamente pelo GitHub Actions quando uma versão recebe uma tag `v`, como `v0.1.0`. O workflow também pode ser iniciado manualmente para gerar artefatos de teste.
+
+O macOS ainda não possui pacote pré-compilado nesta versão porque o runner macOS não está disponível na conta do GitHub. O código-fonte continua no repositório.
 
 ## O que o pacote faz
 
