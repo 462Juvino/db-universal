@@ -16,6 +16,8 @@ A pessoa que só quer usar o programa não precisa instalar Rust, Cargo ou confi
 
 A pasta `data/` será criada ao lado do executável. Ela guarda a identidade do nó, o pacote preservado e o estado local. Essa pasta não deve ser enviada ao GitHub nem compartilhada com outra pessoa. O passo a passo específico está em [portable/LEIA-ME.md](portable/LEIA-ME.md).
 
+Na primeira execução, o programa pede uma senha master com pelo menos 12 caracteres e a confirmação. A senha não é salva. A identidade fica no arquivo criptografado `data/master-identity.vault`; guarde uma cópia desse arquivo separada do computador e mantenha a senha em local seguro.
+
 Os pacotes portáteis são gerados automaticamente pelo GitHub Actions quando uma versão recebe uma tag `v`, como `v0.1.0`. O workflow também pode ser iniciado manualmente para gerar artefatos de teste.
 
 ## O que o pacote faz
@@ -41,7 +43,7 @@ A interface também pode ser aberta diretamente em `ui/index.html` ou servida co
 
 ## Segurança
 
-Não envie ao GitHub `node-identity.json`, `accounts.json`, `peers.json`, `peer-quarantine.json`, chaves privadas, tokens, arquivos `.env`, a pasta `data/` ou diretórios de compilação. Cada instalação cria e protege seu próprio estado local.
+Não envie ao GitHub `node-identity.json`, `accounts.json`, `peers.json`, `peer-quarantine.json`, arquivos `.vault`, chaves privadas, tokens, arquivos `.env`, a pasta `data/` ou diretórios de compilação. Cada instalação cria e protege seu próprio estado local.
 
 A API recomendada está em [API-READONLY.md](API-READONLY.md). Ela aceita leitura por `GET` e preflight por `OPTIONS`; métodos de escrita são rejeitados.
 

@@ -30,11 +30,6 @@ jobs:
             target: x86_64-unknown-linux-gnu
             binary: db-fase0
             archive: db-universal-linux-x64.tar.gz
-          - name: macOS arm64
-            os: macos-14
-            target: aarch64-apple-darwin
-            binary: db-fase0
-            archive: db-universal-macos-arm64.tar.gz
           - name: macOS x64
             os: macos-13
             target: x86_64-apple-darwin

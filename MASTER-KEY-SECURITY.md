@@ -40,4 +40,4 @@ A interface deve mostrar apenas “Desbloquear ADM”, “Bloquear ADM”, “Fa
 
 ## Estado
 
-Este documento define o padrão de segurança. O próximo componente de implementação é o cofre criptografado multiplataforma, seguido pelo assistente de primeiro uso e pelos testes de senha errada, arquivo adulterado, bloqueio, backup e recuperação.
+O cofre básico já está implementado no núcleo e nos lançadores portáteis. O primeiro uso pede a senha duas vezes, cria `master-identity.vault`, não grava a senha e rejeita senha errada ou cofre adulterado. O próximo avanço é integrar backup e recuperação guiados na própria interface, além de proteção nativa do sistema operacional.

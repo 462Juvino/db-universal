@@ -1,4 +1,6 @@
 target/
+data/
+*.vault
 node-identity.json
 peers.json
 peer-quarantine.json

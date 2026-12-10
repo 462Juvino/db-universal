@@ -1,6 +1,13 @@
 use anyhow::{bail, Context, Result};
+use argon2::Argon2;
+use chacha20poly1305::{
+    aead::{Aead, KeyInit},
+    XChaCha20Poly1305, XNonce,
+};
 use clap::{Parser, Subcommand};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use rand::RngCore;
+use rpassword::prompt_password;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use socket2::{Domain, Protocol, Socket, Type};
@@ -17,6 +24,7 @@ use std::{
     },
     thread,
 };
+use zeroize::Zeroize;
 
 const CHUNK_SIZE: usize = 1024 * 1024;
 const WORKERS: usize = 4;
@@ -42,6 +50,9 @@ const PEER_QUARANTINE_SECS: u64 = 300;
 const PEER_TTL_SECS: u64 = 300;
 const DAILY_POINTS_LIMIT: u64 = 1_000;
 const MONTHLY_POINTS_LIMIT: u64 = 20_000;
+const IDENTITY_VAULT_VERSION: &str = "db-identity-vault/1";
+const IDENTITY_VAULT_SALT_BYTES: usize = 16;
+const IDENTITY_VAULT_NONCE_BYTES: usize = 24;
 #[allow(dead_code)]
 const STORAGE_CHALLENGE_POINTS: u64 = 1;
 const PER_IDENTITY_POINTS_LIMIT: u64 = 10_000;
@@ -123,6 +134,8 @@ enum Command {
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
+    /// Cria uma identidade protegida por senha sem gravar a chave aberta.
+    IdentitySecureInit { output: PathBuf },
     /// Cria uma conta local; a primeira recebe ADM geral e as seguintes são comuns.
     AccountCreate {
         #[arg(long)]
@@ -570,6 +583,14 @@ struct NodeIdentity {
     secret: String,
     #[serde(default)]
     public_key: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+struct IdentityVault {
+    version: String,
+    salt: String,
+    nonce: String,
+    ciphertext: String,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
@@ -1312,7 +1333,7 @@ fn load_identity(path: &Path) -> Result<NodeIdentity> {
         return Ok(identity);
     }
     let mut secret = [0u8; 32];
-    File::open("/dev/urandom")?.read_exact(&mut secret)?;
+    rand::rngs::OsRng.fill_bytes(&mut secret);
     let signing_key = SigningKey::from_bytes(&secret);
     let public_key = signing_key.verifying_key().to_bytes();
     let identity = NodeIdentity {
@@ -1332,6 +1353,100 @@ fn write_identity(identity: &NodeIdentity, path: &Path) -> Result<()> {
     fs::rename(temporary, path)?;
     #[cfg(unix)]
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    Ok(())
+}
+
+fn derive_vault_key(password: &str, salt: &[u8]) -> Result<[u8; 32]> {
+    let mut key = [0u8; 32];
+    Argon2::default()
+        .hash_password_into(password.as_bytes(), salt, &mut key)
+        .map_err(|error| anyhow::anyhow!("não foi possível preparar a senha: {error}"))?;
+    Ok(key)
+}
+
+fn encrypt_identity_vault(identity: &NodeIdentity, password: &str) -> Result<IdentityVault> {
+    if password.chars().count() < 12 {
+        bail!("a senha deve ter pelo menos 12 caracteres");
+    }
+    let mut salt = [0u8; IDENTITY_VAULT_SALT_BYTES];
+    let mut nonce = [0u8; IDENTITY_VAULT_NONCE_BYTES];
+    rand::rngs::OsRng.fill_bytes(&mut salt);
+    rand::rngs::OsRng.fill_bytes(&mut nonce);
+    let mut key = derive_vault_key(password, &salt)?;
+    let cipher = XChaCha20Poly1305::new_from_slice(&key)
+        .map_err(|_| anyhow::anyhow!("chave do cofre inválida"))?;
+    let plaintext = serde_json::to_vec(identity)?;
+    let ciphertext = cipher
+        .encrypt(XNonce::from_slice(&nonce), plaintext.as_ref())
+        .map_err(|_| anyhow::anyhow!("não foi possível cifrar o cofre"))?;
+    key.zeroize();
+    Ok(IdentityVault {
+        version: IDENTITY_VAULT_VERSION.into(),
+        salt: hex::encode(salt),
+        nonce: hex::encode(nonce),
+        ciphertext: hex::encode(ciphertext),
+    })
+}
+
+fn decrypt_identity_vault(vault: &IdentityVault, password: &str) -> Result<NodeIdentity> {
+    if vault.version != IDENTITY_VAULT_VERSION {
+        bail!("versão do cofre de identidade não suportada");
+    }
+    let salt = hex::decode(&vault.salt).context("salt do cofre inválido")?;
+    let nonce = hex::decode(&vault.nonce).context("nonce do cofre inválido")?;
+    if salt.len() != IDENTITY_VAULT_SALT_BYTES || nonce.len() != IDENTITY_VAULT_NONCE_BYTES {
+        bail!("tamanho do cofre inválido");
+    }
+    let ciphertext = hex::decode(&vault.ciphertext).context("conteúdo do cofre inválido")?;
+    let mut key = derive_vault_key(password, &salt)?;
+    let cipher = XChaCha20Poly1305::new_from_slice(&key)
+        .map_err(|_| anyhow::anyhow!("chave do cofre inválida"))?;
+    let plaintext = cipher
+        .decrypt(XNonce::from_slice(&nonce), ciphertext.as_ref())
+        .map_err(|_| anyhow::anyhow!("senha incorreta ou cofre adulterado"))?;
+    key.zeroize();
+    let identity: NodeIdentity =
+        serde_json::from_slice(&plaintext).context("identidade dentro do cofre inválida")?;
+    let secret = decode_hash(&identity.secret, "secret")?;
+    let public = hex::encode(SigningKey::from_bytes(&secret).verifying_key().to_bytes());
+    if public != identity.public_key || identity.node_id != hex_hash(hash(&hex::decode(&public)?)) {
+        bail!("identidade do cofre não corresponde à chave pública");
+    }
+    Ok(identity)
+}
+
+fn read_identity_vault(path: &Path) -> Result<NodeIdentity> {
+    let vault: IdentityVault = serde_json::from_slice(&fs::read(path)?)?;
+    let password = prompt_password("Senha master: ")?;
+    decrypt_identity_vault(&vault, &password)
+}
+
+fn identity_secure_init(output: &Path) -> Result<()> {
+    if output.exists() {
+        bail!("o cofre já existe: {}", output.display());
+    }
+    let mut password = prompt_password("Crie uma senha master (mínimo 12 caracteres): ")?;
+    let confirmation = prompt_password("Repita a senha master: ")?;
+    if password != confirmation {
+        password.zeroize();
+        bail!("as senhas não conferem");
+    }
+    let mut secret = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut secret);
+    let signing_key = SigningKey::from_bytes(&secret);
+    let public_key = signing_key.verifying_key().to_bytes();
+    let identity = NodeIdentity {
+        node_id: hex_hash(hash(&public_key)),
+        secret: hex::encode(secret),
+        public_key: hex::encode(public_key),
+    };
+    let vault = encrypt_identity_vault(&identity, &password)?;
+    password.zeroize();
+    write_json_atomic(&vault, output)?;
+    println!(
+        "identity_secure_init: OK\ncofre: {}\nA senha não foi salva; faça uma cópia segura do cofre.",
+        output.display()
+    );
     Ok(())
 }
 
@@ -1358,6 +1473,9 @@ fn restore_identity(backup: &Path, output: &Path) -> Result<()> {
 }
 
 fn read_identity(path: &Path) -> Result<NodeIdentity> {
+    if path.extension().and_then(|extension| extension.to_str()) == Some("vault") {
+        return read_identity_vault(path);
+    }
     let identity: NodeIdentity = serde_json::from_slice(
         &fs::read(path).with_context(|| format!("identidade ausente: {}", path.display()))?,
     )?;
@@ -6152,6 +6270,7 @@ fn main() -> Result<()> {
             println!("node_id={}", identity.node_id);
             println!("arquivo={}", path.display());
         }
+        Command::IdentitySecureInit { output } => identity_secure_init(&output)?,
         Command::AccountCreate {
             account_id,
             identity,
@@ -8319,6 +8438,26 @@ mod tests {
         );
         assert_ne!(identity_b_value.public_key, registry.authority_public_key);
 
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn identity_vault_round_trip_rejects_wrong_password_and_tampering() {
+        let root = std::env::temp_dir().join(format!(
+            "db-vault-test-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let identity_path = root.join("identity.json");
+        let identity = load_identity(&identity_path).unwrap();
+        let vault = encrypt_identity_vault(&identity, "uma frase longa e exclusiva 2026!").unwrap();
+        let opened = decrypt_identity_vault(&vault, "uma frase longa e exclusiva 2026!").unwrap();
+        assert_eq!(opened.public_key, identity.public_key);
+        assert!(decrypt_identity_vault(&vault, "senha errada completamente").is_err());
+        let mut tampered = vault.clone();
+        tampered.ciphertext.replace_range(0..2, "ff");
+        assert!(decrypt_identity_vault(&tampered, "uma frase longa e exclusiva 2026!").is_err());
         fs::remove_dir_all(root).unwrap();
     }
 }

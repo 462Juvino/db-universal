@@ -3,7 +3,7 @@ $Root = Split-Path -Parent $PSScriptRoot
 $Binary = Join-Path $Root 'db-fase0.exe'
 $Data = Join-Path $Root 'data'
 $Package = Join-Path $Data 'package'
-$Identity = Join-Path $Data 'node-identity.json'
+$Vault = Join-Path $Data 'master-identity.vault'
 $Ui = Join-Path $Root 'ui\index.html'
 
 if (!(Test-Path $Binary)) { Write-Host 'Executável não encontrado. Baixe o pacote portátil correto.'; Read-Host 'Enter para sair'; exit 1 }
@@ -16,9 +16,10 @@ if (!(Test-Path (Join-Path $Package 'manifest.json'))) {
   if ($dialog.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { Write-Host 'Nenhum arquivo escolhido.'; exit 0 }
   & $Binary pack $dialog.FileName $Package
 }
-if (!(Test-Path $Identity)) { & $Binary identity --output $Identity | Out-Host }
-Start-Process $Binary -ArgumentList 'serve', $Package, '--bind', '127.0.0.1:7000', '--identity', $Identity -WorkingDirectory $Root
+if (!(Test-Path $Vault)) { & $Binary identity-secure-init --output $Vault | Out-Host }
+Start-Process $Binary -ArgumentList 'serve', $Package, '--bind', '127.0.0.1:7000', '--identity', $Vault -WorkingDirectory $Root
 Start-Sleep -Seconds 2
 Start-Process $Ui
 Write-Host 'DB Universal iniciado.'
-Write-Host 'A vitrine foi aberta no navegador. Para encerrar, feche a janela do núcleo.'
+Write-Host 'A vitrine foi aberta no navegador. A senha master é solicitada pelo núcleo.'
+Write-Host 'Para encerrar, feche a janela do núcleo.'
