@@ -4761,8 +4761,10 @@ fn serve(
     let availability = load_or_create_availability(package, &manifest)?;
     let listener =
         TcpListener::bind(bind).with_context(|| format!("não foi possível abrir {bind}"))?;
-    let identity_file = identity_path.unwrap_or_else(|| Path::new("node-identity.json"));
-    let identity = load_identity(identity_file)?;
+    let identity = match identity_path {
+        Some(path) => read_identity(path)?,
+        None => load_identity(Path::new("node-identity.json"))?,
+    };
     let node_id = identity.node_id.clone();
     let public_key = identity.public_key.clone();
     let secret = identity.secret.clone();
