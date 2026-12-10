@@ -17,9 +17,9 @@ if (!(Test-Path (Join-Path $Package 'manifest.json'))) {
   & $Binary pack $dialog.FileName --output $Package
 }
 if (!(Test-Path $Vault)) { & $Binary identity-secure-init $Vault | Out-Host }
-Start-Process $Binary -ArgumentList 'serve', $Package, '--bind', '127.0.0.1:7000', '--identity', $Vault -WorkingDirectory $Root
-Start-Sleep -Seconds 2
 Start-Process $Ui
 Write-Host 'DB Universal iniciado.'
-Write-Host 'A vitrine foi aberta no navegador. A senha master é solicitada pelo núcleo.'
-Write-Host 'Para encerrar, feche a janela do núcleo.'
+Write-Host 'A vitrine foi aberta no navegador.'
+Write-Host 'Digite a senha master nesta mesma janela quando o núcleo solicitar.'
+Write-Host 'Para encerrar, pressione Ctrl+C ou feche esta janela.'
+& $Binary serve $Package --bind '127.0.0.1:7000' --identity $Vault
