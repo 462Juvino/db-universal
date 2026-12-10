@@ -41,5 +41,5 @@ podem revelar metadados operacionais aos peers.
 ## Escalonamento
 
 Sem responsável de release, procedimento de revogação e revisão independente, a
-operação deve permanecer limitada a testes controlados. Blockchain, recompensas e
+operação deve permanecer limitada a testes controlados. infraestrutura externa, recompensas e
 pagamentos não fazem parte da resposta e continuam bloqueados.

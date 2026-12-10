@@ -3,8 +3,8 @@
 ## Escopo
 
 Este documento cobre o núcleo P2P autenticado, armazenamento de réplicas,
-auditoria, reparo, descoberta e operação local. Não cobre blockchain, pagamentos,
-carteiras ou valor monetário; DBCoin permanece fora do núcleo.
+auditoria, reparo, descoberta e operação local. Não cobre infraestrutura externa, pagamentos,
+carteiras ou valor monetário; moeda externa permanece fora do núcleo.
 
 ## Ativos protegidos
 
@@ -37,7 +37,7 @@ carteiras ou valor monetário; DBCoin permanece fora do núcleo.
 4. Não restaurar chave privada sem conferir segredo, chave pública, `node_id` e permissões.
 5. Em dúvida de integridade, preservar o destino anterior e interromper a troca.
 6. Suspender uma release se qualquer regressão, auditoria estática ou prontidão falhar.
-7. Não ativar blockchain, recompensa monetária ou paymaster sem decisão explícita,
+7. Não ativar infraestrutura externa, recompensa monetária ou paymaster sem decisão explícita,
    revisão independente e plano de reversão.
 
 ## Governança mínima antes do lançamento público

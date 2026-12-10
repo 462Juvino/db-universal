@@ -70,7 +70,7 @@ Apresenta dados de metadados, disponibilidade, peers e réplicas retornados pelo
 
 **Propostas e votos** indica que propostas e votos possuem verificação no núcleo e não são aceitos apenas porque o navegador exibiu um botão.
 
-**Blockchain desligada** registra a decisão atual de manter blockchain e DBCoin fora do núcleo. O sistema funciona sem carteira, pagamento ou recompensa monetária.
+**infraestrutura externa desligada** registra a decisão atual de manter infraestrutura externa e moeda externa fora do núcleo. O sistema funciona sem carteira, pagamento ou recompensa monetária.
 
 ### Contas e ADM geral
 
@@ -94,7 +94,7 @@ O núcleo, o protocolo P2P autenticado, persistência, retomada, failover, audit
 
 O código está pronto para uma execução controlada, mas a publicação pública deve esperar uma revisão independente de segurança e governança. Também é necessário definir a política de licenças e conteúdo, o processo de denúncias e remoção, o responsável por releases e incidentes, e a assinatura formal das versões.
 
-O sistema precisa ser testado em máquinas independentes fora do sandbox. A criação do pacote final e a publicação devem ocorrer depois dessas verificações. Blockchain/DBCoin continua fora do escopo atual e só deve ser iniciada com aprovação explícita.
+O sistema precisa ser testado em máquinas independentes fora do sandbox. A criação do pacote final e a publicação devem ocorrer depois dessas verificações. carteira, pagamentos e recompensas monetárias continua fora do escopo atual e só deve ser iniciada com aprovação explícita.
 
 ## Nome recomendado para o GitHub
 

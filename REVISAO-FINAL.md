@@ -11,7 +11,7 @@
 - Política de release/atualização em `RELEASE-POLICY.md` e resposta a incidentes em `INCIDENT-RESPONSE.md`.
 - Árvore limpa de entrega preparada e validada sem estado privado, `target` ou chaves.
 - Gate de lançamento controlado registrado em `LAUNCH-GATE.md`.
-- Decisão de manter blockchain fora do núcleo registrada em `BLOCKCHAIN-DECISION.md`.
+- Decisão de manter infraestrutura externa fora do núcleo registrada em a decisão de manter recursos monetários fora do núcleo.
 - Arquitetura de governança assinada, votação, tombstones e pontos registrada em `GOVERNANCE-ARCHITECTURE.md`.
 - Primeiro componente executável de governança implementado: criação/verificação de políticas assinadas e rejeição de adulteração.
 - Quórum real M/N implementado com assinaturas distintas; `policy-sign` adiciona aprovações e a verificação rejeita política incompleta.
@@ -32,7 +32,7 @@
 - Revisão independente de segurança/governança ainda é recomendada.
 - Política formal de licenças/conteúdo e assinatura de releases ainda precisam ser definidas.
 - Operação pública continua condicionada a responsável de release e revisão independente.
-- Blockchain/DBCoin continua fora do núcleo e só deve ser avaliado após aprovação explícita.
+- carteira, pagamentos e recompensas monetárias continua fora do núcleo e só deve ser avaliado após aprovação explícita.
 
 ## Decisão atual
 

@@ -28,6 +28,10 @@ O núcleo Rust inclui protocolo P2P autenticado, persistência, retomada, failov
 
 O catálogo atual representa o nó conectado. A agregação automática de catálogos de vários peers é uma evolução futura.
 
+## Uso em celular
+
+A vitrine tem layout responsivo e pode ser consultada pelo navegador do celular quando o nó estiver acessível na mesma rede. Esta release ainda não inclui aplicativo Android/iPhone nem executa o nó completo no celular; o computador continua sendo o host do armazenamento e do protocolo P2P.
+
 O modelo de ADM master fundador, transição para conselho e quórum N-1 está descrito em [NETWORK-GOVERNANCE.md](NETWORK-GOVERNANCE.md).
 
 ## Para desenvolvedores
@@ -53,4 +57,4 @@ A API recomendada está em [API-READONLY.md](API-READONLY.md). Ela aceita leitur
 
 Faça revisão independente de segurança e governança, defina licenças e política de conteúdo, estabeleça denúncias e remoção, escolha responsáveis por releases e incidentes e teste em máquinas fora do sandbox.
 
-Blockchain, DBCoin, carteira, pagamentos e recompensas monetárias não fazem parte desta versão. A licença do projeto ainda precisa ser definida pelos responsáveis antes da publicação pública.
+A licença do projeto ainda precisa ser definida pelos responsáveis antes da publicação pública.

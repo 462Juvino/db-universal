@@ -48,7 +48,7 @@ Data: 2026-10-17
 - Fase 1: núcleo P2P e identidade criptográfica validados;
 - Fase 2: concluída tecnicamente em ambiente local;
 - Fase 3: concluída tecnicamente, incluindo configuração, observabilidade, operação e release.
-- Fase 4: núcleo econômico local concluído; blockchain permanece bloqueada.
+- Fase 4: núcleo econômico local concluído; infraestrutura externa permanece bloqueada.
 - Fase 5: núcleo concluído e coberto pela regressão consolidada.
 - Fase 5 iniciada: enquadramento binário `DBP2P/1` com limite máximo de 8 MiB e rejeição de quadros vazios ou oversized.
 - handshake de sessão `db-p2p/1` definido com nonce, vínculo `node_id`/chave pública e assinatura Ed25519; ainda isolado do transporte legado.
@@ -134,7 +134,7 @@ Data: 2026-10-17
 - guardião `scripts/check_export_safety.sh` criado para bloquear identidade privada, `peers.json`, `peer-quarantine.json` e extensões de chave no pacote de entrega; regressão `scripts/test_export_safety.sh` aprovada.
 - comando `security-check` adicionado para validar limites perigosos de memória, conexões, armazenamento, upload, janela UTC e identidade antes de iniciar um nó; configuração segura aprovada e configuração insegura rejeitada.
 - regressão `scripts/test_phase7_guards.sh` consolidada: configuração segura, limites inseguros e bloqueio de estado privado; resultado `PHASE7_GUARDS=OK`.
-- Fase 8: blockchain/DBCoin opcional, sem aprovação para iniciar.
+- Fase 8: carteira, pagamentos e recompensas monetárias opcional, sem aprovação para iniciar.
 - especificação inicial da economia criada em `FASE4-ECONOMIA.md`, sem token ou transação real.
 - protótipo local de eventos assinados e livro-caixa idempotente, sem valor monetário.
 - comando `ledger` somente leitura para auditar pontos locais experimentais.
@@ -152,7 +152,7 @@ Data: 2026-10-17
 - `ledger-apply` aplica o evento somente após revisão e rejeita repetição.
 - `ledger-apply` rejeita recompensa cujo `nonce` não corresponda a desafio auditado.
 - contrato inicial da API somente leitura documentado em `API-READONLY.md`.
-- vetores de ataque e parâmetros econômicos não aprovados registrados antes da blockchain.
+- vetores de ataque e parâmetros econômicos não aprovados registrados antes da infraestrutura externa.
 - protótipo aplica tetos experimentais de identidade e conteúdo sem valor monetário.
 - backup/restauração de identidade validam segredo, chave pública, `node_id` e `0600`.
 - contestação foi especificada como registro separado, reversível e sem penalidade automática.
@@ -218,13 +218,13 @@ cargo run -- verify ./package-replica
 1. mDNS/Kademlia no lugar da descoberta UDP simplificada;
 2. revisão independente de segurança e governança da Fase 7;
 3. atualizar a documentação final e executar o empacotamento quando autorizado;
-4. somente depois, se aprovada: blockchain, DBCoin e paymaster.
+4. somente depois, se aprovada: infraestrutura externa, moeda externa e paymaster.
 
 ## Decisões de economia
 
 - nenhuma geração visual ou pesquisa externa foi usada;
 - dependências pesadas foram evitadas;
-- blockchain não foi iniciada antes da validação do transporte e armazenamento;
+- infraestrutura externa não foi iniciada antes da validação do transporte e armazenamento;
 - o segredo do nó nunca entra no pacote de exportação;
 - o exportador inclui código, documentação, lockfile e testes.
 - `scripts/check_release_readiness.sh` confirma arquivos essenciais, formatação e suíte antes da entrega; resultado atual `RELEASE_READINESS=OK`.
@@ -235,11 +235,11 @@ cargo run -- verify ./package-replica
 - `REVISAO-FINAL.md` criado com checklist curto de revisão, critérios de entrega e pendências conscientes; nenhuma exportação foi iniciada.
 - `scripts/static_security_audit.sh` aprovado em árvore limpa: nenhum segredo literal, chave privada ou estado local; confirma dependências Ed25519 e validações de manifesto/prova.
 - `THREAT-MODEL.md` criado com ameaças, controles, governança mínima, critérios de reversão e pendências de lançamento controlado.
-- Roadmap corrigido para refletir Fases 0–6 concluídas tecnicamente e Fase 7 em revisão de governança; blockchain/DBCoin permanece não aprovada.
+- Roadmap corrigido para refletir Fases 0–6 concluídas tecnicamente e Fase 7 em revisão de governança; carteira, pagamentos e recompensas monetárias permanece não aprovada.
 - `RELEASE-POLICY.md` e `INCIDENT-RESPONSE.md` adicionados; `check_release_readiness.sh` agora exige esses documentos na árvore limpa.
 - Árvore limpa de entrega preparada fora do projeto, executou regressão da Fase 6 e passou novamente em auditoria estática e prontidão; nenhum pacote final foi exportado.
-- `BLOCKCHAIN-DECISION.md` e `LAUNCH-GATE.md` adicionados para separar claramente o núcleo pronto das decisões de lançamento e monetização ainda não aprovadas.
-- `GOVERNANCE-ARCHITECTURE.md` adiciona o desenho de políticas assinadas, quórum, votação, despublicação/tombstone e pontos, preservando blockchain como camada futura opcional.
+- a decisão de manter recursos monetários fora do núcleo e `LAUNCH-GATE.md` adicionados para separar claramente o núcleo pronto das decisões de lançamento e monetização ainda não aprovadas.
+- `GOVERNANCE-ARCHITECTURE.md` adiciona o desenho de políticas assinadas, quórum, votação, despublicação/tombstone e pontos, preservando infraestrutura externa como camada futura opcional.
 - CLI agora cria e verifica políticas `db-governance/1` assinadas por Ed25519, com chaves autorizadas e quórum M/N; adulteração é rejeitada por `scripts/test_governance_policy.sh`.
 - `policy-sign` foi adicionado; a regressão comprova quórum real 2-de-2, rejeição antes da segunda assinatura, duplicidade e adulteração.
 - `tombstone-create`/`tombstone-verify` adicionados; `scripts/test_tombstone.sh` comprova assinatura válida e rejeição de alteração do motivo.

@@ -29,14 +29,14 @@ CLI estável, configuração, observabilidade, UX mínima, empacotamento e teste
 
 ## Fase 4 — Economia local e auditoria
 
-**Status: núcleo local concluído; blockchain bloqueada.**
+**Status: núcleo local concluído; infraestrutura externa bloqueada.**
 
 Livro-caixa local, pontos sem valor, provas de armazenamento, contestação, limites,
 recuperação de identidade e testes de ataques. Nenhum contrato, token ou transação foi
 implementado.
 
 Documento inicial: `FASE4-ECONOMIA.md`. O subbloco local de pontos, persistência,
-tetos e auditoria independente foi implementado; blockchain continua bloqueada.
+tetos e auditoria independente foi implementado; infraestrutura externa continua bloqueada.
 
 ## Fase 5 — Protocolo P2P persistente
 
@@ -96,7 +96,7 @@ A cópia preparada já executa a regressão completa da Fase 6 antes de ser cons
 pronta, reduzindo o risco de uma entrega limpa divergir da árvore de desenvolvimento.
 `final_validation.sh` reúne todos esses passos em um único fechamento repetível.
 `REVISAO-FINAL.md` concentra os critérios de revisão e entrega, mantendo explícitas
-as pendências opcionais sem iniciar blockchain ou exportação antes da autorização.
+as pendências opcionais sem iniciar infraestrutura externa ou exportação antes da autorização.
 A auditoria estática `scripts/static_security_audit.sh` também roda em árvore limpa
 e bloqueia segredos literais, chaves privadas ou estado local na entrega.
 
@@ -128,11 +128,11 @@ continuam pendentes.
 **Conclui quando:** riscos técnicos, legais e operacionais têm responsáveis,
 procedimentos testados e critérios de reversão.
 
-## Fase 8 — Blockchain/DBCoin opcional
+## Fase 8 — carteira, pagamentos e recompensas monetárias opcional
 
 **Status: não aprovada; não iniciar automaticamente.**
 
-A decisão e os pré-requisitos estão registrados em `BLOCKCHAIN-DECISION.md`; a
+A decisão e os pré-requisitos estão registrados em a decisão de manter recursos monetários fora do núcleo; a
 arquitetura de governança assinada, votação, tombstones e pontos está em
 `GOVERNANCE-ARCHITECTURE.md`.
 
@@ -141,7 +141,7 @@ tombstones assinados e débito idempotente de pontos, todos cobertos pelos gates
 
 Somente após aprovação explícita: definir token, contratos, emissão, governança,
 custódia, taxas, auditoria de código e migração. A rede básica deve continuar
-funcionando sem carteira, blockchain ou pagamento.
+funcionando sem carteira, infraestrutura externa ou pagamento.
 
 **Conclui quando:** contratos auditados e testnet validada sem alterar o núcleo
 gratuito e sem transformar pontos locais em dinheiro automaticamente.
@@ -150,7 +150,7 @@ gratuito e sem transformar pontos locais em dinheiro automaticamente.
 
 Cada fase só avança quando seus testes essenciais passam. O núcleo das Fases 0–6
 está concluído; a Fase 7 está em revisão de governança e lançamento controlado.
-Blockchain e geração visual ficam bloqueadas, evitando consumir créditos antes da
+infraestrutura externa e geração visual ficam bloqueadas, evitando consumir créditos antes da
 validação e autorização do núcleo.
 
 

@@ -4,7 +4,7 @@
 
 Releases são geradas somente a partir de uma árvore limpa, sem identidade,
 catálogo, quarentena, chaves ou `target`. O núcleo deve continuar funcionando sem
-blockchain, carteira, pagamento ou serviço central obrigatório.
+infraestrutura externa, carteira, pagamento ou serviço central obrigatório.
 
 ## Checklist obrigatório
 

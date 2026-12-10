@@ -23,8 +23,8 @@
 
 ## Fora deste gate
 
-Blockchain/DBCoin, carteira, pagamentos e recompensas monetárias não são necessários
-para este lançamento e permanecem bloqueados pela decisão em `BLOCKCHAIN-DECISION.md`.
+carteira, pagamentos e recompensas monetárias, carteira, pagamentos e recompensas monetárias não são necessários
+para este lançamento e permanecem bloqueados pela decisão em a decisão de manter recursos monetários fora do núcleo.
 
 ## Critério de bloqueio
 
