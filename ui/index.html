@@ -106,6 +106,7 @@ footer{text-align:center;color:var(--muted);padding:28px;border-top:1px solid #f
       <div class="meter"><small>Espaço no disco</small><strong id="diskValue">—</strong><span id="diskHint">guardado neste computador</span><div class="track"><div class="fill" id="diskFill"></div></div></div>
       <div class="meter"><small>Enviando para a rede</small><strong id="uploadValue">—</strong><span>velocidade neste momento</span></div>
       <div class="meter"><small>Baixando nesta tela</small><strong id="downloadValue">0 KB/s</strong><span>velocidade dos seus downloads</span></div>
+      <div class="meter"><small>Rede</small><strong id="syncValue">—</strong><span id="syncHint">procurando outros computadores</span></div>
     </div>
     <div class="limit">
       <label for="diskLimit">Usar no máximo</label>
@@ -366,8 +367,8 @@ function cardHtml(item,library=false){
    <div>${starsHtml(item)} <span class="meta">${item.rating_count?item.rating_average.toFixed(1).replace(".",",")+" · "+item.rating_count+(item.rating_count===1?" avaliação":" avaliações"):"Sem avaliações ainda"}</span></div>
    <div class="meta" title="Contagem deste computador: ${item.downloads_local||0} baixado(s) nesta tela e ${item.downloads_served||0} entregue(s) por completo a outras pessoas">⬇ ${item.downloads||0} download(s) neste computador</div>
    <div class="rate" aria-label="Avaliar ${esc(item.title)}"><span>Sua nota:</span>${[1,2,3,4,5].map(n=>`<button type="button" data-rate="${item.content_hash}" data-stars="${n}" class="${item.my_rating&&n<=item.my_rating?"on":""}" title="${n} estrela(s)">${item.my_rating&&n<=item.my_rating?"★":"☆"}</button>`).join("")}</div>
-   <div class="${ready?"ready":"missing"}">${ready?"✓ Pronto para baixar":"⚠ Faltando pedaços ("+Math.round(item.availability_percent)+"%)"}</div>
-   <div class="meta">${library?"Guardado neste computador":"Disponível na sua biblioteca"}</div>
+   <div class="${ready||item.remote?"ready":"missing"}">${item.remote?"🌐 Na rede, pronto para baixar":ready?"✓ Pronto para baixar":"⚠ Faltando pedaços ("+Math.round(item.availability_percent)+"%)"}</div>
+   <div class="meta">${item.remote?"Guardado em outro computador da rede":library?"Guardado neste computador":"Disponível na sua biblioteca"}</div>
    <div class="progress ${d?"show":""}"><small>${d?(d.done?"Download concluído ✓":(d.paused?"Pausado em ":"Baixando… ")+pct+"%"):""}</small><div class="track"><div class="fill" style="width:${d&&d.done?100:pct}%"></div></div></div>
    <div class="grow"></div>${item.can_edit_meta?`<button data-edit-meta="${item.content_hash}" type="button">🖼️ Editar capa e descrição</button>`:""}${action}
   </div></article>`;
@@ -376,7 +377,7 @@ function draw(){
  const q=$("#search").value.trim().toLowerCase();let list=items.filter(x=>x.title.toLowerCase().includes(q)||(x.description||"").toLowerCase().includes(q));
  const sort=$("#sort").value;list.sort((a,b)=>sort==="size"?b.size-a.size:sort==="ready"?b.availability_percent-a.availability_percent:sort==="rating"?((b.rating_average||0)-(a.rating_average||0)||(b.rating_count||0)-(a.rating_count||0)):sort==="downloads"?(b.downloads||0)-(a.downloads||0):a.title.localeCompare(b.title,"pt-BR"));
  $("#catalog").innerHTML=list.length?list.map(x=>cardHtml(x)).join(""):`<div class="empty"><strong>${items.length?"Nada com esse nome":"Nenhum arquivo ainda"}</strong>${items.length?"Tente outra busca.":"Adicione o primeiro arquivo aqui embaixo — leva menos de um minuto."}</div>`;
- $("#library").innerHTML=items.length?items.map(x=>cardHtml(x,true)).join(""):`<div class="empty"><strong>Nada por aqui ainda</strong>Quando um arquivo estiver guardado neste PC, ele aparece aqui.</div>`;
+ const localItems=items.filter(x=>!x.remote);$("#library").innerHTML=localItems.length?localItems.map(x=>cardHtml(x,true)).join(""):`<div class="empty"><strong>Nada por aqui ainda</strong>Quando um arquivo estiver guardado neste PC, ele aparece aqui.</div>`;
  $("#catalogSummary").textContent=items.length===1?"1 arquivo disponível.":items.length+" arquivos disponíveis.";
  document.querySelectorAll("[data-download]").forEach(b=>b.onclick=()=>startDownload(b.dataset.download));
  document.querySelectorAll("[data-pause-download]").forEach(b=>b.onclick=()=>{const d=downloads.get(b.dataset.pauseDownload);if(d){d.paused=true;draw()}});
@@ -514,6 +515,9 @@ function drawStatus(){
  const s=localStatus;if(!s)return;
  $("#statusDot").className="dot on";
  $("#statusText").textContent=s.paused?"Pausado por você":"Funcionando";
+ const syncLabels={sincronizado:"✓ Rede sincronizada",sincronizando:"↻ Sincronizando…",aguardando:"Procurando a rede…",pausado:"Pausado por você"};
+ $("#syncValue").textContent=syncLabels[s.sync_state]||"—";
+ $("#syncHint").textContent=s.last_sync_at?"última sincronização às "+new Date(s.last_sync_at*1000).toLocaleTimeString("pt-BR"):"loja, votos e chat se espalham sozinhos";
  const pause=$("#pauseButton");pause.disabled=false;
  pause.textContent=s.paused?"▶ Continuar tudo":"⏸ Pausar tudo";
  pause.className=s.paused?"primary":"danger";
@@ -535,7 +539,7 @@ function drawStatus(){
 
 // Administração e votação (linguagem simples, transparência pra todos).
 let adminData=null;
-const adminKindLabel={add_adm:"Adicionar ADM",remove_adm:"Remover ADM",tombstone:"Despublicar item",change_rule:"Mudar regra"};
+const adminKindLabel={add_adm:"Adicionar ADM",remove_adm:"Remover ADM",tombstone:"Despublicar item",change_rule:"Mudar regra",ban_user:"Banir usuário da rede",unban_user:"Desbanir usuário"};
 const adminStatusLabel={open:"em votação",applied:"aprovada e aplicada ✓",rejected:"não aprovada",expired:"prazo acabou"};
 function adminDate(ts){return new Date(ts*1000).toLocaleString("pt-BR")}
 function drawAdmin(){
@@ -558,11 +562,12 @@ function drawAdmin(){
  const form=a.can_propose?`<div class="admin-box"><h3>Criar proposta</h3>
   <form class="admin-form" id="adminProposalForm">
    <label>O que você quer propor?
-    <select id="adminKind"><option value="add_adm">Adicionar um ADM ao conselho</option><option value="remove_adm">Remover um ADM do conselho</option><option value="tombstone">Despublicar um item da loja</option><option value="change_rule">Mudar uma regra / o quórum</option></select></label>
+    <select id="adminKind"><option value="add_adm">Adicionar um ADM ao conselho</option><option value="remove_adm">Remover um ADM do conselho</option><option value="tombstone">Despublicar um item da loja</option><option value="change_rule">Mudar uma regra / o quórum</option><option value="ban_user">Banir um usuário da rede</option><option value="unban_user">Desbanir um usuário</option></select></label>
    <label>Título simples<input id="adminTitle" maxlength="160" required placeholder="Ex.: Adicionar a Bia como ADM"></label>
    <label>Explique o porquê<textarea id="adminDetails" rows="2" maxlength="1000" placeholder="Motivo em linguagem simples"></textarea></label>
    <div data-kind-field="add_adm remove_adm"><label>Nome/nick do ADM<input id="adminMemberId" maxlength="128" placeholder="Ex.: bia"></label></div>
-   <div data-kind-field="add_adm"><label>Chave pública da pessoa (ela copia da área Avançado do DB dela)<input id="adminMemberKey" maxlength="64" placeholder="64 letras/números"></label></div>
+   <div data-kind-field="add_adm ban_user unban_user"><label>Chave pública da pessoa (ela copia da área Avançado do DB dela)<input id="adminMemberKey" maxlength="64" placeholder="64 letras/números"></label></div>
+   <div data-kind-field="ban_user unban_user"><label>Motivo<input id="adminBanReason" maxlength="512" placeholder="Ex.: spam e abuso confirmados"></label></div>
    <div data-kind-field="tombstone"><label>Item para despublicar<select id="adminContentHash">${items.map(i=>`<option value="${esc(i.content_hash)}">${esc(i.title)}</option>`).join("")}</select></label>
    <label>Motivo da despublicação<input id="adminReason" maxlength="512" placeholder="Ex.: denúncia confirmada"></label></div>
    <div data-kind-field="change_rule"><label>Novo quórum (votos a favor necessários)<input id="adminThreshold" type="number" min="2" max="50" placeholder="Ex.: 3"></label>
@@ -603,7 +608,8 @@ function drawAdmin(){
   const kind=kindSelect.value;
   const body={kind,title:$("#adminTitle").value.trim(),details:$("#adminDetails").value.trim(),days:Number($("#adminDays").value)||7};
   if(kind==="add_adm"||kind==="remove_adm")body.member_id=$("#adminMemberId").value.trim();
-  if(kind==="add_adm")body.member_key=$("#adminMemberKey").value.trim();
+  if(kind==="add_adm"||kind==="ban_user"||kind==="unban_user")body.member_key=$("#adminMemberKey").value.trim();
+  if(kind==="ban_user"||kind==="unban_user")body.reason=$("#adminBanReason").value.trim();
   if(kind==="tombstone"){body.content_hash=$("#adminContentHash").value;body.reason=$("#adminReason").value.trim()}
   if(kind==="change_rule"){const t=$("#adminThreshold").value;if(t)body.new_threshold=Number(t);const r=$("#adminRules").value.trim();if(r)body.new_rules=r}
   try{const r=await localPost("/local/v1/admin/propose",body);
@@ -623,7 +629,7 @@ async function refresh(showError=false){
   if(credits){
    $("#creditBalance").textContent=credits.balance;
    if(credits.how)$("#creditHow").textContent=credits.how;
-   $("#creditEntries").innerHTML=credits.entries.length?credits.entries.map(e=>`<p style="margin:6px 0">${e.kind==="earn"?"＋":"−"} ${e.amount} crédito(s) — ${esc(e.reason)} <span class="meta">${new Date(e.created_at*1000).toLocaleString("pt-BR")}</span></p>`).join(""):"<p>Nenhum movimento ainda. Deixe o programa aberto compartilhando para começar a ganhar.</p>";
+   $("#creditEntries").innerHTML=credits.entries.length?credits.entries.map(e=>`<p style="margin:6px 0">${e.kind==="earn"?"＋":"−"} ${e.amount} crédito(s) — ${esc(e.reason)}${e.origin?" · recibo de "+esc(e.origin)+"…":""} <span class="meta">${new Date(e.created_at*1000).toLocaleString("pt-BR")}</span></p>`).join(""):"<p>Nenhum movimento ainda. Deixe o programa aberto compartilhando para começar a ganhar.</p>";
   }
   $("#advancedSummary").textContent="Programa ligado há "+Math.floor(status.uptime_secs/60)+" min · "+status.shared_files+" arquivo(s) compartilhado(s) · total enviado nesta sessão: "+bytes(status.uploaded_bytes)+".";
   $("#advancedData").textContent=JSON.stringify({catalogo:items,status_local:status},null,2);

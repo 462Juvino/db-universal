@@ -1,6 +1,6 @@
 # API somente leitura — DB Universal
 
-A API HTTP somente leitura permite que a UI e terceiros consultem metadados, disponibilidade, provas e chunks de um nó. Todas as respostas carregam `X-DB-Protocol`, `X-DB-Node-ID`, `X-DB-Public-Key`, `X-DB-Request-ID` e `X-DB-Signature`. A assinatura é Ed25519 e cobre o caminho, o request ID e o corpo da resposta.
+A API HTTP somente leitura permite que a UI e terceiros consultem metadados, disponibilidade, provas e chunks de um nó. Todas as respostas carregam `X-DB-Protocol`, `X-DB-Node-ID`, `X-DB-Public-Key`, `X-DB-Request-ID` e `X-DB-Signature`. A assinatura é Ed25519 e cobre o caminho completo (com query), o request ID e o corpo da resposta.
 
 ## Rotas versionadas
 
@@ -15,6 +15,10 @@ A API HTTP somente leitura permite que a UI e terceiros consultem metadados, dis
 | `GET` | `/api/v1/diagnostics` | Diagnóstico consolidado |
 | `GET` | `/api/v1/catalog` | Arquivos compartilhados por este nó |
 | `GET` | `/api/v1/chunks/{index}` | Chunk binário verificado pelo hash do manifesto; aceita `?content_hash=` para arquivos adicionados pela tela |
+| `GET` | `/api/v1/sync?have=...` | Pacote incremental de sincronização entre nós (governança/votos, catálogo/capas, banidos, chat geral, recibos de crédito e notas — tudo assinado; só registros que quem pede ainda não tem) |
+| `GET` | `/api/v1/banlist` | Lista de banidos geral assinada pela governança |
+| `GET` | `/api/v1/item-meta` / `/api/v1/cover` | Capa/descrição assinadas de um item (`?content_hash=`) |
+| `GET` | `/api/v1/chat` | Chat geral + moderação assinados (gossip) |
 
 As rotas legadas `/manifest`, `/chunk/{index}`, `/status`, `/metrics`, `/diagnostics`, `/availability` e `/storage-proof` permanecem para compatibilidade local. A API versionada é a interface recomendada para integrações novas.
 
