@@ -45,8 +45,8 @@ jobs:
           cp target/${{ matrix.target }}/release/${{ matrix.binary }} package/${{ matrix.binary }}
           cp -R ui/. package/ui/
           cp portable/start-unix.sh package/portable/ 2>/dev/null || true
-          cp portable/start-windows.ps1 portable/Iniciar-DB-Universal.bat portable/Iniciar-DB-Universal.command portable/LEIA-ME.md package/portable/ 2>/dev/null || true
-          chmod +x package/${{ matrix.binary }} package/portable/start-unix.sh package/portable/Iniciar-DB-Universal.command 2>/dev/null || true
+          cp portable/start-windows.ps1 portable/install-windows.ps1 portable/Iniciar-DB-Universal.bat portable/Instalar-DB-Universal.bat portable/Instalar-DB-Universal.sh portable/Iniciar-DB-Universal.command portable/LEIA-ME.md package/portable/ 2>/dev/null || true
+          chmod +x package/${{ matrix.binary }} package/portable/start-unix.sh package/portable/Instalar-DB-Universal.sh package/portable/Iniciar-DB-Universal.command 2>/dev/null || true
           cp README.md package/README.md
       - name: Archive
         shell: bash
