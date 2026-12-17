@@ -38,9 +38,13 @@ const P2P_MAX_ACTIVE_TRANSFERS: usize = 4;
 const P2P_TRANSFER_TTL_SECS: u64 = 10 * 60;
 const P2P_IO_TIMEOUT_SECS: u64 = 15;
 const P2P_MAX_RETRY_ATTEMPTS: usize = 5;
-const P2P_MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
-const P2P_MAX_CHUNKS_PER_ASSEMBLY: usize = 1_000_000;
-const P2P_MAX_ASSEMBLY_BYTES: usize = 64 * 1024 * 1024;
+// Manifesto de 1 TiB (chunk de 1 MiB) tem ~1.048.576 hashes: o JSON passa
+// de 70 MiB. Ele pode morar na RAM (é só o manifesto, nunca o arquivo);
+// o teto de chunks dá folga pra 2 TiB e barra manifesto abusivo.
+const P2P_MAX_CHUNKS_PER_ASSEMBLY: usize = 2_097_152;
+const P2P_MAX_MANIFEST_BYTES: usize = 192 * 1024 * 1024;
+// Sem teto de bytes da montagem: chunks vão direto pro disco (staging) e
+// o limite real é o espaço livre + o limite escolhido pelo usuário.
 const MAX_CONNECTIONS: usize = 32;
 const PROTOCOL_VERSION: &str = "db-fase0/1";
 const MAX_CHUNK_RETRIES: usize = 3;
@@ -64,7 +68,11 @@ const STORAGE_CHALLENGE_RECEIPT_RETENTION_SECS: u64 = STORAGE_CHALLENGE_VALIDITY
 static REQUEST_COUNTER: AtomicUsize = AtomicUsize::new(1);
 
 fn write_p2p_frame<W: Write>(writer: &mut W, payload: &[u8]) -> Result<()> {
-    if payload.is_empty() || payload.len() > MAX_P2P_FRAME {
+    write_p2p_frame_limited(writer, payload, MAX_P2P_FRAME)
+}
+
+fn write_p2p_frame_limited<W: Write>(writer: &mut W, payload: &[u8], maximum: usize) -> Result<()> {
+    if payload.is_empty() || payload.len() > maximum {
         bail!("quadro P2P fora do limite");
     }
     let length = u32::try_from(payload.len()).context("quadro P2P excede tamanho codificável")?;
@@ -74,10 +82,14 @@ fn write_p2p_frame<W: Write>(writer: &mut W, payload: &[u8]) -> Result<()> {
 }
 
 fn read_p2p_frame<R: Read>(reader: &mut R) -> Result<Vec<u8>> {
+    read_p2p_frame_limited(reader, MAX_P2P_FRAME)
+}
+
+fn read_p2p_frame_limited<R: Read>(reader: &mut R, maximum: usize) -> Result<Vec<u8>> {
     let mut header = [0u8; 4];
     reader.read_exact(&mut header)?;
     let length = u32::from_be_bytes(header) as usize;
-    if length == 0 || length > MAX_P2P_FRAME {
+    if length == 0 || length > maximum {
         bail!("quadro P2P fora do limite");
     }
     let mut payload = vec![0u8; length];
@@ -450,6 +462,9 @@ enum Command {
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Clone)]
 struct Manifest {
     name: String,
+    // "file" (padrão, omitido) ou "folder": pasta como item único.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    kind: String,
     size: u64,
     chunk_size: usize,
     chunks: usize,
@@ -486,6 +501,7 @@ struct PackageStatus {
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 struct CatalogItem {
     title: String,
+    kind: String,
     content_hash: String,
     merkle_root: String,
     size: u64,
@@ -637,10 +653,46 @@ struct DownloadCounts {
 /// Notas e contagens persistidas em data/local-stats.json. Downloads são
 /// só os que este nó observou (tela local + servidos por completo a
 /// peers); nunca um número global inventado.
+/// Crédito é só prioridade interna, sem valor monetário: ganha ajudando
+/// (pedaço servido a peer, conferido por hash), gasta baixando (1 crédito
+/// por pedaço de 1 MiB). Sem saldo o download entra na fila lenta, nunca
+/// é bloqueado. Cada lançamento é assinado e idempotente pelo id.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+struct CreditEntry {
+    version: String,
+    id: String,
+    kind: String, // "earn" | "spend"
+    amount: u64,
+    reason: String,
+    content_hash: String,
+    created_at: u64,
+    signature: String,
+}
+
+fn credit_payload(entry: &CreditEntry) -> Vec<u8> {
+    format!(
+        "DB-CREDIT/1\n{}\n{}\n{}\n{}\n{}\n{}",
+        entry.id, entry.kind, entry.amount, entry.reason, entry.content_hash, entry.created_at
+    )
+    .into_bytes()
+}
+
+fn verify_credit(entry: &CreditEntry, public_key: &str) -> Result<()> {
+    if entry.version != "db-credit/1" || entry.amount == 0 {
+        bail!("lançamento de crédito inválido");
+    }
+    let key = decode_hash(public_key, "public_key")?;
+    let signature = Signature::from_slice(&hex::decode(&entry.signature)?)?;
+    VerifyingKey::from_bytes(&key)?.verify(&credit_payload(entry), &signature)?;
+    Ok(())
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq)]
 struct LocalStats {
     ratings: Vec<RatingRecord>,
     downloads: std::collections::HashMap<String, DownloadCounts>,
+    #[serde(default)]
+    credits: Vec<CreditEntry>,
 }
 
 /// Envio em andamento pela tela: os pedaços já viram arquivos de chunk
@@ -648,6 +700,7 @@ struct LocalStats {
 /// memória fica limitada a uma parte por vez.
 struct UploadSession {
     name: String,
+    kind: String,
     size: u64,
     received: u64,
     directory: PathBuf,
@@ -883,14 +936,118 @@ impl LocalControl {
         }
     }
 
+    fn credit_balance(&self) -> u64 {
+        let Ok(stats) = self.stats.lock() else {
+            return 0;
+        };
+        stats
+            .credits
+            .iter()
+            .filter(|entry| verify_credit(entry, &self.public_key).is_ok())
+            .fold(0_u64, |balance, entry| match entry.kind.as_str() {
+                "earn" => balance.saturating_add(entry.amount),
+                "spend" => balance.saturating_sub(entry.amount),
+                _ => balance,
+            })
+    }
+
+    /// Aplica um lançamento assinado uma única vez (replay não duplica).
+    fn apply_credit(&self, mut entry: CreditEntry, secret: &str) -> Result<bool> {
+        let secret_bytes = decode_hash(secret, "secret")?;
+        entry.signature = hex::encode(
+            SigningKey::from_bytes(&secret_bytes)
+                .sign(&credit_payload(&entry))
+                .to_bytes(),
+        );
+        verify_credit(&entry, &self.public_key)?;
+        let mut stats = self
+            .stats
+            .lock()
+            .map_err(|_| anyhow::anyhow!("créditos bloqueados"))?;
+        if stats.credits.iter().any(|item| item.id == entry.id) {
+            return Ok(false);
+        }
+        stats.credits.push(entry);
+        // Extrato enxuto: mantém os últimos 500 lançamentos.
+        if stats.credits.len() > 500 {
+            let excess = stats.credits.len() - 500;
+            stats.credits.drain(..excess);
+        }
+        self.persist_stats(&stats);
+        Ok(true)
+    }
+
+    fn earn_credit(&self, id: String, amount: u64, reason: &str, content_hash: &str, secret: &str) {
+        let _ = self.apply_credit(
+            CreditEntry {
+                version: "db-credit/1".into(),
+                id,
+                kind: "earn".into(),
+                amount,
+                reason: reason.into(),
+                content_hash: content_hash.into(),
+                created_at: now_secs(),
+                signature: String::new(),
+            },
+            secret,
+        );
+    }
+
+    /// Custo de baixar: 1 crédito por pedaço. Sem saldo suficiente, a
+    /// fila é lenta (prioridade menor), nunca bloqueio.
+    fn download_plan(&self, content_hash: &str) -> Option<(u64, u64, bool)> {
+        let package = self.package_for_hash(Some(content_hash))?;
+        let cost = package.manifest.chunks as u64;
+        let balance = self.credit_balance();
+        Some((cost, balance, balance >= cost))
+    }
+
+    /// Gasta no fim do download o que houver de saldo (até o custo).
+    fn spend_download_credit(&self, content_hash: &str, secret: &str) -> u64 {
+        let Some((cost, balance, _)) = self.download_plan(content_hash) else {
+            return 0;
+        };
+        let amount = cost.min(balance);
+        if amount == 0 {
+            return 0;
+        }
+        let id = format!(
+            "spend:{}:{}:{}",
+            content_hash,
+            now_secs(),
+            REQUEST_COUNTER.fetch_add(1, Ordering::Relaxed)
+        );
+        let _ = self.apply_credit(
+            CreditEntry {
+                version: "db-credit/1".into(),
+                id,
+                kind: "spend".into(),
+                amount,
+                reason: "download".into(),
+                content_hash: content_hash.into(),
+                created_at: now_secs(),
+                signature: String::new(),
+            },
+            secret,
+        );
+        amount
+    }
+
     /// Conta um download servido quando o mesmo peer já recebeu todos os
     /// pedaços deste arquivo deste nó. Retomadas e pedaços repetidos não
     /// contam duas vezes.
-    fn note_chunk_served(&self, content_hash: &str, peer_key: &str, index: usize, total: usize) {
+    fn note_chunk_served(
+        &self,
+        content_hash: &str,
+        peer_key: &str,
+        index: usize,
+        total: usize,
+        secret: &str,
+    ) {
         if total == 0 || index >= total {
             return;
         }
-        let complete = {
+        let (complete, first_time) = {
             let Ok(mut tracking) = self.served_tracking.lock() else {
                 return;
             };
@@ -900,14 +1057,29 @@ impl LocalControl {
             let entry = tracking
                 .entry((content_hash.to_string(), peer_key.to_string()))
                 .or_default();
-            entry.insert(index);
-            if entry.len() >= total {
+            let first_time = entry.insert(index);
+            let complete = if entry.len() >= total {
                 tracking.remove(&(content_hash.to_string(), peer_key.to_string()));
                 true
             } else {
                 false
-            }
+            };
+            (complete, first_time)
         };
+        if first_time {
+            // 1 crédito por pedaço entregue a um peer (o hash é conferido
+            // por quem recebe; repetição na mesma sessão não credita).
+            self.earn_credit(
+                format!(
+                    "earn:{content_hash}:{peer_key}:{index}:{}",
+                    now_secs() / 3600
+                ),
+                1,
+                "pedaço servido a outro computador",
+                content_hash,
+                secret,
+            );
+        }
         if complete {
             self.record_download(content_hash, true);
         }
@@ -969,6 +1141,11 @@ fn catalog_item(package: &SharedPackage, stats: &LocalStats, my_public_key: &str
         .unwrap_or_default();
     CatalogItem {
         title: package.manifest.name.clone(),
+        kind: if package.manifest.kind.is_empty() {
+            "file".into()
+        } else {
+            package.manifest.kind.clone()
+        },
         content_hash: package.manifest.content_hash.clone(),
         merkle_root: package.manifest.merkle_root.clone(),
         size: package.manifest.size,
@@ -3207,6 +3384,7 @@ fn merkle_root(mut leaves: Vec<[u8; 32]>) -> [u8; 32] {
 fn manifest_from_bytes(name: String, bytes: &[u8]) -> Manifest {
     let chunk_hashes: Vec<[u8; 32]> = bytes.chunks(CHUNK_SIZE).map(hash).collect();
     Manifest {
+        kind: String::new(),
         name,
         size: bytes.len() as u64,
         chunk_size: CHUNK_SIZE,
@@ -3245,6 +3423,7 @@ fn make_manifest(input: &Path) -> Result<Manifest> {
         }
     }
     Ok(Manifest {
+        kind: String::new(),
         name: input
             .file_name()
             .and_then(|x| x.to_str())
@@ -3469,11 +3648,398 @@ fn load_peer_catalog() -> Vec<KnownPeer> {
         .unwrap_or_default()
 }
 
+// ---------- Pasta como item único (DBFOLDER/1) ----------
+// A pasta vira um fluxo determinístico: cabeçalho com o índice (caminho,
+// tamanho e hash de cada arquivo, subpastas vazias inclusive) seguido dos
+// bytes dos arquivos em ordem. Esse fluxo é empacotado nos mesmos chunks
+// de 1 MiB de um arquivo comum — dedup por chunk, P2P e retomada valem
+// igual. Ao baixar, o fluxo é conferido e a pasta é restaurada.
+
+const FOLDER_MAGIC: &[u8] = b"DBFOLDER/1\n";
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+struct FolderEntry {
+    path: String,
+    kind: String, // "file" | "dir"
+    size: u64,
+    sha256: String,
+    // Posição dos bytes no payload. Arquivo grande começa em fronteira
+    // de chunk (1 MiB): os pedaços dele são idênticos aos do arquivo
+    // solto, e o dedup reaproveita sem viajar de novo.
+    #[serde(default)]
+    offset: u64,
+}
+
+/// Calcula offsets do payload: sequencial, com alinhamento de chunk
+/// antes de arquivo grande. Devolve o tamanho total do payload.
+fn assign_folder_offsets(entries: &mut [FolderEntry]) -> u64 {
+    let mut cursor = 0_u64;
+    for entry in entries.iter_mut() {
+        if entry.kind != "file" {
+            entry.offset = 0;
+            continue;
+        }
+        if entry.size >= CHUNK_SIZE as u64 {
+            let chunk = CHUNK_SIZE as u64;
+            cursor = cursor.div_ceil(chunk) * chunk;
+        }
+        entry.offset = cursor;
+        cursor += entry.size;
+    }
+    cursor
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+struct FolderIndex {
+    name: String,
+    entries: Vec<FolderEntry>,
+}
+
+fn validate_folder_path(path: &str) -> Result<()> {
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.contains('\\')
+        || path.contains('\0')
+        || path.chars().any(|c| c.is_control())
+    {
+        bail!("caminho de pasta inválido: {path}");
+    }
+    for component in path.split('/') {
+        if component.is_empty() || component == "." || component == ".." {
+            bail!("caminho de pasta malicioso ou inválido: {path}");
+        }
+    }
+    Ok(())
+}
+
+fn validate_folder_index(index: &FolderIndex) -> Result<()> {
+    if index.name.is_empty() || index.entries.len() > 1_000_000 {
+        bail!("índice de pasta inválido");
+    }
+    let mut seen = std::collections::HashSet::new();
+    for entry in &index.entries {
+        validate_folder_path(&entry.path)?;
+        if !seen.insert(entry.path.clone()) {
+            bail!("caminho repetido na pasta: {}", entry.path);
+        }
+        match entry.kind.as_str() {
+            "dir" => {
+                if entry.size != 0 {
+                    bail!("subpasta com tamanho no índice");
+                }
+            }
+            "file" => decode_hash(&entry.sha256, "sha256 do arquivo da pasta").map(|_| ())?,
+            _ => bail!("tipo de item de pasta inválido"),
+        }
+    }
+    Ok(())
+}
+
+fn collect_folder_entries(root: &Path) -> Result<Vec<(FolderEntry, Option<PathBuf>)>> {
+    let mut entries = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let mut children: Vec<PathBuf> = fs::read_dir(&dir)?
+            .flatten()
+            .map(|entry| entry.path())
+            .collect();
+        children.sort();
+        for child in children {
+            let metadata = fs::symlink_metadata(&child)?;
+            if metadata.file_type().is_symlink() {
+                bail!(
+                    "link simbólico não entra na pasta compartilhada: {}",
+                    child.display()
+                );
+            }
+            let relative = child
+                .strip_prefix(root)?
+                .to_string_lossy()
+                .replace('\\', "/");
+            validate_folder_path(&relative)?;
+            if metadata.is_dir() {
+                entries.push((
+                    FolderEntry {
+                        path: relative,
+                        kind: "dir".into(),
+                        size: 0,
+                        sha256: String::new(),
+                        offset: 0,
+                    },
+                    None,
+                ));
+                stack.push(child);
+            } else if metadata.is_file() {
+                let mut file = File::open(&child)?;
+                let mut hasher = Sha256::new();
+                let mut buffer = [0_u8; 64 * 1024];
+                loop {
+                    let read = file.read(&mut buffer)?;
+                    if read == 0 {
+                        break;
+                    }
+                    hasher.update(&buffer[..read]);
+                }
+                entries.push((
+                    FolderEntry {
+                        path: relative,
+                        kind: "file".into(),
+                        size: metadata.len(),
+                        sha256: hex::encode(hasher.finalize()),
+                        offset: 0,
+                    },
+                    Some(child),
+                ));
+            }
+        }
+    }
+    entries.sort_by(|a, b| a.0.path.cmp(&b.0.path));
+    Ok(entries)
+}
+
+struct FolderReader {
+    header: std::io::Cursor<Vec<u8>>,
+    // (arquivo, zeros de alinhamento antes dele)
+    files: std::collections::VecDeque<(PathBuf, u64)>,
+    current: Option<File>,
+    padding_left: u64,
+}
+
+impl Read for FolderReader {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.header.read(buffer)?;
+        if read > 0 {
+            return Ok(read);
+        }
+        loop {
+            if self.padding_left > 0 {
+                let take = self.padding_left.min(buffer.len() as u64) as usize;
+                buffer[..take].fill(0);
+                self.padding_left -= take as u64;
+                return Ok(take);
+            }
+            if self.current.is_none() {
+                match self.files.pop_front() {
+                    Some((path, padding)) => {
+                        self.padding_left = padding;
+                        self.current = Some(File::open(path)?);
+                        continue;
+                    }
+                    None => return Ok(0),
+                }
+            }
+            let read = self.current.as_mut().unwrap().read(buffer)?;
+            if read > 0 {
+                return Ok(read);
+            }
+            self.current = None;
+        }
+    }
+}
+
+fn folder_archive_reader(root: &Path, name: &str) -> Result<(FolderIndex, FolderReader, u64)> {
+    let collected = collect_folder_entries(root)?;
+    let mut entries: Vec<FolderEntry> = collected.iter().map(|(entry, _)| entry.clone()).collect();
+    let payload = assign_folder_offsets(&mut entries);
+    let index = FolderIndex {
+        name: name.to_string(),
+        entries,
+    };
+    validate_folder_index(&index)?;
+    let header_json = serde_json::to_vec(&index)?;
+    let mut header = Vec::with_capacity(FOLDER_MAGIC.len() + 8 + header_json.len());
+    header.extend_from_slice(FOLDER_MAGIC);
+    header.extend_from_slice(&(header_json.len() as u64).to_be_bytes());
+    header.extend_from_slice(&header_json);
+    // Payload começa em fronteira de chunk (dedup de arquivo grande).
+    if header.len() % CHUNK_SIZE != 0 {
+        header.resize(header.len().div_ceil(CHUNK_SIZE) * CHUNK_SIZE, 0);
+    }
+    let total = header.len() as u64 + payload;
+    let mut files = std::collections::VecDeque::new();
+    let mut cursor = 0_u64;
+    for ((_, path), entry) in collected.into_iter().zip(index.entries.iter()) {
+        if let Some(path) = path {
+            files.push_back((path, entry.offset - cursor));
+            cursor = entry.offset + entry.size;
+        }
+    }
+    Ok((
+        index,
+        FolderReader {
+            header: std::io::Cursor::new(header),
+            files,
+            current: None,
+            padding_left: 0,
+        },
+        total,
+    ))
+}
+
+/// Se `path` for um fluxo de pasta, restaura a pasta no lugar dele e
+/// devolve true. Hash de cada arquivo é conferido; caminho malicioso
+/// (../, absoluto) é rejeitado antes de escrever qualquer coisa.
+fn restore_folder_archive(path: &Path) -> Result<bool> {
+    let mut file = File::open(path)?;
+    let mut magic = vec![0_u8; FOLDER_MAGIC.len()];
+    if file.read_exact(&mut magic).is_err() || magic != FOLDER_MAGIC {
+        return Ok(false);
+    }
+    let mut length_bytes = [0_u8; 8];
+    file.read_exact(&mut length_bytes)?;
+    let header_len = u64::from_be_bytes(length_bytes);
+    if header_len == 0 || header_len > 256 * 1024 * 1024 {
+        bail!("índice de pasta fora do limite");
+    }
+    let mut header_json = vec![0_u8; header_len as usize];
+    file.read_exact(&mut header_json)?;
+    let index: FolderIndex = serde_json::from_slice(&header_json)?;
+    validate_folder_index(&index)?;
+    let mut entries = index.entries.clone();
+    let payload = assign_folder_offsets(&mut entries);
+    if entries != index.entries {
+        bail!("índice de pasta com offsets inconsistentes");
+    }
+    let header_total = (FOLDER_MAGIC.len() as u64 + 8 + header_len).div_ceil(CHUNK_SIZE as u64)
+        * CHUNK_SIZE as u64;
+    // Fluxos antigos sem padding também são aceitos.
+    let payload_start = if file.metadata()?.len() == header_total + payload {
+        header_total
+    } else {
+        FOLDER_MAGIC.len() as u64 + 8 + header_len
+    };
+    if file.metadata()?.len() != payload_start + payload {
+        bail!("fluxo de pasta com tamanho inconsistente");
+    }
+    let temporary = PathBuf::from(format!("{}.folder-tmp", path.display()));
+    let _ = fs::remove_dir_all(&temporary);
+    fs::create_dir_all(&temporary)?;
+    let result = (|| -> Result<()> {
+        let mut buffer = vec![0_u8; 64 * 1024];
+        for entry in &index.entries {
+            let target = temporary.join(&entry.path);
+            if entry.kind == "dir" {
+                fs::create_dir_all(&target)?;
+                continue;
+            }
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let mut out = File::create(&target)?;
+            file.seek(SeekFrom::Start(payload_start + entry.offset))?;
+            let mut hasher = Sha256::new();
+            let mut remaining = entry.size;
+            while remaining > 0 {
+                let wanted = remaining.min(buffer.len() as u64) as usize;
+                file.read_exact(&mut buffer[..wanted])?;
+                hasher.update(&buffer[..wanted]);
+                out.write_all(&buffer[..wanted])?;
+                remaining -= wanted as u64;
+            }
+            out.flush()?;
+            if hex::encode(hasher.finalize()) != entry.sha256 {
+                bail!("arquivo da pasta adulterado: {}", entry.path);
+            }
+        }
+        Ok(())
+    })();
+    drop(file);
+    if let Err(error) = result {
+        let _ = fs::remove_dir_all(&temporary);
+        return Err(error);
+    }
+    fs::remove_file(path)?;
+    fs::rename(&temporary, path)?;
+    Ok(true)
+}
+
+/// A tela monta o fluxo da pasta sem calcular hash de cada arquivo no
+/// navegador: aqui o núcleo confere os caminhos, calcula os hashes e
+/// regrava o fluxo final íntegro antes de empacotar.
+fn normalize_folder_stream(input: &Path, output: &Path) -> Result<FolderIndex> {
+    let mut file = File::open(input)?;
+    let mut magic = vec![0_u8; FOLDER_MAGIC.len()];
+    file.read_exact(&mut magic)?;
+    if magic != FOLDER_MAGIC {
+        bail!("fluxo de pasta inválido");
+    }
+    let mut length_bytes = [0_u8; 8];
+    file.read_exact(&mut length_bytes)?;
+    let header_len = u64::from_be_bytes(length_bytes);
+    if header_len == 0 || header_len > 256 * 1024 * 1024 {
+        bail!("índice de pasta fora do limite");
+    }
+    let mut header_json = vec![0_u8; header_len as usize];
+    file.read_exact(&mut header_json)?;
+    let mut index: FolderIndex = serde_json::from_slice(&header_json)?;
+    // Caminhos são validados antes de qualquer escrita.
+    for entry in &index.entries {
+        validate_folder_path(&entry.path)?;
+        if entry.kind != "file" && entry.kind != "dir" {
+            bail!("tipo de item de pasta inválido");
+        }
+    }
+    let payload = assign_folder_offsets(&mut index.entries);
+    let header_total = (FOLDER_MAGIC.len() as u64 + 8 + header_len).div_ceil(CHUNK_SIZE as u64)
+        * CHUNK_SIZE as u64;
+    let payload_start = if file.metadata()?.len() == header_total + payload {
+        header_total
+    } else {
+        FOLDER_MAGIC.len() as u64 + 8 + header_len
+    };
+    if file.metadata()?.len() != payload_start + payload {
+        bail!("fluxo de pasta com tamanho inconsistente");
+    }
+    // Primeira passada: hash de cada arquivo, em fluxo.
+    let mut buffer = vec![0_u8; 64 * 1024];
+    for entry in index.entries.iter_mut().filter(|e| e.kind == "file") {
+        file.seek(SeekFrom::Start(payload_start + entry.offset))?;
+        let mut hasher = Sha256::new();
+        let mut remaining = entry.size;
+        while remaining > 0 {
+            let wanted = remaining.min(buffer.len() as u64) as usize;
+            file.read_exact(&mut buffer[..wanted])?;
+            hasher.update(&buffer[..wanted]);
+            remaining -= wanted as u64;
+        }
+        entry.sha256 = hex::encode(hasher.finalize());
+    }
+    validate_folder_index(&index)?;
+    // Segunda passada: regrava cabeçalho corrigido (alinhado) + payload.
+    let header_json = serde_json::to_vec(&index)?;
+    let mut out = File::create(output)?;
+    out.write_all(FOLDER_MAGIC)?;
+    out.write_all(&(header_json.len() as u64).to_be_bytes())?;
+    out.write_all(&header_json)?;
+    let written = FOLDER_MAGIC.len() as u64 + 8 + header_json.len() as u64;
+    let padded = written.div_ceil(CHUNK_SIZE as u64) * CHUNK_SIZE as u64;
+    if padded > written {
+        out.write_all(&vec![0_u8; (padded - written) as usize])?;
+    }
+    file.seek(SeekFrom::Start(payload_start))?;
+    std::io::copy(&mut file, &mut out)?;
+    out.flush()?;
+    Ok(index)
+}
+
 fn pack(input: &Path, output: &Path) -> Result<()> {
-    // Em fluxo: lê 1 MiB, grava o pedaço, confere e segue. Arquivo de
-    // qualquer tamanho (1 TB inclusive) usa memória constante.
-    let mut file =
+    let name = input
+        .file_name()
+        .and_then(|x| x.to_str())
+        .unwrap_or("arquivo")
+        .to_string();
+    if input.is_dir() {
+        let (_index, reader, _total) = folder_archive_reader(input, &name)?;
+        return pack_reader(name, "folder", reader, output);
+    }
+    let file =
         File::open(input).with_context(|| format!("não foi possível ler {}", input.display()))?;
+    pack_reader(name, "", file, output)
+}
+
+fn pack_reader<R: Read>(name: String, kind: &str, mut file: R, output: &Path) -> Result<()> {
+    // Em fluxo: lê 1 MiB, grava o pedaço, confere e segue. Arquivo ou
+    // pasta de qualquer tamanho (1 TB inclusive) usa memória constante.
     fs::create_dir_all(output)?;
     let chunks_dir = output.join("chunks");
     fs::create_dir_all(&chunks_dir)?;
@@ -3505,11 +4071,8 @@ fn pack(input: &Path, output: &Path) -> Result<()> {
         }
     }
     let manifest = Manifest {
-        name: input
-            .file_name()
-            .and_then(|x| x.to_str())
-            .unwrap_or("arquivo")
-            .to_string(),
+        kind: kind.to_string(),
+        name,
         size,
         chunk_size: CHUNK_SIZE,
         chunks: chunk_hashes.len(),
@@ -3554,7 +4117,11 @@ fn assemble(manifest_path: &Path, chunks_dir: &Path, output: &Path) -> Result<()
     assembled.flush()?;
     drop(assembled);
     verify_file(&manifest, output, chunk_hashes, total_size)?;
-    println!("reconstruído e verificado: {}", output.display());
+    if restore_folder_archive(output)? {
+        println!("pasta reconstruída e verificada: {}", output.display());
+    } else {
+        println!("reconstruído e verificado: {}", output.display());
+    }
     Ok(())
 }
 
@@ -4486,8 +5053,10 @@ impl P2pAuthenticatedConnection {
         if self.closed {
             bail!("sessão já encerrada");
         }
-        let response: P2pManifestResponse =
-            serde_json::from_slice(&read_p2p_frame(&mut self.stream)?)?;
+        let response: P2pManifestResponse = serde_json::from_slice(&read_p2p_frame_limited(
+            &mut self.stream,
+            P2P_MAX_MANIFEST_BYTES,
+        )?)?;
         if response.session_id != self.session_id || response.node_id != self.peer_node_id {
             bail!("MANIFEST não pertence ao peer ou sessão conectada");
         }
@@ -4495,10 +5064,8 @@ impl P2pAuthenticatedConnection {
             bail!("MANIFEST recebido excede o limite");
         }
         validate_manifest(&response.manifest)?;
-        if response.manifest.chunks > P2P_MAX_CHUNKS_PER_ASSEMBLY
-            || response.manifest.size > P2P_MAX_ASSEMBLY_BYTES as u64
-        {
-            bail!("MANIFEST excede os limites de montagem");
+        if response.manifest.chunks > P2P_MAX_CHUNKS_PER_ASSEMBLY {
+            bail!("MANIFEST excede o limite de chunks");
         }
         let public_key = decode_hash(&self.peer_public_key, "peer_public_key")?;
         if hex_hash(hash(&public_key)) != response.node_id {
@@ -4559,7 +5126,7 @@ impl P2pAuthenticatedConnection {
         &mut self,
         content_hash: String,
         chunk_hashes: Vec<String>,
-        expected_size: usize,
+        expected_size: u64,
         local_secret: &str,
         local_public_key: &str,
         request_prefix: &str,
@@ -4676,8 +5243,11 @@ impl P2pAuthenticatedConnection {
                 bail!("resposta de retomada persistente não autorizada");
             }
             assembler.accept(&response)?;
-            assembler.save(state_path)?;
+            if index % 64 == 63 {
+                assembler.save(state_path)?;
+            }
         }
+        assembler.save(state_path)?;
         Ok(())
     }
 
@@ -4766,18 +5336,31 @@ fn connect_p2p_session_with_retry(
 struct P2pChunkAssembler {
     content_hash: String,
     chunk_hashes: Vec<String>,
+    // Modo memória (arquivos pequenos/testes): dados dos chunks recebidos.
     received: std::collections::HashMap<usize, Vec<u8>>,
-    received_bytes: usize,
-    expected_size: Option<usize>,
+    // Modo disco: chunks gravados no staging; aqui só o tamanho de cada um.
+    received_lengths: std::collections::HashMap<usize, usize>,
+    staging_path: Option<PathBuf>,
+    received_bytes: u64,
+    expected_size: Option<u64>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 struct P2pAssemblyState {
     content_hash: String,
     chunk_hashes: Vec<String>,
-    received: std::collections::BTreeMap<usize, Vec<u8>>,
+    // Legado: dados embutidos no JSON (montagens antigas, pequenas).
     #[serde(default)]
-    expected_size: Option<usize>,
+    received: std::collections::BTreeMap<usize, Vec<u8>>,
+    // Modo disco: índice -> tamanho; os dados vivem no arquivo staging.
+    #[serde(default)]
+    received_lengths: std::collections::BTreeMap<usize, usize>,
+    #[serde(default)]
+    expected_size: Option<u64>,
+}
+
+fn p2p_staging_path(state_path: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.part", state_path.display()))
 }
 
 impl P2pChunkAssembler {
@@ -4796,17 +5379,57 @@ impl P2pChunkAssembler {
             content_hash,
             chunk_hashes,
             received: std::collections::HashMap::new(),
+            received_lengths: std::collections::HashMap::new(),
+            staging_path: None,
             received_bytes: 0,
             expected_size: None,
         })
     }
 
-    fn with_expected_size(mut self, expected_size: usize) -> Result<Self> {
-        if expected_size == 0 || expected_size > P2P_MAX_ASSEMBLY_BYTES {
+    /// Montagem em disco: cada chunk aceito é gravado na sua posição do
+    /// staging (esparso), então arquivo de 1 TiB usa memória constante.
+    fn with_staging(mut self, staging_path: PathBuf) -> Result<Self> {
+        if let Some(parent) = staging_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        OpenOptions::new()
+            .create(true)
+            .write(true)
+            .open(&staging_path)?;
+        // Migra o que já estava em memória pro disco.
+        let pending: Vec<(usize, Vec<u8>)> = self.received.drain().collect();
+        self.staging_path = Some(staging_path);
+        for (index, data) in pending {
+            self.write_staging_chunk(index, &data)?;
+            self.received_lengths.insert(index, data.len());
+        }
+        Ok(self)
+    }
+
+    fn write_staging_chunk(&self, index: usize, data: &[u8]) -> Result<()> {
+        let path = self
+            .staging_path
+            .as_ref()
+            .context("montador sem staging em disco")?;
+        let mut file = OpenOptions::new().write(true).open(path)?;
+        file.seek(SeekFrom::Start(index as u64 * CHUNK_SIZE as u64))?;
+        file.write_all(data)?;
+        file.flush()?;
+        Ok(())
+    }
+
+    fn with_expected_size(mut self, expected_size: u64) -> Result<Self> {
+        if expected_size == 0 {
             bail!("tamanho esperado fora do limite");
         }
         self.expected_size = Some(expected_size);
         Ok(self)
+    }
+
+    fn has_chunk(&self, index: usize) -> bool {
+        self.received.contains_key(&index) || self.received_lengths.contains_key(&index)
     }
 
     fn accept(&mut self, response: &P2pChunkResponse) -> Result<bool> {
@@ -4819,58 +5442,129 @@ impl P2pChunkAssembler {
         if response.data.is_empty() || response.data.len() > CHUNK_SIZE {
             bail!("tamanho do chunk fora do limite");
         }
-        if self.received_bytes.saturating_add(response.data.len()) > P2P_MAX_ASSEMBLY_BYTES {
-            bail!("montagem excede o limite de memória");
+        if self.has_chunk(response.chunk_index) {
+            // Duplicata: confere o hash mesmo assim, sem alterar o estado.
+            if hex_hash(hash(&response.data)) != response.chunk_hash {
+                bail!("chunk adulterado no montador");
+            }
+            return Ok(false);
         }
         if self.expected_size.is_some_and(|expected| {
-            self.received_bytes.saturating_add(response.data.len()) > expected
+            self.received_bytes
+                .saturating_add(response.data.len() as u64)
+                > expected
         }) {
             bail!("chunk excede o tamanho esperado");
         }
         if hex_hash(hash(&response.data)) != response.chunk_hash {
             bail!("chunk adulterado no montador");
         }
-        if self.received.contains_key(&response.chunk_index) {
-            return Ok(false);
+        if self.staging_path.is_some() {
+            self.write_staging_chunk(response.chunk_index, &response.data)?;
+            self.received_lengths
+                .insert(response.chunk_index, response.data.len());
+        } else {
+            self.received
+                .insert(response.chunk_index, response.data.clone());
         }
-        self.received
-            .insert(response.chunk_index, response.data.clone());
-        self.received_bytes += response.data.len();
+        self.received_bytes += response.data.len() as u64;
         Ok(true)
     }
 
     fn missing_indices(&self) -> Vec<usize> {
         (0..self.chunk_hashes.len())
-            .filter(|index| !self.received.contains_key(index))
+            .filter(|index| !self.has_chunk(*index))
             .collect()
     }
 
     fn is_complete(&self) -> bool {
-        self.received.len() == self.chunk_hashes.len()
+        self.received.len() + self.received_lengths.len() == self.chunk_hashes.len()
     }
 
-    fn assemble(&self) -> Result<Vec<u8>> {
+    /// Hash final em fluxo, sem carregar o arquivo: lê o staging (ou a
+    /// memória) chunk a chunk na ordem e confere tamanho e content_hash.
+    fn verify_complete(&self) -> Result<u64> {
         if !self.is_complete() {
             bail!("montagem incompleta");
         }
-        let mut output = Vec::new();
+        let mut hasher = Sha256::new();
+        let mut total = 0_u64;
+        let mut staging = match &self.staging_path {
+            Some(path) => Some(File::open(path)?),
+            None => None,
+        };
+        let mut buffer = vec![0_u8; CHUNK_SIZE];
         for index in 0..self.chunk_hashes.len() {
-            output.extend_from_slice(
-                self.received
-                    .get(&index)
-                    .context("chunk ausente na montagem")?,
-            );
+            if let Some(data) = self.received.get(&index) {
+                hasher.update(data);
+                total += data.len() as u64;
+            } else if let (Some(file), Some(&length)) =
+                (staging.as_mut(), self.received_lengths.get(&index))
+            {
+                file.seek(SeekFrom::Start(index as u64 * CHUNK_SIZE as u64))?;
+                file.read_exact(&mut buffer[..length])?;
+                hasher.update(&buffer[..length]);
+                total += length as u64;
+            } else {
+                bail!("chunk ausente na montagem");
+            }
         }
-        if hex_hash(hash(&output)) != self.content_hash {
+        if hex::encode(hasher.finalize()) != self.content_hash {
             bail!("hash final da montagem inválido");
         }
-        if self
-            .expected_size
-            .is_some_and(|expected| output.len() != expected)
-        {
+        if self.expected_size.is_some_and(|expected| total != expected) {
             bail!("tamanho final diferente do esperado");
         }
+        Ok(total)
+    }
+
+    fn assemble(&self) -> Result<Vec<u8>> {
+        let total = self.verify_complete()?;
+        let mut output = Vec::with_capacity(total as usize);
+        let mut staging = match &self.staging_path {
+            Some(path) => Some(File::open(path)?),
+            None => None,
+        };
+        let mut buffer = vec![0_u8; CHUNK_SIZE];
+        for index in 0..self.chunk_hashes.len() {
+            if let Some(data) = self.received.get(&index) {
+                output.extend_from_slice(data);
+            } else if let (Some(file), Some(&length)) =
+                (staging.as_mut(), self.received_lengths.get(&index))
+            {
+                file.seek(SeekFrom::Start(index as u64 * CHUNK_SIZE as u64))?;
+                file.read_exact(&mut buffer[..length])?;
+                output.extend_from_slice(&buffer[..length]);
+            }
+        }
         Ok(output)
+    }
+
+    /// Finaliza em disco: verifica em fluxo e move o staging pro destino
+    /// (truncando o esparso no tamanho exato). Memória constante.
+    fn finalize_to_file(&self, output: &Path) -> Result<()> {
+        let total = self.verify_complete()?;
+        let staging = self
+            .staging_path
+            .as_ref()
+            .context("finalização em disco exige staging")?;
+        {
+            let file = OpenOptions::new().write(true).open(staging)?;
+            file.set_len(total)?;
+        }
+        if fs::rename(staging, output).is_err() {
+            // Sistemas de arquivos diferentes: copia em fluxo.
+            let mut source = File::open(staging)?;
+            let temporary = output.with_extension("p2p.part");
+            {
+                let mut dest = File::create(&temporary)?;
+                std::io::copy(&mut source, &mut dest)?;
+                dest.flush()?;
+            }
+            fs::rename(&temporary, output)?;
+            let _ = fs::remove_file(staging);
+        }
+        Ok(())
     }
 
     fn save(&self, path: &Path) -> Result<()> {
@@ -4881,6 +5575,11 @@ impl P2pChunkAssembler {
                 .received
                 .iter()
                 .map(|(index, data)| (*index, data.clone()))
+                .collect(),
+            received_lengths: self
+                .received_lengths
+                .iter()
+                .map(|(index, length)| (*index, *length))
                 .collect(),
             expected_size: self.expected_size,
         };
@@ -4894,32 +5593,70 @@ impl P2pChunkAssembler {
         let state: P2pAssemblyState = serde_json::from_slice(&fs::read(path)?)?;
         let mut assembler = Self::new(state.content_hash, state.chunk_hashes)?;
         assembler.expected_size = state.expected_size;
-        if assembler
-            .expected_size
-            .is_some_and(|expected| expected == 0 || expected > P2P_MAX_ASSEMBLY_BYTES)
-        {
+        if assembler.expected_size == Some(0) {
             bail!("tamanho esperado persistido inválido");
+        }
+        // Estado em disco: confere cada chunk gravado no staging antes de
+        // confiar nele (hash por chunk), como no estado legado embutido.
+        if !state.received_lengths.is_empty() {
+            assembler = assembler.with_staging(p2p_staging_path(path))?;
+            let staging = p2p_staging_path(path);
+            let mut file =
+                File::open(&staging).context("estado de retomada sem arquivo staging")?;
+            let mut buffer = vec![0_u8; CHUNK_SIZE];
+            for (index, length) in state.received_lengths {
+                let chunk_hash = assembler
+                    .chunk_hashes
+                    .get(index)
+                    .context("índice persistido fora do manifesto")?
+                    .clone();
+                if length == 0 || length > CHUNK_SIZE {
+                    bail!("tamanho de chunk persistido inválido");
+                }
+                file.seek(SeekFrom::Start(index as u64 * CHUNK_SIZE as u64))?;
+                file.read_exact(&mut buffer[..length])
+                    .context("staging de retomada truncado")?;
+                if hex_hash(hash(&buffer[..length])) != chunk_hash {
+                    bail!("estado de retomada contém chunk adulterado");
+                }
+                if assembler.received_lengths.insert(index, length).is_some() {
+                    bail!("estado de retomada contém chunk duplicado");
+                }
+                assembler.received_bytes += length as u64;
+            }
         }
         for (index, data) in state.received {
             let chunk_hash = assembler
                 .chunk_hashes
                 .get(index)
-                .context("índice persistido fora do manifesto")?;
-            if hex_hash(hash(&data)) != *chunk_hash {
+                .context("índice persistido fora do manifesto")?
+                .clone();
+            if data.is_empty() || data.len() > CHUNK_SIZE {
+                bail!("tamanho de chunk persistido inválido");
+            }
+            if hex_hash(hash(&data)) != chunk_hash {
                 bail!("estado de retomada contém chunk adulterado");
             }
-            if assembler.received.insert(index, data).is_some() {
+            if assembler.has_chunk(index) {
                 bail!("estado de retomada contém chunk duplicado");
             }
-            assembler.received_bytes += assembler.received[&index].len();
-            if assembler.received_bytes > P2P_MAX_ASSEMBLY_BYTES {
-                bail!("estado de retomada excede o limite de memória");
+            if assembler.staging_path.is_some() {
+                assembler.write_staging_chunk(index, &data)?;
+                assembler.received_lengths.insert(index, data.len());
+            } else {
+                assembler.received.insert(index, data.clone());
             }
+            assembler.received_bytes += data.len() as u64;
+        }
+        if assembler
+            .expected_size
+            .is_some_and(|expected| assembler.received_bytes > expected)
+        {
+            bail!("estado de retomada excede o tamanho esperado");
         }
         Ok(assembler)
     }
 }
-
 fn write_p2p_hello<W: Write>(writer: &mut W, hello: &P2pSessionHello) -> Result<()> {
     validate_p2p_hello(hello)?;
     let payload = serde_json::to_vec(hello)?;
@@ -5107,7 +5844,11 @@ fn serve_p2p_connection(
                 },
                 secret,
             )?;
-            write_p2p_frame(&mut stream, &serde_json::to_vec(&response)?)?;
+            write_p2p_frame_limited(
+                &mut stream,
+                &serde_json::to_vec(&response)?,
+                P2P_MAX_MANIFEST_BYTES,
+            )?;
         } else if value.get("chunk_index").is_some() && value.get("content_hash").is_some() {
             let request: P2pChunkRequest = serde_json::from_value(value)?;
             if request.session_id != session_id
@@ -5144,6 +5885,7 @@ fn serve_p2p_connection(
                 &format!("p2p:{}", peer_hello.node_id),
                 request.chunk_index,
                 selected.manifest.chunks,
+                secret,
             );
             let response = sign_p2p_chunk_response(
                 P2pChunkResponse {
@@ -5179,7 +5921,11 @@ fn serve_p2p_connection(
                 },
                 secret,
             )?;
-            write_p2p_frame(&mut stream, &serde_json::to_vec(&response)?)?;
+            write_p2p_frame_limited(
+                &mut stream,
+                &serde_json::to_vec(&response)?,
+                P2P_MAX_MANIFEST_BYTES,
+            )?;
         } else {
             bail!("mensagem P2P desconhecida");
         }
@@ -5282,6 +6028,8 @@ fn local_json(
 struct UploadBegin {
     name: String,
     size: u64,
+    #[serde(default)]
+    kind: String,
 }
 
 fn handle_upload_begin(
@@ -5322,6 +6070,11 @@ fn handle_upload_begin(
     fs::create_dir_all(directory.join("chunks"))?;
     let session = UploadSession {
         name,
+        kind: if begin.kind == "folder" {
+            "folder".into()
+        } else {
+            String::new()
+        },
         size: begin.size,
         received: 0,
         directory,
@@ -5508,7 +6261,63 @@ fn handle_upload_finish(
                 &chunk,
             )?;
         }
+        if session.kind == "folder" {
+            // Junta o fluxo recebido, confere caminhos, calcula os hashes
+            // de cada arquivo e empacota a pasta como item único.
+            let stream_path = staging_root.join("folder-stream.bin");
+            {
+                let mut stream_file = File::create(&stream_path)?;
+                for index in 0..session.chunk_hashes.len() {
+                    let chunk = fs::read(
+                        session
+                            .directory
+                            .join("chunks")
+                            .join(format!("{index:08}.chunk")),
+                    )?;
+                    stream_file.write_all(&chunk)?;
+                }
+                stream_file.flush()?;
+            }
+            let normalized = staging_root.join("folder-normalized.bin");
+            normalize_folder_stream(&stream_path, &normalized)?;
+            fs::remove_dir_all(&session.directory)?;
+            pack_reader(
+                session.name.clone(),
+                "folder",
+                File::open(&normalized)?,
+                &session.directory,
+            )?;
+            let manifest: Manifest =
+                serde_json::from_slice(&fs::read(session.directory.join("manifest.json"))?)?;
+            validate_manifest(&manifest)?;
+            let library = control.data_directory.join("library");
+            fs::create_dir_all(&library)?;
+            let final_package = library.join(&manifest.content_hash);
+            let already_existed = final_package.exists();
+            if already_existed {
+                fs::remove_dir_all(&session.directory)?;
+            } else {
+                fs::rename(&session.directory, &final_package)?;
+            }
+            let availability = load_or_create_availability(&final_package, &manifest)
+                .unwrap_or_else(|_| availability_from_manifest(&manifest));
+            control.add_package(SharedPackage {
+                directory: final_package,
+                manifest: manifest.clone(),
+                availability,
+            });
+            return Ok(serde_json::json!({
+                "ok": true,
+                "title": manifest.name,
+                "kind": "folder",
+                "size": manifest.size,
+                "content_hash": manifest.content_hash,
+                "already_existed": already_existed,
+                "paused": control.paused.load(Ordering::Relaxed)
+            }));
+        }
         let manifest = Manifest {
+            kind: session.kind.clone(),
             name: session.name.clone(),
             size: session.size,
             chunk_size: CHUNK_SIZE,
@@ -5934,6 +6743,69 @@ fn serve_connection(
                     }
                 }
             }
+            ("GET", "/local/v1/credits") => {
+                let entries: Vec<serde_json::Value> = control
+                    .stats
+                    .lock()
+                    .map(|stats| {
+                        stats
+                            .credits
+                            .iter()
+                            .rev()
+                            .take(50)
+                            .map(|entry| {
+                                serde_json::json!({
+                                    "kind": entry.kind,
+                                    "amount": entry.amount,
+                                    "reason": entry.reason,
+                                    "content_hash": entry.content_hash,
+                                    "created_at": entry.created_at,
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                local_json(
+                    &mut stream,
+                    serde_json::json!({
+                        "ok": true,
+                        "balance": control.credit_balance(),
+                        "entries": entries,
+                        "how": "Você ganha 1 crédito por pedaço (1 MiB) que seu computador entrega a outra pessoa. Baixar custa 1 crédito por pedaço. Sem crédito o download entra na fila lenta, nunca é bloqueado. Crédito não é dinheiro: não compra nem vende."
+                    }),
+                    origin,
+                )
+            }
+            ("POST", "/local/v1/download-plan") => {
+                let length = content_length.unwrap_or(0) as usize;
+                let body = read_exact_body(&mut stream, &initial_body, length, 16 * 1024)?;
+                #[derive(Deserialize)]
+                struct PlanRequest {
+                    content_hash: String,
+                }
+                match serde_json::from_slice::<PlanRequest>(&body)
+                    .ok()
+                    .and_then(|request| control.download_plan(&request.content_hash))
+                {
+                    Some((cost, balance, fast)) => local_json(
+                        &mut stream,
+                        serde_json::json!({
+                            "ok": true,
+                            "cost": cost,
+                            "balance": balance,
+                            "priority": if fast { "fast" } else { "slow" },
+                            "delay_ms": if fast { 0 } else { 250 },
+                        }),
+                        origin,
+                    ),
+                    None => local_error(
+                        &mut stream,
+                        "400 Bad Request",
+                        "arquivo não encontrado",
+                        origin,
+                    ),
+                }
+            }
             ("POST", "/local/v1/download-complete") => {
                 let length = content_length.unwrap_or(0) as usize;
                 let body = read_exact_body(&mut stream, &initial_body, length, 16 * 1024)?;
@@ -5948,7 +6820,12 @@ fn serve_connection(
                             .is_some() =>
                     {
                         control.record_download(&request.content_hash, false);
-                        local_json(&mut stream, serde_json::json!({"ok": true}), origin)
+                        let spent = control.spend_download_credit(&request.content_hash, secret);
+                        local_json(
+                            &mut stream,
+                            serde_json::json!({"ok": true, "credits_spent": spent, "balance": control.credit_balance()}),
+                            origin,
+                        )
                     }
                     _ => local_error(
                         &mut stream,
@@ -6142,6 +7019,7 @@ fn serve_connection(
                     &format!("http:{}", peer.ip()),
                     index,
                     selected.manifest.chunks,
+                    secret,
                 );
             }
         }
@@ -6523,6 +7401,87 @@ fn valid_existing_chunk(file: &Arc<Mutex<File>>, manifest: &Manifest, index: usi
     hex_hash(hash(&bytes)) == *expected
 }
 
+fn configured_disk_limit() -> Option<u64> {
+    for candidate in [
+        Path::new("data").join(LOCAL_SETTINGS_FILE),
+        PathBuf::from(LOCAL_SETTINGS_FILE),
+    ] {
+        if let Ok(bytes) = fs::read(&candidate) {
+            if let Ok(settings) = serde_json::from_slice::<LocalSettings>(&bytes) {
+                if settings.disk_limit_bytes.is_some() {
+                    return settings.disk_limit_bytes;
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Dedup: chunks que já estão guardados neste computador (biblioteca
+/// local) entram direto no staging, sem pedir de novo ao peer — arquivo
+/// igual em outra pasta não viaja duas vezes. Cada chunk reaproveitado
+/// é conferido pelo hash antes de ser aceito.
+fn prefill_assembler_from_library(assembler: &mut P2pChunkAssembler) -> usize {
+    if assembler.staging_path.is_none() || assembler.is_complete() {
+        return 0;
+    }
+    let missing: std::collections::HashSet<String> = assembler
+        .missing_indices()
+        .iter()
+        .map(|index| assembler.chunk_hashes[*index].clone())
+        .collect();
+    if missing.is_empty() {
+        return 0;
+    }
+    let mut found: std::collections::HashMap<String, PathBuf> = std::collections::HashMap::new();
+    for library in [Path::new("data/library"), Path::new("library")] {
+        let Ok(entries) = fs::read_dir(library) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let package = entry.path();
+            let Ok(bytes) = fs::read(package.join("manifest.json")) else {
+                continue;
+            };
+            let Ok(manifest) = serde_json::from_slice::<Manifest>(&bytes) else {
+                continue;
+            };
+            for (index, chunk_hash) in manifest.chunk_hashes.iter().enumerate() {
+                if missing.contains(chunk_hash) && !found.contains_key(chunk_hash) {
+                    found.insert(
+                        chunk_hash.clone(),
+                        package.join("chunks").join(format!("{index:08}.chunk")),
+                    );
+                }
+            }
+        }
+    }
+    let mut reused = 0;
+    for index in assembler.missing_indices() {
+        let Some(chunk_path) = found.get(&assembler.chunk_hashes[index]) else {
+            continue;
+        };
+        let Ok(data) = fs::read(chunk_path) else {
+            continue;
+        };
+        let response = P2pChunkResponse {
+            version: "db-p2p/1".into(),
+            session_id: String::new(),
+            node_id: String::new(),
+            request_id: format!("dedup-{index}"),
+            content_hash: assembler.content_hash.clone(),
+            chunk_index: index,
+            chunk_hash: assembler.chunk_hashes[index].clone(),
+            data,
+            signature: String::new(),
+        };
+        if assembler.accept(&response).unwrap_or(false) {
+            reused += 1;
+        }
+    }
+    reused
+}
+
 fn try_p2p_download_single(peer: &KnownPeer, output: &Path) -> Result<()> {
     let peer_address = &peer.address;
     let endpoint = parse_peer(peer_address)?;
@@ -6580,20 +7539,56 @@ fn try_p2p_download_single(peer: &KnownPeer, output: &Path) -> Result<()> {
     connection.send_manifest_request(&manifest_request, &identity.public_key)?;
     let response = connection.receive_manifest_response_for(&request_id)?;
     let state_path = output.with_extension("p2p.state.json");
-    let mut assembler = P2pChunkAssembler::load(&state_path)
-        .ok()
-        .filter(|state| {
-            state.content_hash == response.manifest.content_hash
-                && state.chunk_hashes == response.manifest.chunk_hashes
-                && state.expected_size == Some(response.manifest.size as usize)
-        })
-        .unwrap_or(
+    let staging_path = p2p_staging_path(&state_path);
+    let loaded = P2pChunkAssembler::load(&state_path).ok().filter(|state| {
+        state.content_hash == response.manifest.content_hash
+            && state.chunk_hashes == response.manifest.chunk_hashes
+            && state.expected_size == Some(response.manifest.size)
+    });
+    let mut assembler = match loaded {
+        Some(state) if state.staging_path.is_some() => state,
+        Some(state) => state.with_staging(staging_path.clone())?,
+        None => {
+            let _ = fs::remove_file(&staging_path);
             P2pChunkAssembler::new(
                 response.manifest.content_hash.clone(),
                 response.manifest.chunk_hashes.clone(),
             )?
-            .with_expected_size(response.manifest.size as usize)?,
-        );
+            .with_expected_size(response.manifest.size)?
+            .with_staging(staging_path.clone())?
+        }
+    };
+    // Limite real é o disco: recusa antes de baixar se não couber o que
+    // falta (mais margem pro manifesto/estado), com erro claro.
+    let remaining = response
+        .manifest
+        .size
+        .saturating_sub(assembler.received_bytes);
+    let output_dir = output
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if let Some(free) = disk_free_bytes(output_dir) {
+        if remaining.saturating_add(16 * 1024 * 1024) > free {
+            bail!(
+                "não cabe neste disco: faltam {} bytes do arquivo e só há {} livres. Libere espaço e tente de novo.",
+                remaining, free
+            );
+        }
+    }
+    if let Some(limit) = configured_disk_limit() {
+        let used = directory_size(output_dir);
+        if used.saturating_add(remaining) > limit {
+            bail!(
+                "este arquivo não cabe no limite de espaço que você escolheu em “Meu PC” ({} bytes). Aumente o limite ou libere espaço.",
+                limit
+            );
+        }
+    }
+    let reused = prefill_assembler_from_library(&mut assembler);
+    if reused > 0 {
+        println!("dedup: {reused} pedaço(s) já estavam neste computador");
+    }
     assembler.save(&state_path)?;
     let mut last_error = None;
     for attempt in 0..P2P_MAX_RETRY_ATTEMPTS {
@@ -6649,10 +7644,7 @@ fn try_p2p_download_single(peer: &KnownPeer, output: &Path) -> Result<()> {
     if let Some(error) = last_error {
         return Err(error.context("download P2P não pôde ser retomado"));
     }
-    let bytes = assembler.assemble()?;
-    if bytes.len() != response.manifest.size as usize
-        || hex_hash(hash(&bytes)) != response.manifest.content_hash
-    {
+    if assembler.verify_complete()? != response.manifest.size {
         bail!("download P2P não passou na verificação final");
     }
     let goodbye = sign_p2p_goodbye(
@@ -6666,9 +7658,8 @@ fn try_p2p_download_single(peer: &KnownPeer, output: &Path) -> Result<()> {
         &identity.secret,
     )?;
     connection.send_goodbye(&goodbye, &identity.public_key)?;
-    let temporary = output.with_extension("p2p.part");
-    fs::write(&temporary, bytes)?;
-    fs::rename(temporary, output)?;
+    assembler.finalize_to_file(output)?;
+    restore_folder_archive(output)?;
     fs::remove_file(&state_path)?;
     Ok(())
 }
@@ -6753,8 +7744,10 @@ fn p2p_remote_status(peer: &KnownPeer) -> Result<PackageStatus> {
         &mut connection.stream,
         &serde_json::to_vec(&status_request)?,
     )?;
-    let response: P2pStatusResponse =
-        serde_json::from_slice(&read_p2p_frame(&mut connection.stream)?)?;
+    let response: P2pStatusResponse = serde_json::from_slice(&read_p2p_frame_limited(
+        &mut connection.stream,
+        P2P_MAX_MANIFEST_BYTES,
+    )?)?;
     accept_p2p_status_response(
         &response,
         &connection.session_id,
@@ -6970,6 +7963,7 @@ fn download(peer: &str, output: &Path) -> Result<()> {
     drop(shared_file);
     verify_file(&manifest, &part, chunk_hashes, total)?;
     fs::rename(&part, output)?;
+    restore_folder_archive(output)?;
     fs::remove_file(&state_path)?;
     println!("download concluído e verificado: {}", output.display());
     Ok(())
@@ -8479,7 +9473,7 @@ mod tests {
             .download_chunks(
                 content_hash,
                 chunk_hashes,
-                full.len(),
+                full.len() as u64,
                 &client_secret,
                 &client_public,
                 "multi-download",
@@ -8503,7 +9497,7 @@ mod tests {
         let chunk_hashes: Vec<String> = chunks.iter().map(|data| hex_hash(hash(data))).collect();
         let mut partial = P2pChunkAssembler::new(content_hash.clone(), chunk_hashes.clone())
             .unwrap()
-            .with_expected_size(full.len())
+            .with_expected_size(full.len() as u64)
             .unwrap();
         partial
             .accept(&P2pChunkResponse {
@@ -8613,9 +9607,13 @@ mod tests {
         manifest.merkle_root = "00".repeat(32);
         assert!(validate_manifest(&manifest).is_err());
 
-        let mut oversized = manifest_from_bytes("large.bin".into(), b"small");
-        oversized.size = (P2P_MAX_ASSEMBLY_BYTES as u64) + 1;
-        assert!(oversized.size > P2P_MAX_ASSEMBLY_BYTES as u64);
+        // Arquivo gigante não é barrado por teto de bytes: o limite é o
+        // disco. Só a cardinalidade abusiva de chunks é rejeitada.
+        let mut huge = manifest_from_bytes("large.bin".into(), b"small");
+        huge.size = 1024 * 1024 * 1024 * 1024;
+        huge.chunks = (huge.size / CHUNK_SIZE as u64) as usize;
+        huge.chunk_hashes = vec!["00".repeat(32); huge.chunks];
+        assert!(huge.chunks <= P2P_MAX_CHUNKS_PER_ASSEMBLY);
     }
 
     #[test]
@@ -9225,18 +10223,18 @@ mod tests {
         assert!(
             P2pChunkAssembler::new(content_hash.clone(), vec![chunk_hash.clone()])
                 .unwrap()
-                .with_expected_size(0)
+                .with_expected_size(0_u64)
                 .is_err()
         );
         let mut wrong = P2pChunkAssembler::new(content_hash.clone(), vec![chunk_hash.clone()])
             .unwrap()
-            .with_expected_size(data.len() + 1)
+            .with_expected_size((data.len() + 1) as u64)
             .unwrap();
         assert!(wrong.accept(&response).unwrap());
         assert!(wrong.assemble().is_err());
         let mut exact = P2pChunkAssembler::new(content_hash, vec![chunk_hash])
             .unwrap()
-            .with_expected_size(data.len())
+            .with_expected_size(data.len() as u64)
             .unwrap();
         assert!(exact.accept(&response).unwrap());
         let path = std::env::temp_dir().join(format!("db-p2p-size-{}.json", std::process::id()));
@@ -9333,6 +10331,183 @@ mod tests {
     fn p2p_assembler_rejects_excessive_manifest_cardinality() {
         let hashes = vec!["00".repeat(32); P2P_MAX_CHUNKS_PER_ASSEMBLY + 1];
         assert!(P2pChunkAssembler::new("ee".repeat(32), hashes).is_err());
+    }
+
+    #[test]
+    fn p2p_disk_assembler_streams_beyond_old_64mib_cap_and_resumes() {
+        // 70 chunks de 1 MiB > teto antigo de 64 MiB, fora de ordem,
+        // com retomada pelo staging e finalização em fluxo.
+        let chunk_count = 70_usize;
+        let mut hasher = Sha256::new();
+        let mut chunk_hashes = Vec::new();
+        for index in 0..chunk_count {
+            let data = vec![(index % 251) as u8; CHUNK_SIZE];
+            hasher.update(&data);
+            chunk_hashes.push(hex_hash(hash(&data)));
+        }
+        let content_hash = hex::encode(hasher.finalize());
+        let dir = std::env::temp_dir().join(format!("db-p2p-disk-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let state_path = dir.join("big.p2p.state.json");
+        let response = |index: usize| P2pChunkResponse {
+            version: "db-p2p/1".into(),
+            session_id: "disk-session".into(),
+            node_id: "66".repeat(32),
+            request_id: format!("disk-{index}"),
+            content_hash: content_hash.clone(),
+            chunk_index: index,
+            chunk_hash: chunk_hashes[index].clone(),
+            data: vec![(index % 251) as u8; CHUNK_SIZE],
+            signature: String::new(),
+        };
+        let mut assembler = P2pChunkAssembler::new(content_hash.clone(), chunk_hashes.clone())
+            .unwrap()
+            .with_expected_size((chunk_count * CHUNK_SIZE) as u64)
+            .unwrap()
+            .with_staging(p2p_staging_path(&state_path))
+            .unwrap();
+        for index in (0..35).rev() {
+            assert!(assembler.accept(&response(index)).unwrap());
+        }
+        // Adulterado é rejeitado sem tocar no staging.
+        let mut corrupted = response(40);
+        corrupted.data[0] ^= 1;
+        assert!(assembler.accept(&corrupted).is_err());
+        assembler.save(&state_path).unwrap();
+        drop(assembler);
+        // Retomada confere os chunks do staging e pede só os faltantes.
+        let mut resumed = P2pChunkAssembler::load(&state_path).unwrap();
+        assert_eq!(resumed.missing_indices().len(), 35);
+        for index in 35..chunk_count {
+            assert!(resumed.accept(&response(index)).unwrap());
+        }
+        assert!(resumed.is_complete());
+        let output = dir.join("big.bin");
+        resumed.finalize_to_file(&output).unwrap();
+        assert_eq!(
+            fs::metadata(&output).unwrap().len(),
+            (chunk_count * CHUNK_SIZE) as u64
+        );
+        let mut verify = Sha256::new();
+        let mut file = File::open(&output).unwrap();
+        let mut buffer = vec![0_u8; CHUNK_SIZE];
+        loop {
+            let read = file.read(&mut buffer).unwrap();
+            if read == 0 {
+                break;
+            }
+            verify.update(&buffer[..read]);
+        }
+        assert_eq!(hex::encode(verify.finalize()), content_hash);
+        // Staging adulterado na retomada é rejeitado.
+        let mut again = P2pChunkAssembler::new(content_hash.clone(), chunk_hashes.clone())
+            .unwrap()
+            .with_staging(p2p_staging_path(&state_path))
+            .unwrap();
+        assert!(again.accept(&response(0)).unwrap());
+        again.save(&state_path).unwrap();
+        drop(again);
+        {
+            let mut staging = OpenOptions::new()
+                .write(true)
+                .open(p2p_staging_path(&state_path))
+                .unwrap();
+            staging.write_all(&[0xff]).unwrap();
+        }
+        assert!(P2pChunkAssembler::load(&state_path).is_err());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn folder_pack_restore_round_trip_and_rejects_malicious_paths() {
+        let base = std::env::temp_dir().join(format!("db-folder-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("Minha Pasta");
+        fs::create_dir_all(root.join("sub pasta/vazia")).unwrap();
+        fs::write(root.join("olá mundo.txt"), b"conteudo com acento").unwrap();
+        fs::write(root.join("vazio.bin"), b"").unwrap();
+        fs::write(root.join("sub pasta/foto.bin"), vec![7_u8; 3000]).unwrap();
+        let package = base.join("package");
+        pack(&root, &package).unwrap();
+        let manifest: Manifest =
+            serde_json::from_slice(&fs::read(package.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(manifest.kind, "folder");
+        assert_eq!(manifest.name, "Minha Pasta");
+        let restored = base.join("restaurada");
+        assemble(
+            &package.join("manifest.json"),
+            &package.join("chunks"),
+            &restored,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(restored.join("olá mundo.txt")).unwrap(),
+            b"conteudo com acento"
+        );
+        assert_eq!(fs::read(restored.join("vazio.bin")).unwrap(), b"");
+        assert!(restored.join("sub pasta/vazia").is_dir());
+        assert_eq!(
+            fs::read(restored.join("sub pasta/foto.bin")).unwrap(),
+            vec![7_u8; 3000]
+        );
+        // Caminho malicioso no índice é rejeitado antes de escrever.
+        let evil_index = FolderIndex {
+            name: "evil".into(),
+            entries: vec![FolderEntry {
+                path: "../fora.txt".into(),
+                kind: "file".into(),
+                size: 3,
+                sha256: hex_hash(hash(b"abc")),
+                offset: 0,
+            }],
+        };
+        let header = serde_json::to_vec(&evil_index).unwrap();
+        let mut stream = Vec::new();
+        stream.extend_from_slice(FOLDER_MAGIC);
+        stream.extend_from_slice(&(header.len() as u64).to_be_bytes());
+        stream.extend_from_slice(&header);
+        stream.extend_from_slice(b"abc");
+        let evil_path = base.join("evil.bin");
+        fs::write(&evil_path, &stream).unwrap();
+        assert!(restore_folder_archive(&evil_path).is_err());
+        assert!(!base.join("fora.txt").exists());
+        // Normalize (caminho da tela) também rejeita e calcula hashes.
+        assert!(normalize_folder_stream(&evil_path, &base.join("x.bin")).is_err());
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn dedup_prefill_reuses_library_chunks() {
+        let base = std::env::temp_dir().join(format!("db-dedup-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let library_package = base.join("data/library/abc");
+        fs::create_dir_all(library_package.join("chunks")).unwrap();
+        let chunk = vec![9_u8; CHUNK_SIZE];
+        let chunk_hash = hex_hash(hash(&chunk));
+        fs::write(library_package.join("chunks/00000000.chunk"), &chunk).unwrap();
+        let manifest = Manifest {
+            kind: String::new(),
+            name: "origem.bin".into(),
+            size: CHUNK_SIZE as u64,
+            chunk_size: CHUNK_SIZE,
+            chunks: 1,
+            content_hash: chunk_hash.clone(),
+            chunk_hashes: vec![chunk_hash.clone()],
+            merkle_root: chunk_hash.clone(),
+        };
+        write_json(&manifest, &library_package.join("manifest.json")).unwrap();
+        let previous = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&base).unwrap();
+        let mut assembler = P2pChunkAssembler::new(chunk_hash.clone(), vec![chunk_hash])
+            .unwrap()
+            .with_staging(base.join("staging.part"))
+            .unwrap();
+        let reused = prefill_assembler_from_library(&mut assembler);
+        std::env::set_current_dir(previous).unwrap();
+        assert_eq!(reused, 1);
+        assert!(assembler.is_complete());
+        let _ = fs::remove_dir_all(base);
     }
 
     #[test]
@@ -10102,24 +11277,78 @@ mod tests {
         fs::create_dir_all(package.join("chunks")).unwrap();
         let manifest = manifest_from_bytes("jogo.zip".into(), &vec![9_u8; CHUNK_SIZE + 10]);
         assert_eq!(manifest.chunks, 2);
+        let identity = load_identity(&root.join("identity.json")).unwrap();
         let control = LocalControl::new(
             &package,
             manifest.clone(),
             availability_from_manifest(&manifest),
             None,
-            "node-teste",
-            &"22".repeat(32),
+            &identity.node_id,
+            &identity.public_key,
         );
         control.record_download(&manifest.content_hash, false);
         // Peer que só pegou metade não conta; repetido também não.
-        control.note_chunk_served(&manifest.content_hash, "p2p:a", 0, 2);
-        control.note_chunk_served(&manifest.content_hash, "p2p:a", 0, 2);
+        control.note_chunk_served(&manifest.content_hash, "p2p:a", 0, 2, &identity.secret);
+        control.note_chunk_served(&manifest.content_hash, "p2p:a", 0, 2, &identity.secret);
         assert_eq!(control.catalog_items()[0].downloads_served, 0);
-        control.note_chunk_served(&manifest.content_hash, "p2p:a", 1, 2);
+        control.note_chunk_served(&manifest.content_hash, "p2p:a", 1, 2, &identity.secret);
         let item = &control.catalog_items()[0];
         assert_eq!(item.downloads_local, 1);
         assert_eq!(item.downloads_served, 1);
         assert_eq!(item.downloads, 2);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn credits_earn_spend_slow_queue_and_replay_protection() {
+        let root = std::env::temp_dir().join(format!(
+            "db-credits-test-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let package = root.join("data").join("package");
+        fs::create_dir_all(package.join("chunks")).unwrap();
+        let manifest = manifest_from_bytes("jogo.zip".into(), &vec![9_u8; CHUNK_SIZE * 2 + 10]);
+        assert_eq!(manifest.chunks, 3);
+        let identity = load_identity(&root.join("identity.json")).unwrap();
+        let control = LocalControl::new(
+            &package,
+            manifest.clone(),
+            availability_from_manifest(&manifest),
+            None,
+            &identity.node_id,
+            &identity.public_key,
+        );
+        // Sem saldo: fila lenta, nunca bloqueio.
+        let (cost, balance, fast) = control.download_plan(&manifest.content_hash).unwrap();
+        assert_eq!((cost, balance, fast), (3, 0, false));
+        // Ganhar servindo pedaços a um peer; repetido não credita de novo.
+        control.note_chunk_served(&manifest.content_hash, "p2p:a", 0, 3, &identity.secret);
+        control.note_chunk_served(&manifest.content_hash, "p2p:a", 0, 3, &identity.secret);
+        control.note_chunk_served(&manifest.content_hash, "p2p:a", 1, 3, &identity.secret);
+        control.note_chunk_served(&manifest.content_hash, "p2p:a", 2, 3, &identity.secret);
+        assert_eq!(control.credit_balance(), 3);
+        // Replay do mesmo lançamento não duplica.
+        let entry = control.stats.lock().unwrap().credits[0].clone();
+        assert!(!control.apply_credit(entry, &identity.secret).unwrap());
+        assert_eq!(control.credit_balance(), 3);
+        // Assinatura adulterada é rejeitada e não entra no saldo.
+        let mut forged = control.stats.lock().unwrap().credits[0].clone();
+        forged.id = "earn:forjado".into();
+        forged.amount = 1000;
+        assert!(verify_credit(&forged, &identity.public_key).is_err());
+        control.stats.lock().unwrap().credits.push(forged);
+        assert_eq!(control.credit_balance(), 3);
+        // Com saldo, prioridade rápida; gastar baixando zera o saldo.
+        let (_, _, fast) = control.download_plan(&manifest.content_hash).unwrap();
+        assert!(fast);
+        assert_eq!(
+            control.spend_download_credit(&manifest.content_hash, &identity.secret),
+            3
+        );
+        assert_eq!(control.credit_balance(), 0);
+        let (_, _, fast) = control.download_plan(&manifest.content_hash).unwrap();
+        assert!(!fast);
         fs::remove_dir_all(root).unwrap();
     }
 

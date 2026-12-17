@@ -48,7 +48,7 @@ footer{text-align:center;color:var(--muted);padding:28px;border-top:1px solid #f
 <body>
 <header><div class="bar">
   <div class="logo"><span class="logo-mark">DB</span> DB Universal</div>
-  <nav aria-label="Áreas"><a href="#loja">Loja</a><a href="#biblioteca">Minha biblioteca</a><a href="#adicionar">Adicionar arquivo</a></nav>
+  <nav aria-label="Áreas"><a href="#loja">Loja</a><a href="#biblioteca">Minha biblioteca</a><a href="#creditos">Meus créditos</a><a href="#adicionar">Adicionar arquivo ou pasta</a></nav>
   <div class="spacer"></div>
   <span class="status-pill"><span class="dot" id="statusDot"></span><span id="statusText">Procurando o programa…</span></span>
   <button class="ghost" id="openTutorial" type="button">Como funciona?</button>
@@ -100,14 +100,25 @@ footer{text-align:center;color:var(--muted);padding:28px;border-top:1px solid #f
     <div class="grid" id="library"><div class="empty"><strong>Nada por aqui ainda</strong>Quando um arquivo estiver guardado neste PC, ele aparece aqui.</div></div>
   </section>
 
+  <section id="creditos">
+    <div class="section-head"><div><h2>Meus créditos</h2><p>Crédito é só prioridade, não é dinheiro: não compra nem vende.</p></div></div>
+    <div class="drop" style="text-align:left">
+      <h3 style="margin:0">Saldo: <span id="creditBalance">—</span> crédito(s)</h3>
+      <p id="creditHow" style="margin:10px 0">Você ganha 1 crédito por pedaço (1 MiB) que seu computador entrega a outra pessoa. Baixar custa 1 crédito por pedaço. Sem crédito o download entra na fila lenta, nunca é bloqueado — e você ganha créditos de novo ajudando.</p>
+      <div id="creditEntries"><p>Nenhum movimento ainda. Deixe o programa aberto compartilhando para começar a ganhar.</p></div>
+    </div>
+  </section>
+
   <section id="adicionar">
-    <div class="section-head"><div><h2>Adicionar um arquivo</h2><p>Arraste para cá ou escolha no computador. A gente cuida do resto.</p></div></div>
+    <div class="section-head"><div><h2>Adicionar um arquivo ou pasta</h2><p>Arraste para cá ou escolha no computador. Pasta entra inteira, com subpastas e arquivos nos lugares. A gente cuida do resto.</p></div></div>
     <div class="drop" id="dropZone">
       <div class="icon" aria-hidden="true">📦</div>
-      <h3>Solte o arquivo aqui</h3>
+      <h3>Solte o arquivo ou a pasta aqui</h3>
       <p>Ele é dividido em pedaços, conferido e guardado para poder ser baixado de novo. Sem limite de tamanho: pode ser um filme, um jogo ou um arquivo de 1 TB — o único limite é o espaço livre no seu disco. Se não couber, a gente avisa antes de começar.</p>
       <input id="fileInput" type="file" hidden>
+      <input id="folderInput" type="file" webkitdirectory hidden>
       <button class="primary" id="chooseFile" type="button">Escolher arquivo</button>
+      <button id="chooseFolder" type="button">📁 Escolher pasta</button>
       <div class="progress" id="uploadProgress" style="max-width:520px;margin:18px auto 0;text-align:left">
         <small id="uploadLabel">Enviando…</small><div class="track"><div class="fill" id="uploadFill"></div></div>
         <div style="display:flex;gap:8px;margin-top:10px"><button id="uploadPause" type="button">Pausar envio</button><button id="uploadCancel" class="ghost" type="button">Cancelar</button></div>
@@ -181,7 +192,7 @@ function starsHtml(item){
  return `<span class="stars">${"★".repeat(full)}<span class="off">${"☆".repeat(5-full)}</span></span>`;
 }
 function cardHtml(item,library=false){
- const k=kindOf(item.title),ready=item.availability_percent>=100;
+ const k=item.kind==="folder"?{icon:"📁",label:"Pasta",bg:"linear-gradient(135deg,#854d0e,#eab308)"}:kindOf(item.title),ready=item.availability_percent>=100;
  const d=downloads.get(item.content_hash);
  const pct=d&&d.total?Math.round(d.next/d.total*100):0;
  let action;
@@ -229,10 +240,14 @@ async function startDownload(hash){
  // disco pedaço a pedaço, sem juntar tudo na memória — vale pra 1 TB.
  // Nos outros navegadores ele é juntado na memória antes de salvar, e aí
  // avisamos antes se o arquivo for grande.
- let writable=null;
- if(window.showSaveFilePicker){
+ let writable=null,folderDir=null;
+ if(item.kind==="folder"&&window.showDirectoryPicker){
+  try{folderDir=await window.showDirectoryPicker()}catch(e){if(e&&e.name==="AbortError")return;folderDir=null}
+  if(folderDir)toast("Baixando a pasta “"+item.title+"” para dentro da pasta que você escolheu…");
+ }
+ if(!folderDir&&window.showSaveFilePicker){
   try{
-   const handle=await window.showSaveFilePicker({suggestedName:item.title});
+   const handle=await window.showSaveFilePicker({suggestedName:item.kind==="folder"?item.title+".dbfolder":item.title});
    writable=await handle.createWritable();
   }catch(e){
    if(e&&e.name==="AbortError")return; // pessoa cancelou a escolha do local
@@ -240,7 +255,10 @@ async function startDownload(hash){
   }
  }
  if(!writable&&item.size>512*1024*1024&&!confirm("Este arquivo é grande ("+bytes(item.size)+") e este navegador vai juntar tudo na memória antes de salvar, o que pode travar a aba. No Chrome ou Edge ele salva direto no disco, sem esse limite. Continuar mesmo assim?"))return;
- downloads.set(hash,{parts:[],writable,next:0,total:item.chunks,paused:false,done:false,name:item.title,size:item.size,bytes:0,at:Date.now()});
+ let plan=null;
+ try{plan=await localPost("/local/v1/download-plan",{content_hash:hash})}catch{}
+ if(plan&&plan.priority==="slow")notice("Você tem "+plan.balance+" crédito(s) e este download custa "+plan.cost+": ele vai pela fila lenta, sem bloquear. Deixe o programa compartilhando para ganhar créditos e baixar rápido da próxima vez.","");
+ downloads.set(hash,{delayMs:plan?plan.delay_ms:0,parts:[],writable,folder:folderDir?{root:folderDir,buffer:new Uint8Array(0),index:null,entry:0,remaining:0,writable:null,pos:0}:null,next:0,total:item.chunks,paused:false,done:false,name:item.title,size:item.size,bytes:0,at:Date.now()});
  draw();runDownload(hash);
 }
 async function runDownload(hash){
@@ -255,12 +273,14 @@ async function runDownload(hash){
    const part=await r.arrayBuffer();
    const actual=await sha256Hex(part);
    if(actual&&manifest.chunk_hashes[d.next]&&actual!==manifest.chunk_hashes[d.next])throw new Error("Um pedaço veio diferente do esperado e foi recusado. Tente de novo.");
-   if(d.writable)await d.writable.write(part);else d.parts[d.next]=part;
+   if(d.folder)await feedFolder(d,new Uint8Array(part));else if(d.writable)await d.writable.write(part);else d.parts[d.next]=part;
    d.next++;d.bytes+=part.byteLength;
+   if(d.delayMs)await new Promise(r=>setTimeout(r,d.delayMs));
    const now=Date.now();if(now-d.at>=500){downloadRate=d.bytes*1000/(now-d.at);d.bytes=0;d.at=now;$("#downloadValue").textContent=rate(downloadRate)}
    draw();
   }
-  if(d.writable){await d.writable.close();d.writable=null}
+  if(d.folder){await feedFolder(d,new Uint8Array(0),true)}
+  else if(d.writable){await d.writable.close();d.writable=null}
   else{
    const blob=new Blob(d.parts);const url=URL.createObjectURL(blob);
    const a=document.createElement("a");a.href=url;a.download=d.name;document.body.appendChild(a);a.click();a.remove();
@@ -271,6 +291,64 @@ async function runDownload(hash){
   toast("Pronto! "+d.name+" foi baixado e conferido ✓");
  }catch(e){d.paused=true;notice(e.message||"O download parou. Você pode continuar de onde estava.","bad")}
  d.running=false;draw();
+}
+
+// Restaura a pasta durante o download: lê o índice do fluxo e grava cada
+// arquivo no seu lugar dentro da pasta escolhida, pedaço a pedaço.
+async function feedFolder(d,bytes,finish=false){
+ const f=d.folder;
+ let data=new Uint8Array(f.buffer.length+bytes.length);
+ data.set(f.buffer);data.set(bytes,f.buffer.length);
+ if(!f.index){
+  if(data.length<19){f.buffer=data;if(finish)throw new Error("pasta incompleta");return}
+  const magic=new TextDecoder().decode(data.slice(0,11));
+  if(magic!=="DBFOLDER/1\n")throw new Error("esta pasta veio em formato desconhecido e foi recusada.");
+  const headerLen=Number(new DataView(data.buffer,data.byteOffset).getBigUint64(11));
+  if(data.length<19+headerLen){f.buffer=data;if(finish)throw new Error("pasta incompleta");return}
+  f.index=JSON.parse(new TextDecoder().decode(data.slice(19,19+headerLen)));
+  const CHUNK=1024*1024;f.payloadStart=Math.ceil((19+headerLen)/CHUNK)*CHUNK;
+  for(const e of f.index.entries){
+   if(!e.path||e.path.startsWith("/")||e.path.includes("\\")||e.path.split("/").some(c=>!c||c==="."||c===".."))
+    throw new Error("a pasta contém um caminho perigoso ("+e.path+") e foi recusada.");
+  }
+  data=data.slice(19+headerLen);f.skipHeader=f.payloadStart-(19+headerLen);f.pos=0;
+ }
+ while(data.length||finish){
+  if(f.skipHeader>0){
+   if(!data.length){if(finish)throw new Error("pasta incompleta");break}
+   const take=Math.min(f.skipHeader,data.length);data=data.slice(take);f.skipHeader-=take;continue;
+  }
+  if(f.entry>=f.index.entries.length){f.buffer=new Uint8Array(0);return}
+  const entry=f.index.entries[f.entry];
+  if(entry.kind==="dir"){
+   await dirHandleFor(f.root,entry.path,true);
+   f.entry++;continue;
+  }
+  if(!f.writable){
+   const skip=(entry.offset||0)-f.pos;
+   if(skip>0){
+    if(!data.length){if(finish)throw new Error("pasta incompleta");break}
+    const take=Math.min(skip,data.length);data=data.slice(take);f.pos+=take;continue;
+   }
+   const parts=entry.path.split("/");const fileName=parts.pop();
+   const dir=parts.length?await dirHandleFor(f.root,parts.join("/"),true):f.root;
+   const handle=await dir.getFileHandle(fileName,{create:true});
+   f.writable=await handle.createWritable();
+   f.remaining=entry.size;
+  }
+  if(f.remaining===0){await f.writable.close();f.writable=null;f.entry++;continue}
+  if(!data.length){if(finish)throw new Error("pasta incompleta");break}
+  const take=Math.min(f.remaining,data.length);
+  await f.writable.write(data.slice(0,take));
+  f.remaining-=take;data=data.slice(take);f.pos+=take;
+  if(f.remaining===0){await f.writable.close();f.writable=null;f.entry++}
+ }
+ f.buffer=data;
+}
+async function dirHandleFor(root,path,create){
+ let dir=root;
+ for(const part of path.split("/"))dir=await dir.getDirectoryHandle(part,{create:!!create});
+ return dir;
 }
 
 function drawStatus(){
@@ -297,9 +375,14 @@ function drawStatus(){
 }
 async function refresh(showError=false){
  try{
-  const [catalog,status]=await Promise.all([getJson("/api/v1/catalog"),getJson("/local/v1/status")]);
+  const [catalog,status,credits]=await Promise.all([getJson("/api/v1/catalog"),getJson("/local/v1/status"),getJson("/local/v1/credits").catch(()=>null)]);
   items=Array.isArray(catalog.items)?catalog.items:[];localStatus=status;
   draw();drawStatus();hideNotice();
+  if(credits){
+   $("#creditBalance").textContent=credits.balance;
+   if(credits.how)$("#creditHow").textContent=credits.how;
+   $("#creditEntries").innerHTML=credits.entries.length?credits.entries.map(e=>`<p style="margin:6px 0">${e.kind==="earn"?"＋":"−"} ${e.amount} crédito(s) — ${esc(e.reason)} <span class="meta">${new Date(e.created_at*1000).toLocaleString("pt-BR")}</span></p>`).join(""):"<p>Nenhum movimento ainda. Deixe o programa aberto compartilhando para começar a ganhar.</p>";
+  }
   $("#advancedSummary").textContent="Programa ligado há "+Math.floor(status.uptime_secs/60)+" min · "+status.shared_files+" arquivo(s) compartilhado(s) · total enviado nesta sessão: "+bytes(status.uploaded_bytes)+".";
   $("#advancedData").textContent=JSON.stringify({catalogo:items,status_local:status},null,2);
  }catch(e){
@@ -336,7 +419,11 @@ $("#chooseFile").onclick=()=>input.click();
 input.onchange=()=>{if(input.files.length)uploadFiles([...input.files]);input.value=""};
 ["dragenter","dragover"].forEach(ev=>drop.addEventListener(ev,e=>{e.preventDefault();drop.classList.add("over")}));
 ["dragleave","drop"].forEach(ev=>drop.addEventListener(ev,e=>{e.preventDefault();drop.classList.remove("over")}));
-drop.addEventListener("drop",e=>{const files=[...e.dataTransfer.files];if(files.length)uploadFiles(files)});
+drop.addEventListener("drop",async e=>{
+ const folder=await entriesFromDrop(e.dataTransfer).catch(()=>null);
+ if(folder&&folder.entries.length){uploadFolder(folder.name,folder.entries);return}
+ const files=[...e.dataTransfer.files];if(files.length)uploadFiles(files);
+});
 let currentUpload=null; // {file,uploadId,offset,partSize,paused,cancelled}
 $("#uploadPause").onclick=()=>{
  if(!currentUpload)return;
@@ -365,8 +452,9 @@ async function uploadFiles(files){
 // Envia em partes de 8 MB: nem a aba nem o programa guardam o arquivo
 // inteiro na memória. Dá para pausar, continuar e cancelar (o que já
 // foi enviado é limpo no cancelamento).
-async function uploadOne(file){
- const begin=await localPost("/local/v1/upload/begin",{name:file.name,size:file.size});
+async function uploadOne(file){return uploadSource({name:file.name,kind:"",size:file.size,slice:(a,b)=>file.slice(a,b)})}
+async function uploadSource(file){
+ const begin=await localPost("/local/v1/upload/begin",{name:file.name,size:file.size,kind:file.kind||""});
  currentUpload={file,uploadId:begin.upload_id,offset:begin.received||0,partSize:begin.part_size||8*1024*1024,paused:false,cancelled:false};
  $("#uploadPause").textContent="Pausar envio";
  $("#uploadProgress").classList.add("show");
@@ -401,12 +489,107 @@ async function uploadOne(file){
  return localPost("/local/v1/upload/finish?upload_id="+encodeURIComponent(currentUpload.uploadId));
 }
 
+// Pasta inteira como item único: índice (caminhos/tamanhos) + arquivos em
+// ordem, no mesmo envio em partes. O programa confere os caminhos,
+// calcula o hash de cada arquivo e guarda a pasta com a estrutura.
+async function uploadFolder(name,entries){
+ entries.sort((a,b)=>a.path.localeCompare(b.path));
+ // Arquivo grande começa em fronteira de 1 MiB: pedaços idênticos aos do
+ // arquivo solto, então o dedup reaproveita sem enviar de novo.
+ let cursor=0;const CHUNK=1024*1024;
+ const indexEntries=entries.map(e=>{
+  const size=e.file?e.file.size:0;let offset=0;
+  if(e.file){if(size>=CHUNK)cursor=Math.ceil(cursor/CHUNK)*CHUNK;offset=cursor;cursor+=size}
+  return {path:e.path,kind:e.file?"file":"dir",size,sha256:"",offset};
+ });
+ const index={name,entries:indexEntries};
+ const headerJson=new TextEncoder().encode(JSON.stringify(index));
+ const headerLen=Math.ceil((19+headerJson.length)/CHUNK)*CHUNK;
+ const header=new Uint8Array(headerLen);
+ header.set(new TextEncoder().encode("DBFOLDER/1\n"),0);
+ new DataView(header.buffer).setBigUint64(11,BigInt(headerJson.length));
+ header.set(headerJson,19);
+ const segments=[{blob:new Blob([header]),size:header.length}];
+ let pos=0;
+ entries.forEach((e,i)=>{
+  if(!e.file)return;
+  const offset=indexEntries[i].offset;
+  if(offset>pos)segments.push({blob:new Blob([new Uint8Array(offset-pos)]),size:offset-pos});
+  if(e.file.size>0)segments.push({blob:e.file,size:e.file.size});
+  pos=offset+e.file.size;
+ });
+ const total=segments.reduce((sum,x)=>sum+x.size,0);
+ const free=localStatus?.disk_free_bytes,limit=localStatus?.disk_limit_bytes,used=localStatus?.disk_used_bytes||0;
+ if(limit&&used+total>limit){notice("A pasta “"+name+"” tem "+bytes(total)+" e não cabe no limite de "+bytes(limit)+" que você escolheu em “Meu PC”.","bad");return}
+ if(free!=null&&total>free){notice("A pasta “"+name+"” tem "+bytes(total)+", mas só há "+bytes(free)+" livres neste disco. Libere espaço e tente de novo.","bad");return}
+ const slice=(start,end)=>{
+  const parts=[];let pos=0;
+  for(const seg of segments){
+   const segEnd=pos+seg.size;
+   if(segEnd>start&&pos<end)parts.push(seg.blob.slice(Math.max(0,start-pos),Math.min(seg.size,end-pos)));
+   pos=segEnd;if(pos>=end)break;
+  }
+  return new Blob(parts);
+ };
+ try{
+  const r=await uploadSource({name,kind:"folder",size:total,slice});
+  if(r)toast("Pasta “"+name+"” entrou na sua biblioteca ✓");
+ }catch(e){notice("Não consegui adicionar a pasta “"+name+"”: "+e.message,"bad")}
+ currentUpload=null;$("#uploadProgress").classList.remove("show");refresh();
+}
+function entriesFromFileList(files){
+ const list=[...files];if(!list.length)return null;
+ const first=list[0].webkitRelativePath||list[0].name;
+ const root=first.split("/")[0];
+ const entries=[];const dirs=new Set();
+ for(const file of list){
+  const rel=(file.webkitRelativePath||file.name).split("/").slice(1).join("/");
+  if(!rel)continue;
+  const parts=rel.split("/");
+  for(let i=1;i<parts.length;i++){const dir=parts.slice(0,i).join("/");if(!dirs.has(dir)){dirs.add(dir);entries.push({path:dir,file:null})}}
+  entries.push({path:rel,file});
+ }
+ return {name:root,entries};
+}
+async function entriesFromDrop(dataTransfer){
+ const items=[...dataTransfer.items].map(i=>i.webkitGetAsEntry&&i.webkitGetAsEntry()).filter(Boolean);
+ if(!items.length||!items.some(e=>e.isDirectory))return null;
+ const entries=[];
+ async function walk(entry,prefix){
+  if(entry.isFile){
+   const file=await new Promise((res,rej)=>entry.file(res,rej));
+   entries.push({path:prefix+entry.name,file});
+  }else if(entry.isDirectory){
+   if(prefix)entries.push({path:prefix.replace(/\/$/,""),file:null});
+   const reader=entry.createReader();
+   let batch;
+   do{
+    batch=await new Promise((res,rej)=>reader.readEntries(res,rej));
+    for(const child of batch)await walk(child,prefix+entry.name+"/");
+   }while(batch.length);
+  }
+ }
+ for(const entry of items)await walk(entry,"");
+ const root=items.find(e=>e.isDirectory).name;
+ // Remove o prefixo da pasta raiz dos caminhos internos.
+ for(const e of entries)e.path=e.path.startsWith(root+"/")?e.path.slice(root.length+1):e.path;
+ return {name:root,entries:entries.filter(e=>e.path)};
+}
+const folderInput=$("#folderInput");
+$("#chooseFolder").onclick=()=>folderInput.click();
+folderInput.onchange=()=>{
+ const folder=entriesFromFileList(folderInput.files);
+ folderInput.value="";
+ if(folder&&folder.entries.length)uploadFolder(folder.name,folder.entries);
+};
+
 // Mini tutorial de boas-vindas.
 const tutorialSteps=[
  {icon:"👋",title:"Bem-vindo ao DB Universal!",text:"Pense nele como uma loja dos seus próprios arquivos: tudo guardado, fácil de achar e de baixar de novo, sem comandos e sem palavras difíceis."},
  {icon:"🛍️",title:"Na Loja você baixa",text:"Cada cartão é um arquivo guardado. Aperte o botão verde Baixar e ele vem para o seu computador, conferido pedaço por pedaço. Dá para pausar e continuar depois."},
- {icon:"📦",title:"Adicionar é arrastar",text:"Solte um arquivo na área “Adicionar um arquivo” ou aperte Escolher arquivo. O DB prepara, confere e coloca na sua biblioteca automaticamente."},
+ {icon:"📦",title:"Adicionar é arrastar",text:"Solte um arquivo ou uma pasta inteira na área “Adicionar” ou aperte Escolher arquivo/pasta. O DB prepara, confere e coloca na sua biblioteca automaticamente, com as subpastas nos lugares."},
  {icon:"🖥️",title:"Você manda no seu PC",text:"No topo, “Meu PC” mostra memória, espaço em disco e velocidade. Você escolhe quanto espaço o DB pode usar e pode pausar tudo com um clique."},
+ {icon:"⭐",title:"Créditos: ajudar rende prioridade",text:"Quando seu computador entrega pedaços de arquivo para outras pessoas, você ganha créditos. Baixar gasta créditos; sem saldo o download vai pela fila lenta, nunca trava. Crédito não é dinheiro."},
  {icon:"🔑",title:"Sua senha é sua chave",text:"Na primeira abertura você criou uma senha master. Guarde bem: ela protege sua identidade e não fica salva em lugar nenhum. Pronto, pode usar!"}
 ];
 let tutorialIndex=0;
