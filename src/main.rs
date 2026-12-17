@@ -19,7 +19,7 @@ use std::{
     net::{TcpListener, TcpStream, UdpSocket},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     thread,
@@ -492,6 +492,15 @@ struct CatalogItem {
     chunks: usize,
     available_chunks: usize,
     availability_percent: f64,
+    // Notas e downloads (estilo loja). A média é das avaliações assinadas
+    // conhecidas por este nó; downloads contam só o que este nó viu:
+    // concluídos nesta tela (local) e servidos por completo a peers.
+    rating_average: Option<f64>,
+    rating_count: usize,
+    my_rating: Option<u8>,
+    downloads: u64,
+    downloads_local: u64,
+    downloads_served: u64,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
@@ -549,6 +558,611 @@ struct NodeMetricsCounters {
     connections_accepted: AtomicUsize,
     connections_rejected: AtomicUsize,
     chunks_served: AtomicUsize,
+}
+
+const LOCAL_SETTINGS_FILE: &str = "local-settings.json";
+const LOCAL_STATS_FILE: &str = "local-stats.json";
+// Upload pela tela vai em partes deste tamanho: nem o navegador nem o
+// núcleo precisam guardar o arquivo inteiro na memória, então não há
+// teto artificial de tamanho — o limite real é o espaço livre em disco.
+const UPLOAD_PART_BYTES: u64 = 8 * 1024 * 1024;
+
+#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
+struct LocalSettings {
+    disk_limit_bytes: Option<u64>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
+struct LocalStatus {
+    paused: bool,
+    process_ram_bytes: Option<u64>,
+    disk_used_bytes: u64,
+    disk_free_bytes: Option<u64>,
+    disk_limit_bytes: Option<u64>,
+    disk_over_limit: bool,
+    uploaded_bytes: u64,
+    downloaded_bytes: u64,
+    uptime_secs: u64,
+    shared_files: usize,
+}
+
+#[derive(Clone)]
+struct SharedPackage {
+    directory: PathBuf,
+    manifest: Manifest,
+    availability: Availability,
+}
+
+/// Avaliação de um arquivo, assinada pela identidade de quem avaliou.
+/// Uma por identidade e arquivo; avaliar de novo substitui a anterior.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+struct RatingRecord {
+    version: String,
+    content_hash: String,
+    stars: u8,
+    rater: String,
+    node_id: String,
+    updated_at: u64,
+    signature: String,
+}
+
+fn rating_payload(record: &RatingRecord) -> Vec<u8> {
+    format!(
+        "db-rating/1\n{}\n{}\n{}\n{}\n{}",
+        record.content_hash, record.stars, record.rater, record.node_id, record.updated_at
+    )
+    .into_bytes()
+}
+
+fn verify_rating(record: &RatingRecord) -> Result<()> {
+    if record.version != "db-rating/1" || !(1..=5).contains(&record.stars) {
+        bail!("avaliação fora do formato");
+    }
+    decode_hash(&record.content_hash, "content_hash")?;
+    let public_key = decode_hash(&record.rater, "rater")?;
+    let signature = Signature::from_slice(&hex::decode(&record.signature)?)
+        .map_err(|_| anyhow::anyhow!("assinatura da avaliação inválida"))?;
+    VerifyingKey::from_bytes(&public_key)?
+        .verify(&rating_payload(record), &signature)
+        .map_err(|_| anyhow::anyhow!("assinatura da avaliação não confere"))?;
+    Ok(())
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, Default, PartialEq, Eq)]
+struct DownloadCounts {
+    local: u64,
+    served: u64,
+}
+
+/// Notas e contagens persistidas em data/local-stats.json. Downloads são
+/// só os que este nó observou (tela local + servidos por completo a
+/// peers); nunca um número global inventado.
+#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq)]
+struct LocalStats {
+    ratings: Vec<RatingRecord>,
+    downloads: std::collections::HashMap<String, DownloadCounts>,
+}
+
+/// Envio em andamento pela tela: os pedaços já viram arquivos de chunk
+/// no staging, então o pico de disco é o tamanho do arquivo (1x) e a
+/// memória fica limitada a uma parte por vez.
+struct UploadSession {
+    name: String,
+    size: u64,
+    received: u64,
+    directory: PathBuf,
+    content_hasher: Sha256,
+    chunk_hashes: Vec<[u8; 32]>,
+    pending: Vec<u8>,
+}
+
+struct LocalControl {
+    paused: AtomicBool,
+    disk_limit_bytes: AtomicU64,
+    uploaded_bytes: AtomicU64,
+    started_at: std::time::Instant,
+    data_directory: PathBuf,
+    settings_path: PathBuf,
+    packages: Mutex<Vec<SharedPackage>>,
+    node_id: String,
+    public_key: String,
+    stats_path: PathBuf,
+    stats: Mutex<LocalStats>,
+    uploads: Mutex<std::collections::HashMap<String, UploadSession>>,
+    // Pedaços já servidos a cada peer, para contar um download servido
+    // somente quando o peer recebeu o arquivo inteiro deste nó.
+    served_tracking:
+        Mutex<std::collections::HashMap<(String, String), std::collections::HashSet<usize>>>,
+}
+
+impl LocalControl {
+    fn new(
+        package: &Path,
+        manifest: Manifest,
+        availability: Availability,
+        initial_disk_limit: Option<u64>,
+        node_id: &str,
+        public_key: &str,
+    ) -> Arc<Self> {
+        let parent = package
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let data_directory = if parent.file_name().and_then(|name| name.to_str()) == Some("data") {
+            parent.clone()
+        } else {
+            package.to_path_buf()
+        };
+        let settings_path = parent.join(LOCAL_SETTINGS_FILE);
+        let saved_limit = fs::read(&settings_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<LocalSettings>(&bytes).ok())
+            .and_then(|settings| settings.disk_limit_bytes);
+        let mut packages = vec![SharedPackage {
+            directory: package.to_path_buf(),
+            manifest,
+            availability,
+        }];
+        // Arquivos adicionados pela tela ficam em data/library/<hash>/ e
+        // voltam ao catálogo na próxima abertura, sem ação do usuário.
+        let library = data_directory.join("library");
+        if let Ok(entries) = fs::read_dir(&library) {
+            for entry in entries.flatten() {
+                let directory = entry.path();
+                if !directory.is_dir() {
+                    continue;
+                }
+                let Ok(manifest) = fs::read(directory.join("manifest.json")).and_then(|bytes| {
+                    serde_json::from_slice::<Manifest>(&bytes).map_err(std::io::Error::other)
+                }) else {
+                    continue;
+                };
+                if validate_manifest(&manifest).is_err()
+                    || packages
+                        .iter()
+                        .any(|item| item.manifest.content_hash == manifest.content_hash)
+                {
+                    continue;
+                }
+                let availability = load_or_create_availability(&directory, &manifest)
+                    .unwrap_or_else(|_| availability_from_manifest(&manifest));
+                packages.push(SharedPackage {
+                    directory,
+                    manifest,
+                    availability,
+                });
+            }
+        }
+        // Envios interrompidos de uma execução anterior não podem ser
+        // retomados (o estado de conferência vivia na memória): limpa o
+        // staging para não ocupar disco à toa.
+        let inbox = data_directory.join("inbox");
+        if let Ok(entries) = fs::read_dir(&inbox) {
+            for entry in entries.flatten() {
+                let _ = fs::remove_dir_all(entry.path());
+            }
+        }
+        let stats_path = data_directory.join(LOCAL_STATS_FILE);
+        let mut stats: LocalStats = fs::read(&stats_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        // Avaliação com assinatura inválida é descartada na leitura:
+        // nota forjada não entra na média.
+        stats.ratings.retain(|record| verify_rating(record).is_ok());
+        Arc::new(Self {
+            paused: AtomicBool::new(false),
+            disk_limit_bytes: AtomicU64::new(saved_limit.or(initial_disk_limit).unwrap_or(0)),
+            uploaded_bytes: AtomicU64::new(0),
+            started_at: std::time::Instant::now(),
+            data_directory,
+            settings_path,
+            packages: Mutex::new(packages),
+            node_id: node_id.to_string(),
+            public_key: public_key.to_string(),
+            stats_path,
+            stats: Mutex::new(stats),
+            uploads: Mutex::new(std::collections::HashMap::new()),
+            served_tracking: Mutex::new(std::collections::HashMap::new()),
+        })
+    }
+
+    fn disk_limit(&self) -> Option<u64> {
+        match self.disk_limit_bytes.load(Ordering::Relaxed) {
+            0 => None,
+            value => Some(value),
+        }
+    }
+
+    fn set_disk_limit(&self, limit: Option<u64>) -> Result<()> {
+        if let Some(value) = limit {
+            if value < 1024 * 1024 {
+                bail!("limite de disco deve ser de pelo menos 1 MB");
+            }
+        }
+        if let Some(parent) = self.settings_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        write_json_atomic(
+            &LocalSettings {
+                disk_limit_bytes: limit,
+            },
+            &self.settings_path,
+        )?;
+        self.disk_limit_bytes
+            .store(limit.unwrap_or(0), Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn status(&self) -> LocalStatus {
+        let disk_used_bytes = directory_size(&self.data_directory);
+        let disk_limit_bytes = self.disk_limit();
+        LocalStatus {
+            paused: self.paused.load(Ordering::Relaxed),
+            process_ram_bytes: process_ram_bytes(),
+            disk_used_bytes,
+            disk_free_bytes: disk_free_bytes(&self.data_directory),
+            disk_limit_bytes,
+            disk_over_limit: disk_limit_bytes.is_some_and(|limit| disk_used_bytes > limit),
+            uploaded_bytes: self.uploaded_bytes.load(Ordering::Relaxed),
+            // O nó servidor não baixa arquivos; downloads feitos pela tela
+            // são medidos no navegador. Zero aqui é o valor real deste processo.
+            downloaded_bytes: 0,
+            uptime_secs: self.started_at.elapsed().as_secs(),
+            shared_files: self.packages.lock().map(|items| items.len()).unwrap_or(0),
+        }
+    }
+
+    fn catalog_items(&self) -> Vec<CatalogItem> {
+        let stats = self
+            .stats
+            .lock()
+            .map(|stats| stats.clone())
+            .unwrap_or_default();
+        self.packages
+            .lock()
+            .map(|packages| {
+                packages
+                    .iter()
+                    .map(|package| catalog_item(package, &stats, &self.public_key))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn persist_stats(&self, stats: &LocalStats) {
+        if let Some(parent) = self.stats_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = write_json_atomic(stats, &self.stats_path);
+    }
+
+    /// Registra (ou troca) a avaliação desta identidade para um arquivo.
+    fn rate(&self, content_hash: &str, stars: u8, secret: &str) -> Result<RatingRecord> {
+        if !(1..=5).contains(&stars) {
+            bail!("a nota precisa ser de 1 a 5 estrelas");
+        }
+        if self.package_for_hash(Some(content_hash)).is_none() {
+            bail!("arquivo não encontrado neste computador");
+        }
+        let mut record = RatingRecord {
+            version: "db-rating/1".into(),
+            content_hash: content_hash.to_string(),
+            stars,
+            rater: self.public_key.clone(),
+            node_id: self.node_id.clone(),
+            updated_at: now_secs(),
+            signature: String::new(),
+        };
+        let secret_bytes = decode_hash(secret, "secret")?;
+        record.signature = hex::encode(
+            SigningKey::from_bytes(&secret_bytes)
+                .sign(&rating_payload(&record))
+                .to_bytes(),
+        );
+        verify_rating(&record)?;
+        if let Ok(mut stats) = self.stats.lock() {
+            stats.ratings.retain(|item| {
+                !(item.content_hash == record.content_hash && item.rater == record.rater)
+            });
+            stats.ratings.push(record.clone());
+            self.persist_stats(&stats);
+        }
+        Ok(record)
+    }
+
+    fn record_download(&self, content_hash: &str, served: bool) {
+        if let Ok(mut stats) = self.stats.lock() {
+            let counts = stats.downloads.entry(content_hash.to_string()).or_default();
+            if served {
+                counts.served = counts.served.saturating_add(1);
+            } else {
+                counts.local = counts.local.saturating_add(1);
+            }
+            self.persist_stats(&stats);
+        }
+    }
+
+    /// Conta um download servido quando o mesmo peer já recebeu todos os
+    /// pedaços deste arquivo deste nó. Retomadas e pedaços repetidos não
+    /// contam duas vezes.
+    fn note_chunk_served(&self, content_hash: &str, peer_key: &str, index: usize, total: usize) {
+        if total == 0 || index >= total {
+            return;
+        }
+        let complete = {
+            let Ok(mut tracking) = self.served_tracking.lock() else {
+                return;
+            };
+            if tracking.len() > 256 {
+                tracking.clear();
+            }
+            let entry = tracking
+                .entry((content_hash.to_string(), peer_key.to_string()))
+                .or_default();
+            entry.insert(index);
+            if entry.len() >= total {
+                tracking.remove(&(content_hash.to_string(), peer_key.to_string()));
+                true
+            } else {
+                false
+            }
+        };
+        if complete {
+            self.record_download(content_hash, true);
+        }
+    }
+
+    fn package_for_hash(&self, content_hash: Option<&str>) -> Option<SharedPackage> {
+        let packages = self.packages.lock().ok()?;
+        match content_hash {
+            Some(hash) => packages
+                .iter()
+                .find(|item| item.manifest.content_hash == hash)
+                .cloned(),
+            None => packages.first().cloned(),
+        }
+    }
+
+    fn add_package(&self, package: SharedPackage) -> bool {
+        if let Ok(mut packages) = self.packages.lock() {
+            if packages
+                .iter()
+                .any(|item| item.manifest.content_hash == package.manifest.content_hash)
+            {
+                return false;
+            }
+            packages.push(package);
+            return true;
+        }
+        false
+    }
+}
+
+fn catalog_item(package: &SharedPackage, stats: &LocalStats, my_public_key: &str) -> CatalogItem {
+    let proof = storage_proof(&package.manifest, &package.availability);
+    let availability_percent = if package.manifest.chunks == 0 {
+        100.0
+    } else {
+        (proof.available_chunks as f64 / package.manifest.chunks as f64) * 100.0
+    };
+    let ratings: Vec<&RatingRecord> = stats
+        .ratings
+        .iter()
+        .filter(|record| record.content_hash == package.manifest.content_hash)
+        .collect();
+    let rating_average = if ratings.is_empty() {
+        None
+    } else {
+        Some(
+            ratings
+                .iter()
+                .map(|record| f64::from(record.stars))
+                .sum::<f64>()
+                / ratings.len() as f64,
+        )
+    };
+    let downloads = stats
+        .downloads
+        .get(&package.manifest.content_hash)
+        .copied()
+        .unwrap_or_default();
+    CatalogItem {
+        title: package.manifest.name.clone(),
+        content_hash: package.manifest.content_hash.clone(),
+        merkle_root: package.manifest.merkle_root.clone(),
+        size: package.manifest.size,
+        chunks: package.manifest.chunks,
+        available_chunks: proof.available_chunks,
+        availability_percent,
+        rating_average,
+        rating_count: ratings.len(),
+        my_rating: ratings
+            .iter()
+            .find(|record| record.rater == my_public_key)
+            .map(|record| record.stars),
+        downloads: downloads.local.saturating_add(downloads.served),
+        downloads_local: downloads.local,
+        downloads_served: downloads.served,
+    }
+}
+
+/// Espaço livre no disco onde fica a pasta de dados. None quando o
+/// sistema não informa — a tela avisa honestamente em vez de inventar.
+#[cfg(unix)]
+fn disk_free_bytes(path: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut target = if path.exists() {
+        path.to_path_buf()
+    } else {
+        path.parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."))
+    };
+    if !target.exists() {
+        target = PathBuf::from(".");
+    }
+    let c_path = std::ffi::CString::new(target.as_os_str().as_bytes()).ok()?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) } != 0 {
+        return None;
+    }
+    Some((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
+}
+
+#[cfg(windows)]
+fn disk_free_bytes(path: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetDiskFreeSpaceExW(
+            directory: *const u16,
+            free_for_caller: *mut u64,
+            total: *mut u64,
+            total_free: *mut u64,
+        ) -> i32;
+    }
+    let target = if path.exists() {
+        path.to_path_buf()
+    } else {
+        path.parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."))
+    };
+    let wide: Vec<u16> = target
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut free_for_caller = 0_u64;
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut free_for_caller,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0).then_some(free_for_caller)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn disk_free_bytes(_path: &Path) -> Option<u64> {
+    None
+}
+
+fn directory_size(path: &Path) -> u64 {
+    let mut total = 0_u64;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let Ok(metadata) = fs::symlink_metadata(&current) else {
+            continue;
+        };
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
+        if metadata.is_file() {
+            total = total.saturating_add(metadata.len());
+        } else if metadata.is_dir() {
+            if let Ok(entries) = fs::read_dir(&current) {
+                stack.extend(entries.flatten().map(|entry| entry.path()));
+            }
+        }
+    }
+    total
+}
+
+fn process_ram_bytes() -> Option<u64> {
+    // Linux expõe a RAM residente do processo em /proc. Em outros sistemas
+    // retornamos None e a tela diz honestamente que não conseguiu medir,
+    // em vez de inventar um número.
+    let status = fs::read_to_string("/proc/self/status").ok()?;
+    parse_vmrss_bytes(&status)
+}
+
+fn parse_vmrss_bytes(status: &str) -> Option<u64> {
+    status.lines().find_map(|line| {
+        let value = line
+            .strip_prefix("VmRSS:")?
+            .trim()
+            .strip_suffix("kB")?
+            .trim();
+        value.parse::<u64>().ok().map(|kb| kb.saturating_mul(1024))
+    })
+}
+
+fn local_request_allowed(peer_is_loopback: bool, host: Option<&str>, origin: Option<&str>) -> bool {
+    if !peer_is_loopback {
+        return false;
+    }
+    // Proteção contra DNS rebinding: o Host precisa ser local.
+    let host_ok = host.is_some_and(|host| {
+        let host = host.trim().to_ascii_lowercase();
+        host == "localhost"
+            || host.starts_with("localhost:")
+            || host == "127.0.0.1"
+            || host.starts_with("127.0.0.1:")
+            || host == "[::1]"
+            || host.starts_with("[::1]:")
+    });
+    if !host_ok {
+        return false;
+    }
+    // Um site qualquer aberto no navegador não pode controlar o nó:
+    // só a tela local (arquivo, origem "null") ou origem loopback.
+    match origin {
+        None => true,
+        Some("null") => true,
+        Some(origin) => {
+            let origin = origin.trim().to_ascii_lowercase();
+            origin.starts_with("http://127.0.0.1")
+                || origin.starts_with("http://localhost")
+                || origin.starts_with("http://[::1]")
+        }
+    }
+}
+
+fn sanitize_upload_name(name: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or("arquivo").trim();
+    let cleaned: String = base
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(180)
+        .collect();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        "arquivo".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut output = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            if let Ok(byte) = u8::from_str_radix(&value[index + 1..index + 3], 16) {
+                output.push(byte);
+                index += 3;
+                continue;
+            }
+        }
+        output.push(if bytes[index] == b'+' {
+            b' '
+        } else {
+            bytes[index]
+        });
+        index += 1;
+    }
+    String::from_utf8_lossy(&output).into_owned()
+}
+
+fn query_value<'a>(query: &'a str, key: &str) -> Option<String> {
+    query.split('&').find_map(|pair| {
+        let (name, value) = pair.split_once('=')?;
+        (name == key).then(|| percent_decode(value))
+    })
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -2604,16 +3218,45 @@ fn manifest_from_bytes(name: String, bytes: &[u8]) -> Manifest {
 }
 
 fn make_manifest(input: &Path) -> Result<Manifest> {
-    let bytes =
-        fs::read(input).with_context(|| format!("não foi possível ler {}", input.display()))?;
-    Ok(manifest_from_bytes(
-        input
+    // Em fluxo, pedaço a pedaço: arquivo de 1 TB não precisa caber na RAM.
+    let mut file =
+        File::open(input).with_context(|| format!("não foi possível ler {}", input.display()))?;
+    let mut content_hasher = Sha256::new();
+    let mut chunk_hashes: Vec<[u8; 32]> = Vec::new();
+    let mut size = 0_u64;
+    let mut buffer = vec![0_u8; CHUNK_SIZE];
+    loop {
+        let mut filled = 0;
+        while filled < CHUNK_SIZE {
+            let read = file.read(&mut buffer[filled..])?;
+            if read == 0 {
+                break;
+            }
+            filled += read;
+        }
+        if filled == 0 {
+            break;
+        }
+        content_hasher.update(&buffer[..filled]);
+        chunk_hashes.push(hash(&buffer[..filled]));
+        size += filled as u64;
+        if filled < CHUNK_SIZE {
+            break;
+        }
+    }
+    Ok(Manifest {
+        name: input
             .file_name()
             .and_then(|x| x.to_str())
             .unwrap_or("arquivo")
             .to_string(),
-        &bytes,
-    ))
+        size,
+        chunk_size: CHUNK_SIZE,
+        chunks: chunk_hashes.len(),
+        content_hash: hex_hash(content_hasher.finalize().into()),
+        chunk_hashes: chunk_hashes.iter().copied().map(hex_hash).collect(),
+        merkle_root: hex_hash(merkle_root(chunk_hashes)),
+    })
 }
 
 fn write_json<T: Serialize>(value: &T, path: &Path) -> Result<()> {
@@ -2827,22 +3470,53 @@ fn load_peer_catalog() -> Vec<KnownPeer> {
 }
 
 fn pack(input: &Path, output: &Path) -> Result<()> {
-    let bytes =
-        fs::read(input).with_context(|| format!("não foi possível ler {}", input.display()))?;
-    let manifest = manifest_from_bytes(
-        input
+    // Em fluxo: lê 1 MiB, grava o pedaço, confere e segue. Arquivo de
+    // qualquer tamanho (1 TB inclusive) usa memória constante.
+    let mut file =
+        File::open(input).with_context(|| format!("não foi possível ler {}", input.display()))?;
+    fs::create_dir_all(output)?;
+    let chunks_dir = output.join("chunks");
+    fs::create_dir_all(&chunks_dir)?;
+    let mut content_hasher = Sha256::new();
+    let mut chunk_hashes: Vec<[u8; 32]> = Vec::new();
+    let mut size = 0_u64;
+    let mut buffer = vec![0_u8; CHUNK_SIZE];
+    loop {
+        let mut filled = 0;
+        while filled < CHUNK_SIZE {
+            let read = file.read(&mut buffer[filled..])?;
+            if read == 0 {
+                break;
+            }
+            filled += read;
+        }
+        if filled == 0 {
+            break;
+        }
+        content_hasher.update(&buffer[..filled]);
+        chunk_hashes.push(hash(&buffer[..filled]));
+        fs::write(
+            chunks_dir.join(format!("{:08}.chunk", chunk_hashes.len() - 1)),
+            &buffer[..filled],
+        )?;
+        size += filled as u64;
+        if filled < CHUNK_SIZE {
+            break;
+        }
+    }
+    let manifest = Manifest {
+        name: input
             .file_name()
             .and_then(|x| x.to_str())
             .unwrap_or("arquivo")
             .to_string(),
-        &bytes,
-    );
-    fs::create_dir_all(output)?;
-    let chunks_dir = output.join("chunks");
-    fs::create_dir_all(&chunks_dir)?;
-    for (index, chunk) in bytes.chunks(CHUNK_SIZE).enumerate() {
-        fs::write(chunks_dir.join(format!("{index:08}.chunk")), chunk)?;
-    }
+        size,
+        chunk_size: CHUNK_SIZE,
+        chunks: chunk_hashes.len(),
+        content_hash: hex_hash(content_hasher.finalize().into()),
+        chunk_hashes: chunk_hashes.iter().copied().map(hex_hash).collect(),
+        merkle_root: hex_hash(merkle_root(chunk_hashes)),
+    };
     write_json(&manifest, &output.join("manifest.json"))?;
     write_json(
         &availability_from_manifest(&manifest),
@@ -2897,8 +3571,19 @@ fn verify_file(
             total_size
         );
     }
-    let rebuilt = fs::read(path)?;
-    let content_hash = hex_hash(hash(&rebuilt));
+    let content_hash = {
+        let mut file = File::open(path)?;
+        let mut hasher = Sha256::new();
+        let mut buffer = [0_u8; 64 * 1024];
+        loop {
+            let read = file.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+        }
+        hex_hash(hasher.finalize().into())
+    };
     if content_hash != manifest.content_hash {
         bail!(
             "hash final inválido: esperado {}, recebido {}",
@@ -4338,12 +5023,13 @@ fn contribution_allowed(hours: Option<&[u8]>) -> bool {
 
 fn serve_p2p_connection(
     mut stream: TcpStream,
-    package: &Path,
+    _package: &Path,
     manifest: &Manifest,
     availability: &Availability,
     node_id: &str,
     public_key: &str,
     secret: &str,
+    control: &LocalControl,
 ) -> Result<()> {
     let peer_hello = read_p2p_hello(&mut stream)?;
     validate_p2p_hello(&peer_hello)?;
@@ -4432,17 +5118,33 @@ fn serve_p2p_connection(
             if !begin_p2p_transfer(&mut registry, &session_id)? {
                 bail!("limite de transferências P2P atingido");
             }
-            if request.content_hash != manifest.content_hash
-                || request.chunk_index >= manifest.chunks
-            {
+            if control.paused.load(Ordering::Relaxed) {
+                end_p2p_transfer(&mut registry, &session_id);
+                bail!("compartilhamento pausado neste computador");
+            }
+            let Some(selected) = control.package_for_hash(Some(&request.content_hash)) else {
+                end_p2p_transfer(&mut registry, &session_id);
+                bail!("chunk P2P solicitado não pertence ao manifesto");
+            };
+            if request.chunk_index >= selected.manifest.chunks {
                 end_p2p_transfer(&mut registry, &session_id);
                 bail!("chunk P2P solicitado não pertence ao manifesto");
             }
             let data = fs::read(
-                package
+                selected
+                    .directory
                     .join("chunks")
                     .join(format!("{:08}.chunk", request.chunk_index)),
             )?;
+            control
+                .uploaded_bytes
+                .fetch_add(data.len() as u64, Ordering::Relaxed);
+            control.note_chunk_served(
+                &selected.manifest.content_hash,
+                &format!("p2p:{}", peer_hello.node_id),
+                request.chunk_index,
+                selected.manifest.chunks,
+            );
             let response = sign_p2p_chunk_response(
                 P2pChunkResponse {
                     version: "db-p2p/1".into(),
@@ -4451,7 +5153,7 @@ fn serve_p2p_connection(
                     request_id: request.request_id,
                     content_hash: manifest.content_hash.clone(),
                     chunk_index: request.chunk_index,
-                    chunk_hash: manifest.chunk_hashes[request.chunk_index].clone(),
+                    chunk_hash: selected.manifest.chunk_hashes[request.chunk_index].clone(),
                     data,
                     signature: String::new(),
                 },
@@ -4484,6 +5186,534 @@ fn serve_p2p_connection(
     }
 }
 
+fn local_http_response(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &[u8],
+    origin: Option<&str>,
+) -> Result<()> {
+    let allow_origin = origin.unwrap_or("null");
+    write!(stream, "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: {allow_origin}\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, X-DB-Local-Control\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n", body.len())?;
+    stream.write_all(body)?;
+    Ok(())
+}
+
+fn read_exact_body(
+    stream: &mut TcpStream,
+    initial: &[u8],
+    content_length: usize,
+    maximum: usize,
+) -> Result<Vec<u8>> {
+    if content_length > maximum {
+        bail!("corpo da requisição excede o limite");
+    }
+    let mut body = initial[..initial.len().min(content_length)].to_vec();
+    let mut buffer = [0_u8; 8192];
+    while body.len() < content_length {
+        let wanted = (content_length - body.len()).min(buffer.len());
+        let read = stream.read(&mut buffer[..wanted])?;
+        if read == 0 {
+            bail!("requisição incompleta");
+        }
+        body.extend_from_slice(&buffer[..read]);
+    }
+    Ok(body)
+}
+
+fn upload_space_check(control: &LocalControl, size: u64) -> Option<(String, String)> {
+    // O limite real é o disco: o arquivo guardado ocupa o próprio tamanho
+    // (os pedaços são gravados direto, sem cópia extra).
+    if let Some(limit) = control.disk_limit() {
+        let used = directory_size(&control.data_directory);
+        if used.saturating_add(size) > limit {
+            return Some((
+                "507 Insufficient Storage".into(),
+                "este arquivo não cabe no limite de espaço que você escolheu em “Meu PC”. Aumente o limite ou libere espaço.".into(),
+            ));
+        }
+    }
+    if let Some(free) = disk_free_bytes(&control.data_directory) {
+        // Margem pequena para o manifesto e registros.
+        if size.saturating_add(16 * 1024 * 1024) > free {
+            return Some((
+                "507 Insufficient Storage".into(),
+                format!(
+                    "não cabe neste disco: o arquivo precisa de {} bytes livres e só há {} livres. Libere espaço e tente de novo.",
+                    size, free
+                ),
+            ));
+        }
+    }
+    None
+}
+
+fn local_error(
+    stream: &mut TcpStream,
+    status: &str,
+    message: &str,
+    origin: Option<&str>,
+) -> Result<()> {
+    let body = serde_json::json!({"error": message});
+    local_http_response(
+        stream,
+        status,
+        "application/json",
+        &serde_json::to_vec(&body)?,
+        origin,
+    )
+}
+
+fn local_json(
+    stream: &mut TcpStream,
+    value: serde_json::Value,
+    origin: Option<&str>,
+) -> Result<()> {
+    local_http_response(
+        stream,
+        "200 OK",
+        "application/json",
+        &serde_json::to_vec(&value)?,
+        origin,
+    )
+}
+
+#[derive(Debug, Deserialize)]
+struct UploadBegin {
+    name: String,
+    size: u64,
+}
+
+fn handle_upload_begin(
+    stream: &mut TcpStream,
+    control: &LocalControl,
+    content_length: Option<u64>,
+    initial_body: &[u8],
+    origin: Option<&str>,
+) -> Result<()> {
+    let length = content_length.unwrap_or(0) as usize;
+    let body = read_exact_body(stream, initial_body, length, 16 * 1024)?;
+    let begin: UploadBegin = match serde_json::from_slice(&body) {
+        Ok(value) => value,
+        Err(_) => {
+            return local_error(
+                stream,
+                "400 Bad Request",
+                "pedido de envio inválido",
+                origin,
+            )
+        }
+    };
+    if begin.size == 0 {
+        return local_error(stream, "400 Bad Request", "arquivo vazio", origin);
+    }
+    if let Some((status, message)) = upload_space_check(control, begin.size) {
+        return local_error(stream, &status, &message, origin);
+    }
+    let name = sanitize_upload_name(&begin.name);
+    let mut random = [0_u8; 16];
+    rand::thread_rng().fill_bytes(&mut random);
+    let upload_id = hex::encode(random);
+    let directory = control
+        .data_directory
+        .join("inbox")
+        .join(&upload_id)
+        .join("package");
+    fs::create_dir_all(directory.join("chunks"))?;
+    let session = UploadSession {
+        name,
+        size: begin.size,
+        received: 0,
+        directory,
+        content_hasher: Sha256::new(),
+        chunk_hashes: Vec::new(),
+        pending: Vec::new(),
+    };
+    if let Ok(mut uploads) = control.uploads.lock() {
+        uploads.insert(upload_id.clone(), session);
+    }
+    local_json(
+        stream,
+        serde_json::json!({
+            "ok": true,
+            "upload_id": upload_id,
+            "part_size": UPLOAD_PART_BYTES,
+            "received": 0,
+            "size": begin.size,
+            "disk_free_bytes": disk_free_bytes(&control.data_directory),
+        }),
+        origin,
+    )
+}
+
+fn handle_upload_part(
+    stream: &mut TcpStream,
+    control: &LocalControl,
+    query: &str,
+    content_length: Option<u64>,
+    initial_body: &[u8],
+    origin: Option<&str>,
+) -> Result<()> {
+    let Some(upload_id) = query_value(query, "upload_id") else {
+        return local_error(stream, "400 Bad Request", "envio não identificado", origin);
+    };
+    let offset: u64 = query_value(query, "offset")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(u64::MAX);
+    let Some(length) = content_length else {
+        return local_error(
+            stream,
+            "411 Length Required",
+            "tamanho da parte não informado",
+            origin,
+        );
+    };
+    if length == 0 || length > UPLOAD_PART_BYTES {
+        return local_error(
+            stream,
+            "400 Bad Request",
+            "parte do envio com tamanho inválido",
+            origin,
+        );
+    }
+    // Lê a parte inteira (no máximo UPLOAD_PART_BYTES) antes de aplicar:
+    // se a conexão cair no meio, nada muda e a tela retoma do mesmo ponto.
+    let body = read_exact_body(
+        stream,
+        initial_body,
+        length as usize,
+        UPLOAD_PART_BYTES as usize,
+    )?;
+    let session = control
+        .uploads
+        .lock()
+        .ok()
+        .and_then(|mut uploads| uploads.remove(&upload_id));
+    let Some(mut session) = session else {
+        return local_error(
+            stream,
+            "404 Not Found",
+            "este envio não existe mais; comece de novo",
+            origin,
+        );
+    };
+    if offset != session.received {
+        let received = session.received;
+        if let Ok(mut uploads) = control.uploads.lock() {
+            uploads.insert(upload_id, session);
+        }
+        return local_json(
+            stream,
+            serde_json::json!({"ok": false, "received": received, "error": "continue do ponto indicado"}),
+            origin,
+        );
+    }
+    if session.received.saturating_add(length) > session.size {
+        let _ = fs::remove_dir_all(session.directory.parent().unwrap_or(&session.directory));
+        return local_error(
+            stream,
+            "400 Bad Request",
+            "o arquivo enviado é maior do que o anunciado",
+            origin,
+        );
+    }
+    let applied = (|| -> Result<()> {
+        session.content_hasher.update(&body);
+        session.pending.extend_from_slice(&body);
+        while session.pending.len() >= CHUNK_SIZE {
+            let chunk: Vec<u8> = session.pending.drain(..CHUNK_SIZE).collect();
+            session.chunk_hashes.push(hash(&chunk));
+            fs::write(
+                session
+                    .directory
+                    .join("chunks")
+                    .join(format!("{:08}.chunk", session.chunk_hashes.len() - 1)),
+                &chunk,
+            )?;
+        }
+        session.received += length;
+        Ok(())
+    })();
+    match applied {
+        Ok(()) => {
+            let received = session.received;
+            if let Ok(mut uploads) = control.uploads.lock() {
+                uploads.insert(upload_id, session);
+            }
+            local_json(
+                stream,
+                serde_json::json!({"ok": true, "received": received}),
+                origin,
+            )
+        }
+        Err(error) => {
+            let _ = fs::remove_dir_all(session.directory.parent().unwrap_or(&session.directory));
+            local_error(
+                stream,
+                "500 Internal Server Error",
+                &format!("não consegui guardar uma parte do arquivo: {error}"),
+                origin,
+            )
+        }
+    }
+}
+
+fn handle_upload_finish(
+    stream: &mut TcpStream,
+    control: &LocalControl,
+    query: &str,
+    origin: Option<&str>,
+) -> Result<()> {
+    let Some(upload_id) = query_value(query, "upload_id") else {
+        return local_error(stream, "400 Bad Request", "envio não identificado", origin);
+    };
+    let session = control
+        .uploads
+        .lock()
+        .ok()
+        .and_then(|mut uploads| uploads.remove(&upload_id));
+    let Some(mut session) = session else {
+        return local_error(
+            stream,
+            "404 Not Found",
+            "este envio não existe mais; comece de novo",
+            origin,
+        );
+    };
+    let staging_root = session
+        .directory
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| session.directory.clone());
+    if session.received != session.size {
+        let received = session.received;
+        if let Ok(mut uploads) = control.uploads.lock() {
+            uploads.insert(upload_id, session);
+        }
+        return local_json(
+            stream,
+            serde_json::json!({"ok": false, "received": received, "error": "ainda faltam partes do arquivo"}),
+            origin,
+        );
+    }
+    let result = (|| -> Result<serde_json::Value> {
+        if !session.pending.is_empty() {
+            let chunk = std::mem::take(&mut session.pending);
+            session.chunk_hashes.push(hash(&chunk));
+            fs::write(
+                session
+                    .directory
+                    .join("chunks")
+                    .join(format!("{:08}.chunk", session.chunk_hashes.len() - 1)),
+                &chunk,
+            )?;
+        }
+        let manifest = Manifest {
+            name: session.name.clone(),
+            size: session.size,
+            chunk_size: CHUNK_SIZE,
+            chunks: session.chunk_hashes.len(),
+            content_hash: hex_hash(session.content_hasher.clone().finalize().into()),
+            chunk_hashes: session.chunk_hashes.iter().copied().map(hex_hash).collect(),
+            merkle_root: hex_hash(merkle_root(session.chunk_hashes.clone())),
+        };
+        validate_manifest(&manifest)?;
+        write_json(&manifest, &session.directory.join("manifest.json"))?;
+        write_json(
+            &availability_from_manifest(&manifest),
+            &session.directory.join("availability.json"),
+        )?;
+        let library = control.data_directory.join("library");
+        fs::create_dir_all(&library)?;
+        let final_package = library.join(&manifest.content_hash);
+        let already_existed = final_package.exists();
+        if already_existed {
+            fs::remove_dir_all(&session.directory)?;
+        } else {
+            fs::rename(&session.directory, &final_package)?;
+        }
+        let availability = load_or_create_availability(&final_package, &manifest)
+            .unwrap_or_else(|_| availability_from_manifest(&manifest));
+        control.add_package(SharedPackage {
+            directory: final_package,
+            manifest: manifest.clone(),
+            availability,
+        });
+        Ok(serde_json::json!({
+            "ok": true,
+            "title": manifest.name,
+            "size": manifest.size,
+            "content_hash": manifest.content_hash,
+            "already_existed": already_existed,
+            "paused": control.paused.load(Ordering::Relaxed)
+        }))
+    })();
+    let _ = fs::remove_dir_all(&staging_root);
+    match result {
+        Ok(value) => local_json(stream, value, origin),
+        Err(error) => local_error(
+            stream,
+            "500 Internal Server Error",
+            &error.to_string(),
+            origin,
+        ),
+    }
+}
+
+fn handle_upload_cancel(
+    stream: &mut TcpStream,
+    control: &LocalControl,
+    query: &str,
+    origin: Option<&str>,
+) -> Result<()> {
+    let Some(upload_id) = query_value(query, "upload_id") else {
+        return local_error(stream, "400 Bad Request", "envio não identificado", origin);
+    };
+    let session = control
+        .uploads
+        .lock()
+        .ok()
+        .and_then(|mut uploads| uploads.remove(&upload_id));
+    if let Some(session) = session {
+        let root = session
+            .directory
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or(session.directory);
+        let _ = fs::remove_dir_all(root);
+    }
+    local_json(
+        stream,
+        serde_json::json!({"ok": true, "cancelled": true}),
+        origin,
+    )
+}
+
+fn handle_upload_status(
+    stream: &mut TcpStream,
+    control: &LocalControl,
+    query: &str,
+    origin: Option<&str>,
+) -> Result<()> {
+    let Some(upload_id) = query_value(query, "upload_id") else {
+        return local_error(stream, "400 Bad Request", "envio não identificado", origin);
+    };
+    let found = control.uploads.lock().ok().and_then(|uploads| {
+        uploads
+            .get(&upload_id)
+            .map(|session| (session.received, session.size))
+    });
+    match found {
+        Some((received, size)) => local_json(
+            stream,
+            serde_json::json!({"ok": true, "received": received, "size": size, "part_size": UPLOAD_PART_BYTES}),
+            origin,
+        ),
+        None => local_error(
+            stream,
+            "404 Not Found",
+            "este envio não existe mais; comece de novo",
+            origin,
+        ),
+    }
+}
+
+/// Envio antigo em uma requisição só (compatibilidade). Também sem teto
+/// de tamanho: grava em fluxo e o preparo é em fluxo, mas ocupa o dobro
+/// de disco durante o processo — a tela usa o envio em partes.
+fn handle_local_upload(
+    stream: &mut TcpStream,
+    control: &LocalControl,
+    query: &str,
+    content_length: Option<u64>,
+    initial_body: &[u8],
+    origin: Option<&str>,
+) -> Result<()> {
+    let Some(content_length) = content_length else {
+        return local_error(
+            stream,
+            "411 Length Required",
+            "tamanho do arquivo não informado",
+            origin,
+        );
+    };
+    if content_length == 0 {
+        return local_error(stream, "400 Bad Request", "arquivo vazio", origin);
+    }
+    if let Some((status, message)) = upload_space_check(control, content_length.saturating_mul(2)) {
+        return local_error(stream, &status, &message, origin);
+    }
+    let name =
+        sanitize_upload_name(&query_value(query, "name").unwrap_or_else(|| "arquivo".into()));
+    let unique = format!(
+        "{}-{}",
+        std::process::id(),
+        REQUEST_COUNTER.fetch_add(1, Ordering::Relaxed)
+    );
+    let inbox = control.data_directory.join("inbox").join(&unique);
+    fs::create_dir_all(&inbox)?;
+    let input = inbox.join(&name);
+    let result = (|| -> Result<serde_json::Value> {
+        {
+            let mut file = File::create(&input)?;
+            let mut remaining = content_length;
+            let first = &initial_body[..initial_body.len().min(remaining as usize)];
+            file.write_all(first)?;
+            remaining -= first.len() as u64;
+            let mut buffer = [0_u8; 64 * 1024];
+            while remaining > 0 {
+                let wanted = remaining.min(buffer.len() as u64) as usize;
+                let read = stream.read(&mut buffer[..wanted])?;
+                if read == 0 {
+                    bail!("envio interrompido");
+                }
+                file.write_all(&buffer[..read])?;
+                remaining -= read as u64;
+            }
+            file.flush()?;
+        }
+        let library = control.data_directory.join("library");
+        fs::create_dir_all(&library)?;
+        let temporary_package = library.join(format!(".tmp-{unique}"));
+        pack(&input, &temporary_package)?;
+        let manifest: Manifest =
+            serde_json::from_slice(&fs::read(temporary_package.join("manifest.json"))?)?;
+        validate_manifest(&manifest)?;
+        let final_package = library.join(&manifest.content_hash);
+        let already_existed = final_package.exists();
+        if already_existed {
+            fs::remove_dir_all(&temporary_package)?;
+        } else {
+            fs::rename(&temporary_package, &final_package)?;
+        }
+        let availability = load_or_create_availability(&final_package, &manifest)
+            .unwrap_or_else(|_| availability_from_manifest(&manifest));
+        control.add_package(SharedPackage {
+            directory: final_package,
+            manifest: manifest.clone(),
+            availability,
+        });
+        Ok(serde_json::json!({
+            "ok": true,
+            "title": manifest.name,
+            "size": manifest.size,
+            "content_hash": manifest.content_hash,
+            "already_existed": already_existed,
+            "paused": control.paused.load(Ordering::Relaxed)
+        }))
+    })();
+    let _ = fs::remove_dir_all(&inbox);
+    match result {
+        Ok(value) => local_json(stream, value, origin),
+        Err(error) => local_error(
+            stream,
+            "500 Internal Server Error",
+            &error.to_string(),
+            origin,
+        ),
+    }
+}
+
 fn serve_connection(
     mut stream: TcpStream,
     package: &Path,
@@ -4497,9 +5727,14 @@ fn serve_connection(
     max_upload_bytes_per_sec: Option<u64>,
     allowed_hours_utc: Option<&[u8]>,
     contribution_enabled: bool,
+    control: &LocalControl,
 ) -> Result<()> {
     stream.set_read_timeout(Some(std::time::Duration::from_secs(NETWORK_TIMEOUT_SECS)))?;
     stream.set_write_timeout(Some(std::time::Duration::from_secs(NETWORK_TIMEOUT_SECS)))?;
+    let peer_is_loopback = stream
+        .peer_addr()
+        .map(|address| address.ip().is_loopback())
+        .unwrap_or(false);
     let mut probe = [0u8; 4];
     let available = stream.peek(&mut probe)?;
     let looks_like_http = available >= 4
@@ -4511,6 +5746,9 @@ fn serve_connection(
             || probe == *b"PATC"
             || probe == *b"DELE");
     if available >= 4 && !looks_like_http {
+        if control.paused.load(Ordering::Relaxed) {
+            bail!("compartilhamento pausado neste computador");
+        }
         return serve_p2p_connection(
             stream,
             package,
@@ -4519,27 +5757,217 @@ fn serve_connection(
             node_id,
             public_key,
             secret,
+            control,
         );
     }
-    let mut request = [0u8; 4096];
-    let n = stream.read(&mut request)?;
-    let line = String::from_utf8_lossy(&request[..n]);
-    let method = line
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().next())
-        .unwrap_or("");
-    let raw_path = line
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .unwrap_or("");
-    let path = raw_path.split('?').next().unwrap_or(raw_path);
-    let request_id = line
-        .lines()
-        .find_map(|header| header.strip_prefix("X-DB-Request-ID: "))
-        .unwrap_or("0")
-        .trim();
+    // Lê só os cabeçalhos primeiro; o corpo (upload) é tratado em fluxo.
+    let mut raw = Vec::new();
+    let mut buffer = [0_u8; 4096];
+    let header_end = loop {
+        if let Some(position) = raw.windows(4).position(|window| window == b"\r\n\r\n") {
+            break position + 4;
+        }
+        if raw.len() > 16 * 1024 {
+            bail!("cabeçalhos HTTP grandes demais");
+        }
+        let read = stream.read(&mut buffer)?;
+        if read == 0 {
+            bail!("requisição vazia");
+        }
+        raw.extend_from_slice(&buffer[..read]);
+    };
+    let header_text = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+    let initial_body = raw[header_end..].to_vec();
+    let mut lines = header_text.lines();
+    let request_line = lines.next().unwrap_or("");
+    let method = request_line.split_whitespace().next().unwrap_or("");
+    let raw_path = request_line.split_whitespace().nth(1).unwrap_or("");
+    let (path, query) = match raw_path.split_once('?') {
+        Some((path, query)) => (path, query),
+        None => (raw_path, ""),
+    };
+    let headers: Vec<(String, String)> = lines
+        .filter_map(|line| line.split_once(':'))
+        .map(|(name, value)| (name.trim().to_ascii_lowercase(), value.trim().to_string()))
+        .collect();
+    let header = |name: &str| {
+        headers
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    };
+    let request_id = header("x-db-request-id").unwrap_or("0");
+    let content_length = header("content-length").and_then(|value| value.parse::<u64>().ok());
+
+    // Tela embutida: abrir http://127.0.0.1:7000/ mostra a loja.
+    if method == "GET" && (path == "/" || path == "/index.html") {
+        if !peer_is_loopback {
+            return http_response(
+                &mut stream,
+                "403 Forbidden",
+                "text/plain",
+                b"interface disponivel apenas neste computador",
+                node_id,
+                request_id,
+                path,
+                secret,
+                public_key,
+                None,
+            );
+        }
+        return local_http_response(
+            &mut stream,
+            "200 OK",
+            "text/html; charset=utf-8",
+            include_str!("../ui/index.html").as_bytes(),
+            header("origin"),
+        );
+    }
+
+    // Controle local: nunca faz parte da API pública somente leitura.
+    if path.starts_with("/local/v1/") {
+        let origin = header("origin");
+        if !local_request_allowed(peer_is_loopback, header("host"), origin) {
+            return local_http_response(
+                &mut stream,
+                "403 Forbidden",
+                "application/json",
+                br#"{"error":"controle disponivel apenas neste computador"}"#,
+                None,
+            );
+        }
+        if method == "OPTIONS" {
+            return local_http_response(&mut stream, "204 No Content", "text/plain", b"", origin);
+        }
+        return match (method, path) {
+            ("GET", "/local/v1/status") => {
+                let body = serde_json::to_vec(&control.status())?;
+                local_http_response(&mut stream, "200 OK", "application/json", &body, origin)
+            }
+            ("POST", "/local/v1/pause") => {
+                control.paused.store(true, Ordering::Relaxed);
+                let body = serde_json::to_vec(&control.status())?;
+                local_http_response(&mut stream, "200 OK", "application/json", &body, origin)
+            }
+            ("POST", "/local/v1/resume") => {
+                control.paused.store(false, Ordering::Relaxed);
+                let body = serde_json::to_vec(&control.status())?;
+                local_http_response(&mut stream, "200 OK", "application/json", &body, origin)
+            }
+            ("POST", "/local/v1/settings") => {
+                let length = content_length.unwrap_or(0) as usize;
+                let body = read_exact_body(&mut stream, &initial_body, length, 16 * 1024)?;
+                let settings: LocalSettings = serde_json::from_slice(&body)?;
+                match control.set_disk_limit(settings.disk_limit_bytes) {
+                    Ok(()) => {
+                        let body = serde_json::to_vec(&control.status())?;
+                        local_http_response(
+                            &mut stream,
+                            "200 OK",
+                            "application/json",
+                            &body,
+                            origin,
+                        )
+                    }
+                    Err(error) => {
+                        let body = serde_json::json!({"error": error.to_string()});
+                        local_http_response(
+                            &mut stream,
+                            "400 Bad Request",
+                            "application/json",
+                            &serde_json::to_vec(&body)?,
+                            origin,
+                        )
+                    }
+                }
+            }
+            ("POST", "/local/v1/upload") => handle_local_upload(
+                &mut stream,
+                control,
+                query,
+                content_length,
+                &initial_body,
+                origin,
+            ),
+            ("POST", "/local/v1/upload/begin") => {
+                handle_upload_begin(&mut stream, control, content_length, &initial_body, origin)
+            }
+            ("POST", "/local/v1/upload/part") => handle_upload_part(
+                &mut stream,
+                control,
+                query,
+                content_length,
+                &initial_body,
+                origin,
+            ),
+            ("POST", "/local/v1/upload/finish") => {
+                handle_upload_finish(&mut stream, control, query, origin)
+            }
+            ("POST", "/local/v1/upload/cancel") => {
+                handle_upload_cancel(&mut stream, control, query, origin)
+            }
+            ("GET", "/local/v1/upload/status") => {
+                handle_upload_status(&mut stream, control, query, origin)
+            }
+            ("POST", "/local/v1/rate") => {
+                let length = content_length.unwrap_or(0) as usize;
+                let body = read_exact_body(&mut stream, &initial_body, length, 16 * 1024)?;
+                #[derive(Deserialize)]
+                struct RateRequest {
+                    content_hash: String,
+                    stars: u8,
+                }
+                match serde_json::from_slice::<RateRequest>(&body) {
+                    Ok(request) => match control.rate(&request.content_hash, request.stars, secret)
+                    {
+                        Ok(record) => local_json(
+                            &mut stream,
+                            serde_json::json!({"ok": true, "stars": record.stars, "content_hash": record.content_hash}),
+                            origin,
+                        ),
+                        Err(error) => {
+                            local_error(&mut stream, "400 Bad Request", &error.to_string(), origin)
+                        }
+                    },
+                    Err(_) => {
+                        local_error(&mut stream, "400 Bad Request", "avaliação inválida", origin)
+                    }
+                }
+            }
+            ("POST", "/local/v1/download-complete") => {
+                let length = content_length.unwrap_or(0) as usize;
+                let body = read_exact_body(&mut stream, &initial_body, length, 16 * 1024)?;
+                #[derive(Deserialize)]
+                struct DownloadComplete {
+                    content_hash: String,
+                }
+                match serde_json::from_slice::<DownloadComplete>(&body) {
+                    Ok(request)
+                        if control
+                            .package_for_hash(Some(&request.content_hash))
+                            .is_some() =>
+                    {
+                        control.record_download(&request.content_hash, false);
+                        local_json(&mut stream, serde_json::json!({"ok": true}), origin)
+                    }
+                    _ => local_error(
+                        &mut stream,
+                        "400 Bad Request",
+                        "arquivo não encontrado",
+                        origin,
+                    ),
+                }
+            }
+            _ => local_http_response(
+                &mut stream,
+                "404 Not Found",
+                "application/json",
+                br#"{"error":"rota local nao encontrada"}"#,
+                origin,
+            ),
+        };
+    }
+
     if method == "OPTIONS" && path.starts_with("/api/v1/") {
         http_response(
             &mut stream,
@@ -4582,9 +6010,8 @@ fn serve_connection(
         _ => None,
     };
     let route_path = api_path.unwrap_or(path);
-    let body = if path == "/health" {
-        b"ok".to_vec()
-    } else if route_path == "/health" {
+    let requested_hash = query_value(query, "content_hash");
+    let body = if route_path == "/health" {
         b"ok".to_vec()
     } else if route_path == "/handshake" {
         serde_json::to_vec(&Handshake {
@@ -4593,26 +6020,28 @@ fn serve_connection(
             public_key: public_key.to_string(),
         })?
     } else if route_path == "/catalog" {
-        let proof = storage_proof(manifest, availability);
-        let availability_percent = if manifest.chunks == 0 {
-            0.0
-        } else {
-            (proof.available_chunks as f64 / manifest.chunks as f64) * 100.0
-        };
         serde_json::to_vec(&CatalogResponse {
             scope: "connected-node".to_string(),
-            items: vec![CatalogItem {
-                title: manifest.name.clone(),
-                content_hash: manifest.content_hash.clone(),
-                merkle_root: manifest.merkle_root.clone(),
-                size: manifest.size,
-                chunks: manifest.chunks,
-                available_chunks: proof.available_chunks,
-                availability_percent,
-            }],
+            items: control.catalog_items(),
         })?
     } else if route_path == "/manifest" {
-        fs::read(package.join("manifest.json"))?
+        match control.package_for_hash(requested_hash.as_deref()) {
+            Some(selected) => serde_json::to_vec(&selected.manifest)?,
+            None => {
+                return http_response(
+                    &mut stream,
+                    "404 Not Found",
+                    "text/plain",
+                    b"arquivo nao encontrado",
+                    node_id,
+                    request_id,
+                    path,
+                    secret,
+                    public_key,
+                    max_upload_bytes_per_sec,
+                );
+            }
+        }
     } else if route_path == "/status" {
         let proof = storage_proof(manifest, availability);
         serde_json::to_vec(&PackageStatus {
@@ -4649,8 +6078,22 @@ fn serve_connection(
         .or_else(|| route_path.strip_prefix("/chunk/"))
         .and_then(|x| x.parse::<usize>().ok())
     {
+        if control.paused.load(Ordering::Relaxed) {
+            return http_response(
+                &mut stream,
+                "503 Service Unavailable",
+                "text/plain",
+                b"compartilhamento pausado neste computador",
+                node_id,
+                request_id,
+                path,
+                secret,
+                public_key,
+                max_upload_bytes_per_sec,
+            );
+        }
         if !contribution_enabled || !contribution_allowed(allowed_hours_utc) {
-            http_response(
+            return http_response(
                 &mut stream,
                 "503 Service Unavailable",
                 "text/plain",
@@ -4661,12 +6104,24 @@ fn serve_connection(
                 secret,
                 public_key,
                 max_upload_bytes_per_sec,
-            )?;
-            return Ok(());
+            );
         }
-        metrics.chunks_served.fetch_add(1, Ordering::Relaxed);
-        if index >= manifest.chunks {
-            http_response(
+        let Some(selected) = control.package_for_hash(requested_hash.as_deref()) else {
+            return http_response(
+                &mut stream,
+                "404 Not Found",
+                "text/plain",
+                b"arquivo nao encontrado",
+                node_id,
+                request_id,
+                path,
+                secret,
+                public_key,
+                max_upload_bytes_per_sec,
+            );
+        };
+        if index >= selected.manifest.chunks {
+            return http_response(
                 &mut stream,
                 "404 Not Found",
                 "text/plain",
@@ -4677,12 +6132,31 @@ fn serve_connection(
                 secret,
                 public_key,
                 max_upload_bytes_per_sec,
-            )?;
-            return Ok(());
+            );
         }
-        fs::read(package.join("chunks").join(format!("{index:08}.chunk")))?
+        metrics.chunks_served.fetch_add(1, Ordering::Relaxed);
+        if !peer_is_loopback {
+            if let Ok(peer) = stream.peer_addr() {
+                control.note_chunk_served(
+                    &selected.manifest.content_hash,
+                    &format!("http:{}", peer.ip()),
+                    index,
+                    selected.manifest.chunks,
+                );
+            }
+        }
+        let data = fs::read(
+            selected
+                .directory
+                .join("chunks")
+                .join(format!("{index:08}.chunk")),
+        )?;
+        control
+            .uploaded_bytes
+            .fetch_add(data.len() as u64, Ordering::Relaxed);
+        data
     } else {
-        http_response(
+        return http_response(
             &mut stream,
             "404 Not Found",
             "text/plain",
@@ -4693,8 +6167,7 @@ fn serve_connection(
             secret,
             public_key,
             max_upload_bytes_per_sec,
-        )?;
-        return Ok(());
+        );
     };
     if (path.starts_with("/chunk/") || path.starts_with("/api/v1/chunks/")) && delay_ms > 0 {
         thread::sleep(std::time::Duration::from_millis(delay_ms));
@@ -4774,10 +6247,19 @@ fn serve(
         connections_rejected: AtomicUsize::new(0),
         chunks_served: AtomicUsize::new(0),
     });
+    let control = LocalControl::new(
+        package,
+        manifest.clone(),
+        availability.clone(),
+        max_storage_bytes,
+        &node_id,
+        &public_key,
+    );
     let advertised = bind.to_string();
     let discovery_node_id = node_id.clone();
     let discovery_public_key = public_key.clone();
     let discovery_secret = secret.clone();
+    let discovery_control = Arc::clone(&control);
     thread::spawn(move || {
         let socket_result = (|| -> Result<UdpSocket> {
             let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
@@ -4807,7 +6289,9 @@ fn serve(
             let mut buffer = [0u8; 256];
             loop {
                 if let Ok((size, source)) = socket.recv_from(&mut buffer) {
-                    if &buffer[..size] == b"DBFASE0 DISCOVER" {
+                    if &buffer[..size] == b"DBFASE0 DISCOVER"
+                        && !discovery_control.paused.load(Ordering::Relaxed)
+                    {
                         let _ = socket.send_to(&message, source);
                     }
                 }
@@ -4852,6 +6336,7 @@ fn serve(
                 let secret = secret.clone();
                 let active_connections = Arc::clone(&active_connections);
                 let allowed_hours_utc = allowed_hours_utc.clone();
+                let control = Arc::clone(&control);
                 thread::spawn(move || {
                     let _ = serve_connection(
                         stream,
@@ -4866,6 +6351,7 @@ fn serve(
                         max_upload_bytes_per_sec,
                         allowed_hours_utc.as_deref(),
                         contribution_enabled,
+                        &control,
                     );
                     active_connections.fetch_sub(1, Ordering::Relaxed);
                 });
@@ -8479,6 +9965,199 @@ mod tests {
         assert_ne!(identity_b_value.public_key, registry.authority_public_key);
 
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn local_control_only_accepts_loopback_requests() {
+        assert!(local_request_allowed(
+            true,
+            Some("127.0.0.1:7000"),
+            Some("null")
+        ));
+        assert!(local_request_allowed(true, Some("localhost:7000"), None));
+        assert!(local_request_allowed(
+            true,
+            Some("127.0.0.1:7000"),
+            Some("http://127.0.0.1:7000")
+        ));
+        assert!(!local_request_allowed(false, Some("127.0.0.1:7000"), None));
+        assert!(!local_request_allowed(true, Some("evil.example"), None));
+        assert!(!local_request_allowed(
+            true,
+            Some("127.0.0.1:7000"),
+            Some("https://evil.example")
+        ));
+    }
+
+    #[test]
+    fn local_status_measures_disk_and_persists_limit() {
+        let root = std::env::temp_dir().join(format!(
+            "db-local-control-test-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let package = root.join("data").join("package");
+        fs::create_dir_all(package.join("chunks")).unwrap();
+        fs::write(
+            package.join("chunks").join("00000000.chunk"),
+            vec![7_u8; 2048],
+        )
+        .unwrap();
+        let manifest = manifest_from_bytes("arquivo.bin".into(), &[7_u8; 2048]);
+        let availability = availability_from_manifest(&manifest);
+        let control = LocalControl::new(
+            &package,
+            manifest,
+            availability,
+            None,
+            "node-teste",
+            &"11".repeat(32),
+        );
+        let status = control.status();
+        assert!(status.disk_used_bytes >= 2048);
+        assert_eq!(status.shared_files, 1);
+        assert!(!status.paused);
+        control.set_disk_limit(Some(10 * 1024 * 1024)).unwrap();
+        assert_eq!(control.status().disk_limit_bytes, Some(10 * 1024 * 1024));
+        let saved: LocalSettings =
+            serde_json::from_slice(&fs::read(root.join("data").join(LOCAL_SETTINGS_FILE)).unwrap())
+                .unwrap();
+        assert_eq!(saved.disk_limit_bytes, Some(10 * 1024 * 1024));
+        assert!(control.set_disk_limit(Some(10)).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn ratings_are_signed_replaceable_and_averaged() {
+        let root = std::env::temp_dir().join(format!(
+            "db-rating-test-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let package = root.join("data").join("package");
+        fs::create_dir_all(package.join("chunks")).unwrap();
+        let manifest = manifest_from_bytes("filme.mp4".into(), b"conteudo do filme");
+        let availability = availability_from_manifest(&manifest);
+        let identity = load_identity(&root.join("identity.json")).unwrap();
+        let control = LocalControl::new(
+            &package,
+            manifest.clone(),
+            availability,
+            None,
+            &identity.node_id,
+            &identity.public_key,
+        );
+        control
+            .rate(&manifest.content_hash, 5, &identity.secret)
+            .unwrap();
+        let item = &control.catalog_items()[0];
+        assert_eq!(item.rating_average, Some(5.0));
+        assert_eq!(item.rating_count, 1);
+        assert_eq!(item.my_rating, Some(5));
+        // Avaliar de novo troca a nota, não soma outra avaliação.
+        control
+            .rate(&manifest.content_hash, 3, &identity.secret)
+            .unwrap();
+        let item = &control.catalog_items()[0];
+        assert_eq!(item.rating_average, Some(3.0));
+        assert_eq!(item.rating_count, 1);
+        assert_eq!(item.my_rating, Some(3));
+        // Nota fora de 1..=5 e arquivo desconhecido são recusados.
+        assert!(control
+            .rate(&manifest.content_hash, 6, &identity.secret)
+            .is_err());
+        assert!(control.rate(&"00".repeat(32), 4, &identity.secret).is_err());
+        // Assinatura adulterada é rejeitada na verificação e na leitura.
+        let mut forged = control.stats.lock().unwrap().ratings[0].clone();
+        forged.stars = 5;
+        assert!(verify_rating(&forged).is_err());
+        // Persistiu e recarrega válido; forjado gravado é descartado.
+        let stats_path = root.join("data").join(LOCAL_STATS_FILE);
+        let mut saved: LocalStats =
+            serde_json::from_slice(&fs::read(&stats_path).unwrap()).unwrap();
+        assert_eq!(saved.ratings.len(), 1);
+        saved.ratings.push(forged);
+        write_json_atomic(&saved, &stats_path).unwrap();
+        let reloaded = LocalControl::new(
+            &package,
+            manifest.clone(),
+            availability_from_manifest(&manifest),
+            None,
+            &identity.node_id,
+            &identity.public_key,
+        );
+        assert_eq!(reloaded.catalog_items()[0].rating_count, 1);
+        assert_eq!(reloaded.catalog_items()[0].rating_average, Some(3.0));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn download_counts_local_and_fully_served_only() {
+        let root = std::env::temp_dir().join(format!(
+            "db-download-count-test-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let package = root.join("data").join("package");
+        fs::create_dir_all(package.join("chunks")).unwrap();
+        let manifest = manifest_from_bytes("jogo.zip".into(), &vec![9_u8; CHUNK_SIZE + 10]);
+        assert_eq!(manifest.chunks, 2);
+        let control = LocalControl::new(
+            &package,
+            manifest.clone(),
+            availability_from_manifest(&manifest),
+            None,
+            "node-teste",
+            &"22".repeat(32),
+        );
+        control.record_download(&manifest.content_hash, false);
+        // Peer que só pegou metade não conta; repetido também não.
+        control.note_chunk_served(&manifest.content_hash, "p2p:a", 0, 2);
+        control.note_chunk_served(&manifest.content_hash, "p2p:a", 0, 2);
+        assert_eq!(control.catalog_items()[0].downloads_served, 0);
+        control.note_chunk_served(&manifest.content_hash, "p2p:a", 1, 2);
+        let item = &control.catalog_items()[0];
+        assert_eq!(item.downloads_local, 1);
+        assert_eq!(item.downloads_served, 1);
+        assert_eq!(item.downloads, 2);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn pack_streams_and_matches_in_memory_manifest() {
+        let root = std::env::temp_dir().join(format!(
+            "db-pack-stream-test-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let data: Vec<u8> = (0..(CHUNK_SIZE * 2 + 12345))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let input = root.join("grande.bin");
+        fs::write(&input, &data).unwrap();
+        let output = root.join("package");
+        pack(&input, &output).unwrap();
+        let packed: Manifest =
+            serde_json::from_slice(&fs::read(output.join("manifest.json")).unwrap()).unwrap();
+        let expected = manifest_from_bytes("grande.bin".into(), &data);
+        assert_eq!(packed, expected);
+        assert_eq!(make_manifest(&input).unwrap(), expected);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn vmrss_and_upload_name_parsing_are_safe() {
+        assert_eq!(
+            parse_vmrss_bytes("Name:\tdb\nVmRSS:\t  2048 kB\n"),
+            Some(2048 * 1024)
+        );
+        assert_eq!(
+            sanitize_upload_name("../../foto da familia.jpg"),
+            "foto da familia.jpg"
+        );
+        assert_eq!(sanitize_upload_name(".."), "arquivo");
+        assert_eq!(percent_decode("meu%20arquivo%2Ezip"), "meu arquivo.zip");
     }
 
     #[test]

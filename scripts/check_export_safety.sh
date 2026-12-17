@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 ROOT="${1:-.}"
-forbidden='node-identity.json|accounts.json|peers.json|peer-quarantine.json|\.pem$|\.key$|\.secret$'
+forbidden='node-identity.json|accounts.json|peers.json|peer-quarantine.json|local-settings.json|local-stats.json|\.pem$|\.key$|\.secret$|\.vault$'
 found=()
 while IFS= read -r -d '' file; do
   rel="${file#"$ROOT"/}"
   case "$rel" in
     target/*|.git/*) continue ;;
+    data/*|*/data/*) found+=("$rel"); continue ;;
   esac
   if [[ "$(basename "$file")" =~ ^($forbidden) ]]; then
     found+=("$rel")

@@ -1,37 +1,433 @@
 <!doctype html>
 <html lang="pt-BR">
 <head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>DB Universal — Catálogo</title>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DB Universal — sua biblioteca</title>
 <style>
-:root{--bg:#080d18;--panel:#111a2b;--panel2:#17243a;--line:#253653;--text:#edf4ff;--muted:#91a4c0;--cyan:#5ee7d1;--blue:#78a9ff;--amber:#ffc46b;--green:#70e09b;--red:#ff7f8f}
-*{box-sizing:border-box}body{margin:0;background:radial-gradient(circle at 72% -8%,#21466b 0,#0b1221 38%,var(--bg) 70%);color:var(--text);font:14px system-ui,-apple-system,Segoe UI,sans-serif}button,input,select{font:inherit;color:var(--text);background:#0d1728;border:1px solid var(--line);border-radius:9px;padding:10px 12px}button{cursor:pointer;background:#173756}button:hover{border-color:var(--cyan)}
-header{padding:22px 5vw 18px;border-bottom:1px solid #ffffff12;display:flex;justify-content:space-between;align-items:center;gap:22px}.brand{display:flex;align-items:center;gap:12px}.brand img{width:42px;height:42px}.eyebrow{font-size:11px;font-weight:800;letter-spacing:.16em;text-transform:uppercase;color:var(--cyan)}h1,h2,h3,p{margin-top:0}h1{font-size:27px;letter-spacing:-.04em;margin-bottom:3px}p{color:var(--muted);line-height:1.5}.toolbar{display:flex;gap:8px;flex-wrap:wrap}.toolbar input{min-width:260px}
-main{max-width:1440px;margin:auto;padding:26px 5vw 60px}.hero{display:grid;grid-template-columns:1.4fr .6fr;gap:16px;margin-bottom:22px}.hero-copy,.hero-stat,.card{border:1px solid var(--line);border-radius:16px;background:color-mix(in srgb,var(--panel) 94%,transparent);box-shadow:0 14px 44px #0003}.hero-copy{padding:28px;background:linear-gradient(120deg,#142a45,#111a2b 70%)}.hero-copy h2{font-size:34px;letter-spacing:-.05em;margin-bottom:10px}.hero-copy .accent{color:var(--cyan)}.hero-stat{padding:23px;display:flex;flex-direction:column;justify-content:center}.stat-number{font-size:34px;font-weight:800;color:var(--cyan)}.tabs{display:flex;gap:9px;margin-bottom:16px}.tab{background:transparent}.tab.active{background:#1c5061;border-color:var(--cyan)}.catalog-toolbar{display:flex;justify-content:space-between;gap:12px;align-items:center;margin-bottom:15px}.catalog-toolbar input{min-width:280px;flex:1}.catalog-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:15px}.game-card{overflow:hidden;border:1px solid var(--line);border-radius:16px;background:linear-gradient(155deg,#15253b,#0f1828);min-height:300px;display:flex;flex-direction:column}.cover{height:126px;background:radial-gradient(circle at 30% 30%,#65e1cf,#214b68 35%,#121a31 75%);display:flex;align-items:end;padding:16px;position:relative}.cover:after{content:'DB';position:absolute;right:18px;top:11px;font-size:56px;font-weight:900;color:#ffffff22}.cover h3{margin:0;max-width:82%;font-size:20px;z-index:1}.game-body{padding:15px;display:flex;flex-direction:column;gap:11px;flex:1}.meta{display:flex;gap:7px;flex-wrap:wrap}.pill{display:inline-flex;align-items:center;border-radius:99px;padding:4px 9px;font-size:11px;background:#1a3b55;color:var(--cyan)}.pill.green{color:var(--green);background:#153a34}.pill.warn{color:var(--amber);background:#49381e}.game-body .spacer{flex:1}.game-actions{display:flex;gap:8px}.game-actions button{flex:1}.empty{padding:45px 20px;text-align:center;border:1px dashed var(--line);border-radius:14px;color:var(--muted);grid-column:1/-1}.notice{border-left:3px solid var(--cyan);padding:11px 14px;background:#5ee7d10b;margin-bottom:18px;color:var(--muted)}.notice.ok{color:var(--green)}.notice.bad{color:var(--red)}
-.admin{margin-top:30px}.admin details{border:1px solid var(--line);border-radius:15px;background:#0d1626}.admin summary{cursor:pointer;padding:17px;font-weight:700;color:var(--cyan)}.admin-content{padding:0 17px 17px}.admin-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}.card{padding:17px}.rows{display:grid;gap:9px}.row{display:flex;justify-content:space-between;align-items:center;gap:12px;border-top:1px solid #ffffff10;padding-top:9px}.row strong{overflow-wrap:anywhere;text-align:right}.form{display:grid;gap:9px}.form-line{display:flex;gap:8px;flex-wrap:wrap}.form-line>*{flex:1;min-width:145px}.command{font:12px ui-monospace,monospace;white-space:pre-wrap;color:var(--cyan);background:#07101d;border:1px solid var(--line);border-radius:8px;padding:10px;overflow:auto}.label{font-size:12px;color:var(--muted)}.metric{font-size:26px;font-weight:800;margin:5px 0}.ok{color:var(--green)}.bad{color:var(--red)}footer{text-align:center;color:var(--muted);padding:24px;border-top:1px solid #ffffff12;font-size:12px}
-@media(max-width:980px){.hero,.admin-grid{grid-template-columns:1fr 1fr}.catalog-grid{grid-template-columns:repeat(2,1fr)}}@media(max-width:650px){header{display:block}.toolbar{margin-top:15px}.hero,.admin-grid,.catalog-grid{grid-template-columns:1fr}.catalog-toolbar{display:block}.catalog-toolbar input{width:100%;margin-bottom:8px}}
+:root{--bg:#0b0f17;--panel:#141b29;--panel2:#1a2438;--line:#26334d;--text:#f2f6ff;--muted:#9fb0c9;--accent:#35d0a5;--accent2:#4f8cff;--warn:#ffc46b;--bad:#ff8296;--radius:18px}
+*{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;background:radial-gradient(900px 480px at 85% -10%,#1d3a63 0,transparent 60%),radial-gradient(700px 420px at -10% 10%,#123b35 0,transparent 55%),var(--bg);color:var(--text);font:16px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
+button,input,select{font:inherit}button{cursor:pointer;border:0;border-radius:12px;padding:11px 18px;font-weight:700;background:var(--panel2);color:var(--text);border:1px solid var(--line)}button:hover{border-color:var(--accent)}button:disabled{opacity:.55;cursor:wait}
+.primary{background:linear-gradient(135deg,var(--accent),#25a9c9);color:#04140f;border:0}.danger{background:#3a1d28;color:#ffb3c0}.ghost{background:transparent}
+header{position:sticky;top:0;z-index:20;backdrop-filter:blur(14px);background:#0b0f17d9;border-bottom:1px solid #ffffff14}
+.bar{max-width:1240px;margin:auto;padding:14px 20px;display:flex;align-items:center;gap:18px;flex-wrap:wrap}
+.logo{display:flex;align-items:center;gap:12px;font-weight:900;font-size:21px;letter-spacing:-.02em}.logo-mark{width:42px;height:42px;border-radius:13px;display:grid;place-items:center;background:linear-gradient(135deg,var(--accent),var(--accent2));color:#04140f;font-size:17px}
+nav{display:flex;gap:6px;flex-wrap:wrap}nav a{color:var(--muted);text-decoration:none;font-weight:700;padding:9px 13px;border-radius:11px}nav a:hover{color:var(--text);background:var(--panel2)}
+.spacer{flex:1}.status-pill{display:inline-flex;align-items:center;gap:8px;padding:8px 13px;border-radius:999px;background:var(--panel);border:1px solid var(--line);font-size:14px;font-weight:700}.dot{width:10px;height:10px;border-radius:50%;background:var(--warn)}.dot.on{background:var(--accent)}.dot.off{background:var(--bad)}
+main{max-width:1240px;margin:auto;padding:24px 20px 70px}
+.pc{background:linear-gradient(135deg,#16233c,#121a2b);border:1px solid var(--line);border-radius:var(--radius);padding:18px;margin-bottom:22px}
+.pc-head{display:flex;align-items:center;gap:14px;flex-wrap:wrap}.pc-head h2{margin:0;font-size:19px}.pc-head p{margin:0;color:var(--muted);font-size:14px}
+.meters{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin-top:16px}.meter{background:#0d1422;border:1px solid #ffffff12;border-radius:14px;padding:14px}.meter small{color:var(--muted);font-weight:700;text-transform:uppercase;letter-spacing:.06em;font-size:11px}.meter strong{display:block;font-size:23px;margin:3px 0}.meter span{color:var(--muted);font-size:13px}
+.track{height:9px;background:#ffffff18;border-radius:99px;overflow:hidden;margin-top:9px}.fill{height:100%;width:0;background:linear-gradient(90deg,var(--accent),var(--accent2));border-radius:99px;transition:width .5s}
+.limit{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-top:16px;background:#0d1422;border:1px solid #ffffff12;border-radius:14px;padding:13px 15px}.limit label{font-weight:700}.limit input[type=range]{flex:1;min-width:170px;accent-color:var(--accent)}.limit output{font-weight:900;color:var(--accent);min-width:74px}
+.hero{padding:34px 6px 8px}.hero h1{font-size:clamp(34px,6vw,58px);line-height:1.03;letter-spacing:-.045em;margin:0 0 12px;max-width:760px}.hero h1 em{font-style:normal;color:var(--accent)}.hero p{color:var(--muted);font-size:18px;max-width:680px;margin:0}
+.notice{display:none;margin:18px 0;padding:15px 17px;border-radius:14px;border:1px solid var(--line);background:var(--panel);color:var(--muted)}.notice.show{display:block}.notice.bad{border-color:#ff829655;color:#ffc2cc}.notice.ok{border-color:#35d0a555;color:#b9f4e2}
+.section-head{display:flex;align-items:end;justify-content:space-between;gap:16px;flex-wrap:wrap;margin:34px 0 16px}.section-head h2{font-size:29px;letter-spacing:-.03em;margin:0}.section-head p{color:var(--muted);margin:4px 0 0}
+.search{display:flex;gap:10px;flex-wrap:wrap}.search input,.search select{background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:12px;padding:12px 14px}.search input{min-width:min(340px,80vw)}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(255px,1fr));gap:18px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);overflow:hidden;display:flex;flex-direction:column;transition:transform .18s,border-color .18s}.card:hover{transform:translateY(-3px);border-color:#3b587f}
+.cover{height:150px;position:relative;display:flex;align-items:flex-end;padding:16px;overflow:hidden}.cover:before{content:"";position:absolute;width:220px;height:220px;border-radius:50%;background:#ffffff22;right:-70px;top:-90px}.cover:after{content:"";position:absolute;width:130px;height:130px;border-radius:50%;background:#00000022;left:-45px;bottom:-75px}
+.cover .kind{position:relative;z-index:1;background:#00000055;backdrop-filter:blur(5px);padding:6px 10px;border-radius:999px;font-size:12px;font-weight:900;letter-spacing:.05em;text-transform:uppercase}.cover .big{position:absolute;right:18px;bottom:8px;font-size:64px;z-index:1;filter:drop-shadow(0 10px 18px #0008)}
+.card-body{padding:17px;display:flex;flex-direction:column;gap:9px;flex:1}.card h3{margin:0;font-size:19px;line-height:1.25;overflow-wrap:anywhere}.meta{color:var(--muted);font-size:14px}.ready{color:var(--accent);font-weight:800}.missing{color:var(--warn);font-weight:800}.card .grow{flex:1}.card button{width:100%;padding:13px}
+.stars{color:#ffc46b;font-size:17px;letter-spacing:2px}.stars .off{color:#47597a}
+.rate{display:flex;align-items:center;gap:2px}.rate span{color:var(--muted);font-size:13px;margin-right:6px}
+.rate button{width:auto;padding:2px 4px;background:none;border:0;font-size:21px;color:#47597a;line-height:1}
+.rate button.on{color:#ffc46b}.rate button:hover{color:#ffd98a;border:0}
+.progress{display:none}.progress.show{display:block}.progress .track{height:11px}.progress small{color:var(--muted)}
+.empty{grid-column:1/-1;text-align:center;padding:52px 22px;border:1.5px dashed var(--line);border-radius:var(--radius);color:var(--muted)}.empty strong{display:block;color:var(--text);font-size:21px;margin-bottom:6px}
+.drop{border:2px dashed #3b587f;border-radius:22px;padding:38px 22px;text-align:center;background:#101827;transition:.18s}.drop.over{border-color:var(--accent);background:#122a2c}.drop .icon{font-size:48px}.drop h3{font-size:24px;margin:8px 0}.drop p{color:var(--muted);max-width:620px;margin:0 auto 18px}
+.steps{display:grid;grid-template-columns:repeat(3,1fr);gap:14px;margin-top:16px}.step{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:17px}.step b{color:var(--accent)}.step p{color:var(--muted);margin:5px 0 0}
+details{margin-top:42px;background:var(--panel);border:1px solid var(--line);border-radius:var(--radius)}summary{cursor:pointer;padding:18px;font-weight:900}details .inside{padding:0 18px 18px;color:var(--muted)}details input{background:#0d1422;color:var(--text);border:1px solid var(--line);border-radius:10px;padding:10px 12px;min-width:min(320px,80vw)}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0d1422;border:1px solid #ffffff12;border-radius:12px;padding:14px;font-size:13px;max-height:340px;overflow:auto}
+.modal{position:fixed;inset:0;z-index:50;display:none;place-items:center;background:#04070ccc;padding:18px}.modal.show{display:grid}.dialog{width:min(560px,100%);background:var(--panel);border:1px solid var(--line);border-radius:24px;padding:30px;box-shadow:0 30px 90px #000a}.dialog .icon{font-size:52px}.dialog h2{font-size:30px;letter-spacing:-.03em;margin:10px 0}.dialog p{color:var(--muted);font-size:17px}.dots{display:flex;gap:7px;margin:22px 0}.dots i{width:28px;height:6px;border-radius:99px;background:#ffffff22}.dots i.on{background:var(--accent)}.dialog-actions{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.toast{position:fixed;left:50%;bottom:24px;transform:translate(-50%,90px);z-index:60;background:#eafff7;color:#06231a;font-weight:800;padding:14px 19px;border-radius:14px;box-shadow:0 18px 50px #0009;transition:transform .25s;max-width:92vw;text-align:center}.toast.show{transform:translate(-50%,0)}
+footer{text-align:center;color:var(--muted);padding:28px;border-top:1px solid #ffffff10}
+@media(max-width:850px){.meters{grid-template-columns:1fr 1fr}.steps{grid-template-columns:1fr}.hero{padding-top:18px}}
+@media(max-width:520px){.meters{grid-template-columns:1fr}.bar{align-items:flex-start}.status-pill{order:3}.dialog{padding:23px}}
 </style>
 </head>
 <body>
-<header><div class="brand"><img src="db-universal-logo.svg" alt="DB Universal"><div><div class="eyebrow">DB Universal / Store</div><h1>Catálogo distribuído</h1><p style="margin:0">Descubra arquivos preservados pela rede.</p></div></div><div class="toolbar"><input id="endpoint" aria-label="Endpoint do nó" value="http://127.0.0.1:7000"><button id="connect">Conectar</button><button id="refresh">Atualizar</button></div></header>
+<header><div class="bar">
+  <div class="logo"><span class="logo-mark">DB</span> DB Universal</div>
+  <nav aria-label="Áreas"><a href="#loja">Loja</a><a href="#biblioteca">Minha biblioteca</a><a href="#adicionar">Adicionar arquivo</a></nav>
+  <div class="spacer"></div>
+  <span class="status-pill"><span class="dot" id="statusDot"></span><span id="statusText">Procurando o programa…</span></span>
+  <button class="ghost" id="openTutorial" type="button">Como funciona?</button>
+</div></header>
+
 <main>
-<div class="notice" id="notice">Conecte um nó para carregar o catálogo real. Os cards abaixo são preenchidos pelos manifestos assinados do núcleo.</div>
-<section class="hero"><div class="hero-copy"><div class="eyebrow">Biblioteca preservada</div><h2>Se está na rede, precisa estar <span class="accent">verificável.</span></h2><p>Uma vitrine simples para encontrar arquivos disponíveis, conferir integridade e preparar o download pelo protocolo P2P autenticado. Sem anúncios, sem valor monetário e sem cópias sem prova.</p><div class="meta"><span class="pill">hash + Merkle</span><span class="pill">réplicas auditáveis</span><span class="pill">download validado</span></div></div><div class="hero-stat"><div class="label">Itens publicados no nó conectado</div><div class="stat-number" id="catalogCount">—</div><p id="catalogScope">aguardando catálogo</p><div class="label">Disponibilidade observada</div><div class="metric" id="availabilitySummary">—</div></div></section>
-<section class="catalog-toolbar"><input id="search" aria-label="Buscar no catálogo" placeholder="Buscar por nome ou hash..."><select id="sort" aria-label="Ordenar catálogo"><option value="name">Nome</option><option value="size">Tamanho</option><option value="availability">Disponibilidade</option></select></section>
-<section class="catalog-grid" id="catalog"><div class="empty">Nenhum catálogo carregado. Conecte um nó para consultar `/api/v1/catalog`.</div></section>
-<section class="admin"><details><summary>Painel de operação, governança e administração</summary><div class="admin-content"><div class="admin-grid"><div class="card"><h3>Estado do nó</h3><div class="metric" id="nodeState">desconectado</div><p id="nodeDetail">Aguardando endpoint</p><div class="rows" id="health"><div class="empty">Sem métricas.</div></div></div><div class="card"><h3>Peers e réplicas</h3><div class="rows" id="peers"><div class="empty">Aguardando auditoria.</div></div></div><div class="card"><h3>Segurança e governança</h3><div class="rows"><div class="row"><span>Resposta assinada</span><span class="pill warn" id="signed">aguardando</span></div><div class="row"><span>Políticas</span><span class="pill">Ed25519 / M-N</span></div><div class="row"><span>Propostas e votos</span><span class="pill">verificáveis</span></div></div></div><div class="card"><h3>Contas e ADM geral</h3><div class="form"><p>A primeira conta recebe ADM geral. Se já houver ADM, o núcleo informa e não cria outro.</p><div class="form-line"><input id="accountId" placeholder="identificador"><input id="identityPath" value="node-identity.json"></div><div class="form-line"><input id="accountsPath" value="accounts.json"><button id="accountCommand">Preparar comando</button></div><div class="command" id="accountOutput">O navegador não acessa chaves privadas.</div></div></div><div class="card"><h3>Pontos locais</h3><div class="metric" id="points">—</div><p>Sem valor monetário. Gasto idempotente e com limites.</p></div><div class="card"><h3>Limites operacionais</h3><div class="rows"><div class="row"><span>Memória/conexões</span><span class="pill">security-check</span></div><div class="row"><span>Upload</span><span class="pill">quotas</span></div><div class="row"><span>Modo desligado</span><span class="pill">sem rede</span></div></div></div></div></div></details></section>
-</main><footer>DB Universal · catálogo assinado · a UI apresenta e prepara operações; o núcleo decide e valida.</footer>
+  <section class="pc" aria-labelledby="pcTitle">
+    <div class="pc-head">
+      <div><h2 id="pcTitle">Meu PC</h2><p id="pcSubtitle">Veja quanto o DB Universal está usando. Você manda: dá para pausar quando quiser.</p></div>
+      <div class="spacer"></div>
+      <button id="pauseButton" class="danger" type="button" disabled>Pausar tudo</button>
+    </div>
+    <div class="meters">
+      <div class="meter"><small>Memória (RAM)</small><strong id="ramValue">—</strong><span id="ramHint">usada pelo programa agora</span><div class="track"><div class="fill" id="ramFill"></div></div></div>
+      <div class="meter"><small>Espaço no disco</small><strong id="diskValue">—</strong><span id="diskHint">guardado neste computador</span><div class="track"><div class="fill" id="diskFill"></div></div></div>
+      <div class="meter"><small>Enviando para a rede</small><strong id="uploadValue">—</strong><span>velocidade neste momento</span></div>
+      <div class="meter"><small>Baixando nesta tela</small><strong id="downloadValue">0 KB/s</strong><span>velocidade dos seus downloads</span></div>
+    </div>
+    <div class="limit">
+      <label for="diskLimit">Usar no máximo</label>
+      <input id="diskLimit" type="range" min="1" max="100" step="1" value="10" aria-label="Limite de disco em gigabytes">
+      <output id="diskLimitValue">10 GB</output>
+      <button id="saveLimit" type="button" disabled>Salvar limite</button>
+      <button id="clearLimit" class="ghost" type="button" disabled>Sem limite</button>
+    </div>
+  </section>
+
+  <section class="hero">
+    <h1>Seus arquivos, <em>guardados e fáceis de achar.</em></h1>
+    <p>Como uma loja de jogos: escolha um arquivo, aperte Baixar e pronto. Sem comandos, sem palavras difíceis.</p>
+  </section>
+
+  <div class="notice" id="notice" role="status"></div>
+
+  <section id="loja">
+    <div class="section-head">
+      <div><h2>Loja</h2><p id="catalogSummary">Arquivos disponíveis neste computador e na rede local.</p></div>
+      <div class="search">
+        <input id="search" type="search" placeholder="Buscar arquivo…" aria-label="Buscar arquivo">
+        <select id="sort" aria-label="Ordenar arquivos"><option value="name">Nome</option><option value="size">Maior primeiro</option><option value="ready">Pronto para baixar</option><option value="rating">Melhor avaliados</option><option value="downloads">Mais baixados</option></select>
+        <button id="refresh" type="button">Atualizar</button>
+      </div>
+    </div>
+    <div class="grid" id="catalog"><div class="empty"><strong>Carregando…</strong>Procurando os arquivos guardados.</div></div>
+  </section>
+
+  <section id="biblioteca">
+    <div class="section-head"><div><h2>Minha biblioteca</h2><p>Arquivos guardados neste computador e downloads desta tela.</p></div></div>
+    <div class="grid" id="library"><div class="empty"><strong>Nada por aqui ainda</strong>Quando um arquivo estiver guardado neste PC, ele aparece aqui.</div></div>
+  </section>
+
+  <section id="adicionar">
+    <div class="section-head"><div><h2>Adicionar um arquivo</h2><p>Arraste para cá ou escolha no computador. A gente cuida do resto.</p></div></div>
+    <div class="drop" id="dropZone">
+      <div class="icon" aria-hidden="true">📦</div>
+      <h3>Solte o arquivo aqui</h3>
+      <p>Ele é dividido em pedaços, conferido e guardado para poder ser baixado de novo. Sem limite de tamanho: pode ser um filme, um jogo ou um arquivo de 1 TB — o único limite é o espaço livre no seu disco. Se não couber, a gente avisa antes de começar.</p>
+      <input id="fileInput" type="file" hidden>
+      <button class="primary" id="chooseFile" type="button">Escolher arquivo</button>
+      <div class="progress" id="uploadProgress" style="max-width:520px;margin:18px auto 0;text-align:left">
+        <small id="uploadLabel">Enviando…</small><div class="track"><div class="fill" id="uploadFill"></div></div>
+        <div style="display:flex;gap:8px;margin-top:10px"><button id="uploadPause" type="button">Pausar envio</button><button id="uploadCancel" class="ghost" type="button">Cancelar</button></div>
+      </div>
+    </div>
+    <div class="steps">
+      <div class="step"><b>1. Você escolhe</b><p>Foto, documento, vídeo, jogo ou qualquer outro arquivo.</p></div>
+      <div class="step"><b>2. O DB prepara</b><p>Divide, confere se está tudo íntegro e guarda os pedaços.</p></div>
+      <div class="step"><b>3. Fica na loja</b><p>O arquivo aparece na vitrine, pronto para baixar quando precisar.</p></div>
+    </div>
+  </section>
+
+  <details id="advanced">
+    <summary>Avançado (só para quem gosta de detalhes)</summary>
+    <div class="inside">
+      <p>Endereço do programa neste computador. Normalmente você não precisa mexer aqui.</p>
+      <p><input id="endpoint" aria-label="Endereço do programa"> <button id="saveEndpoint" type="button">Usar este endereço</button></p>
+      <p id="advancedSummary">Sem dados técnicos ainda.</p>
+      <pre id="advancedData">—</pre>
+    </div>
+  </details>
+</main>
+<footer>DB Universal · feito para guardar arquivos sem complicação</footer>
+
+<div class="modal" id="tutorial" role="dialog" aria-modal="true" aria-labelledby="tutorialTitle">
+  <div class="dialog">
+    <div class="icon" id="tutorialIcon" aria-hidden="true">👋</div>
+    <h2 id="tutorialTitle">Bem-vindo!</h2>
+    <p id="tutorialText"></p>
+    <div class="dots" id="tutorialDots"></div>
+    <div class="dialog-actions">
+      <button class="ghost" id="tutorialSkip" type="button">Pular</button>
+      <span><button id="tutorialBack" type="button">Voltar</button> <button class="primary" id="tutorialNext" type="button">Continuar</button></span>
+    </div>
+  </div>
+</div>
+<div class="toast" id="toast" role="status"></div>
+
 <script>
-const $=s=>document.querySelector(s), endpointKey='db-universal-endpoint';const saved=localStorage.getItem(endpointKey);if(saved)$('#endpoint').value=saved;let catalogItems=[];
-function esc(v){return String(v??'—').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}function bytes(n){if(!Number.isFinite(Number(n)))return '—';const units=['B','KB','MB','GB','TB'];let i=0,v=Number(n);while(v>=1024&&i<units.length-1){v/=1024;i++}return `${v.toFixed(v>=10||i===0?0:1)} ${units[i]}`;}function val(o,keys,f='—'){for(const k of keys)if(o&&o[k]!=null)return o[k];return f;}
-function renderCatalog(payload){catalogItems=Array.isArray(payload?.items)?payload.items:[];$('#catalogCount').textContent=catalogItems.length;$('#catalogScope').textContent=payload?.scope==='connected-node'?'fonte: nó conectado':'escopo não informado';drawCatalog();}
-function drawCatalog(){const q=$('#search').value.toLowerCase().trim();let items=catalogItems.filter(x=>(x.title+' '+x.content_hash).toLowerCase().includes(q));const sort=$('#sort').value;items.sort((a,b)=>sort==='size'?b.size-a.size:sort==='availability'?b.availability_percent-a.availability_percent:a.title.localeCompare(b.title));if(!items.length){$('#catalog').innerHTML='<div class="empty">Nenhum arquivo corresponde à busca atual.</div>';return}$('#catalog').innerHTML=items.map((x,i)=>`<article class="game-card"><div class="cover"><h3>${esc(x.title)}</h3></div><div class="game-body"><div class="meta"><span class="pill">arquivo preservado</span><span class="pill green">${esc(x.availability_percent)}% disponível</span></div><p>${esc(bytes(x.size))} · ${esc(x.chunks)} chunks · ${esc(x.available_chunks)} disponíveis</p><div class="spacer"></div><div class="label">SHA-256</div><div class="label" title="${esc(x.content_hash)}">${esc(x.content_hash.slice(0,20))}…</div><div class="game-actions"><button data-details="${i}">Detalhes</button><button data-download="${i}">Preparar download</button></div></div></article>`).join('');document.querySelectorAll('[data-details]').forEach(b=>b.onclick=()=>showDetails(items[Number(b.dataset.details)]));document.querySelectorAll('[data-download]').forEach(b=>b.onclick=()=>prepareDownload(items[Number(b.dataset.download)]));}
-function showDetails(x){$('#notice').className='notice ok';$('#notice').textContent=`${x.title}: ${bytes(x.size)}, ${x.chunks} chunks, ${x.availability_percent}% disponível. Merkle root: ${x.merkle_root}`;window.scrollTo({top:0,behavior:'smooth'});}
-function prepareDownload(x){const host=$('#endpoint').value.replace(/^https?:\/\//,'').replace(/\/$/,'');$('#notice').className='notice';$('#notice').textContent=`Download preparado para ${x.title}. A execução deve passar pelo núcleo: db-universal download ${host} --output ./${x.title}`;window.scrollTo({top:0,behavior:'smooth'});}
-function rows(data,limit=7){return Object.entries(data||{}).slice(0,limit).map(([k,v])=>`<div class="row"><span>${esc(k)}</span><strong>${esc(typeof v==='object'?JSON.stringify(v):v)}</strong></div>`).join('')||'<div class="empty">Sem dados.</div>';}
-async function json(ep,path){const r=await fetch(ep+path,{cache:'no-store'});if(!r.ok)throw Error(path+' HTTP '+r.status);return r.json();}
-async function refresh(){const ep=$('#endpoint').value.replace(/\/$/,'');localStorage.setItem(endpointKey,ep);try{const [catalog,diagnostics,metadata,metrics,availability]=await Promise.all([json(ep,'/api/v1/catalog'),json(ep,'/api/v1/diagnostics'),json(ep,'/api/v1/metadata'),json(ep,'/api/v1/metrics'),json(ep,'/api/v1/availability')]);renderCatalog(catalog);const percent=catalog.items?.[0]?.availability_percent;$('#availabilitySummary').textContent=percent==null?'—':percent+'%';$('#nodeState').textContent='online';$('#nodeState').className='metric ok';$('#nodeDetail').textContent='catálogo e respostas assinadas recebidos';$('#signed').textContent='verificada';$('#signed').className='pill';$('#notice').className='notice ok';$('#notice').textContent='Catálogo atualizado a partir das respostas assinadas do nó conectado.';$('#health').innerHTML=rows({...metrics,...diagnostics},8);$('#peers').innerHTML=rows({...metadata,...availability},8);$('#points').textContent=val(diagnostics,['points','balance'],'local');}catch(e){$('#nodeState').textContent='offline';$('#nodeState').className='metric bad';$('#nodeDetail').textContent='sem resposta do endpoint';$('#signed').textContent='não verificada';$('#signed').className='pill warn';$('#notice').className='notice';$('#notice').textContent='Modo seguro: conecte um nó para carregar o catálogo. Nenhuma operação foi executada.';}}
-$('#connect').onclick=refresh;$('#refresh').onclick=refresh;$('#search').oninput=drawCatalog;$('#sort').onchange=drawCatalog;$('#accountCommand').onclick=()=>{const id=$('#accountId').value.trim()||'<account-id>';$('#accountOutput').textContent=`db-universal account-create --account-id ${id} --identity ${$('#identityPath').value||'node-identity.json'} --path ${$('#accountsPath').value||'accounts.json'}\n\nA primeira conta vira ADM geral; ADM existente não é duplicado.`};refresh();setInterval(refresh,30000);
+"use strict";
+const $=s=>document.querySelector(s);
+const savedEndpoint=localStorage.getItem("db-universal-endpoint");
+const defaultEndpoint=(location.protocol.startsWith("http")&&(location.hostname==="127.0.0.1"||location.hostname==="localhost"))?location.origin:"http://127.0.0.1:7000";
+let endpoint=(savedEndpoint||defaultEndpoint).replace(/\/$/,"");
+$("#endpoint").value=endpoint;
+let items=[],localStatus=null,lastUpload={bytes:0,at:Date.now()},downloadRate=0;
+const downloads=new Map(); // hash -> {parts,next,total,paused,done,name,size,startedAt,bytes}
+const esc=v=>String(v??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+function bytes(n){if(n==null||!Number.isFinite(Number(n)))return"—";let v=Number(n),i=0;const u=["B","KB","MB","GB","TB"];while(v>=1024&&i<u.length-1){v/=1024;i++}return v.toFixed(v>=100||i===0?0:1).replace(".",",")+" "+u[i]}
+function rate(n){return bytes(n)+"/s"}
+function toast(msg){const t=$("#toast");t.textContent=msg;t.classList.add("show");clearTimeout(t._timer);t._timer=setTimeout(()=>t.classList.remove("show"),4200)}
+function notice(msg,kind=""){const n=$("#notice");n.textContent=msg;n.className="notice show "+kind}
+function hideNotice(){$("#notice").className="notice"}
+async function getJson(path){const r=await fetch(endpoint+path,{cache:"no-store"});if(!r.ok)throw new Error("HTTP "+r.status);return r.json()}
+async function localPost(path,body){const r=await fetch(endpoint+path,{method:"POST",headers:{"Content-Type":"application/json","X-DB-Local-Control":"1"},body:body?JSON.stringify(body):undefined});const data=await r.json().catch(()=>({}));if(!r.ok)throw new Error(data.error||("HTTP "+r.status));return data}
+
+const kinds=[
+ {test:/\.(mp4|mkv|avi|mov|webm)$/i,icon:"🎬",label:"Vídeo",bg:"linear-gradient(135deg,#5b2a86,#b83a6e)"},
+ {test:/\.(mp3|wav|flac|ogg|m4a)$/i,icon:"🎵",label:"Música",bg:"linear-gradient(135deg,#14532d,#35d0a5)"},
+ {test:/\.(png|jpe?g|gif|webp|bmp|svg)$/i,icon:"🖼️",label:"Foto / imagem",bg:"linear-gradient(135deg,#b45309,#f59e0b)"},
+ {test:/\.(pdf|docx?|xlsx?|pptx?|txt|md|odt)$/i,icon:"📄",label:"Documento",bg:"linear-gradient(135deg,#1e40af,#4f8cff)"},
+ {test:/\.(zip|rar|7z|tar|gz|iso)$/i,icon:"🗜️",label:"Arquivo compactado",bg:"linear-gradient(135deg,#374151,#6b7280)"},
+ {test:/\.(exe|msi|apk|appimage)$/i,icon:"🎮",label:"Programa / jogo",bg:"linear-gradient(135deg,#7c2d12,#ea580c)"}
+];
+function kindOf(name){return kinds.find(k=>k.test.test(name))||{icon:"📦",label:"Arquivo",bg:"linear-gradient(135deg,#173756,#2563eb)"}}
+function prettyName(name){return name.replace(/\.[^.]+$/,"").replace(/[-_]+/g," ").trim()||name}
+
+function starsHtml(item){
+ if(!item.rating_count)return `<span class="stars"><span class="off">☆☆☆☆☆</span></span>`;
+ const full=Math.round(item.rating_average);
+ return `<span class="stars">${"★".repeat(full)}<span class="off">${"☆".repeat(5-full)}</span></span>`;
+}
+function cardHtml(item,library=false){
+ const k=kindOf(item.title),ready=item.availability_percent>=100;
+ const d=downloads.get(item.content_hash);
+ const pct=d&&d.total?Math.round(d.next/d.total*100):0;
+ let action;
+ if(d&&d.done)action=`<button data-download="${item.content_hash}">Baixar de novo</button>`;
+ else if(d&&d.paused)action=`<button class="primary" data-resume="${item.content_hash}">Continuar download</button>`;
+ else if(d)action=`<button data-pause-download="${item.content_hash}">Pausar download</button>`;
+ else action=`<button class="primary" data-download="${item.content_hash}">⬇ Baixar</button>`;
+ return `<article class="card">
+  <div class="cover" style="background:${k.bg}"><span class="kind">${k.label}</span><span class="big" aria-hidden="true">${k.icon}</span></div>
+  <div class="card-body">
+   <h3>${esc(prettyName(item.title))}</h3>
+   <div class="meta">${esc(item.title)} · ${bytes(item.size)}</div>
+   <div>${starsHtml(item)} <span class="meta">${item.rating_count?item.rating_average.toFixed(1).replace(".",",")+" · "+item.rating_count+(item.rating_count===1?" avaliação":" avaliações"):"Sem avaliações ainda"}</span></div>
+   <div class="meta" title="Contagem deste computador: ${item.downloads_local||0} baixado(s) nesta tela e ${item.downloads_served||0} entregue(s) por completo a outras pessoas">⬇ ${item.downloads||0} download(s) neste computador</div>
+   <div class="rate" aria-label="Avaliar ${esc(item.title)}"><span>Sua nota:</span>${[1,2,3,4,5].map(n=>`<button type="button" data-rate="${item.content_hash}" data-stars="${n}" class="${item.my_rating&&n<=item.my_rating?"on":""}" title="${n} estrela(s)">${item.my_rating&&n<=item.my_rating?"★":"☆"}</button>`).join("")}</div>
+   <div class="${ready?"ready":"missing"}">${ready?"✓ Pronto para baixar":"⚠ Faltando pedaços ("+Math.round(item.availability_percent)+"%)"}</div>
+   <div class="meta">${library?"Guardado neste computador":"Disponível na sua biblioteca"}</div>
+   <div class="progress ${d?"show":""}"><small>${d?(d.done?"Download concluído ✓":(d.paused?"Pausado em ":"Baixando… ")+pct+"%"):""}</small><div class="track"><div class="fill" style="width:${d&&d.done?100:pct}%"></div></div></div>
+   <div class="grow"></div>${action}
+  </div></article>`;
+}
+function draw(){
+ const q=$("#search").value.trim().toLowerCase();let list=items.filter(x=>x.title.toLowerCase().includes(q));
+ const sort=$("#sort").value;list.sort((a,b)=>sort==="size"?b.size-a.size:sort==="ready"?b.availability_percent-a.availability_percent:sort==="rating"?((b.rating_average||0)-(a.rating_average||0)||(b.rating_count||0)-(a.rating_count||0)):sort==="downloads"?(b.downloads||0)-(a.downloads||0):a.title.localeCompare(b.title,"pt-BR"));
+ $("#catalog").innerHTML=list.length?list.map(x=>cardHtml(x)).join(""):`<div class="empty"><strong>${items.length?"Nada com esse nome":"Nenhum arquivo ainda"}</strong>${items.length?"Tente outra busca.":"Adicione o primeiro arquivo aqui embaixo — leva menos de um minuto."}</div>`;
+ $("#library").innerHTML=items.length?items.map(x=>cardHtml(x,true)).join(""):`<div class="empty"><strong>Nada por aqui ainda</strong>Quando um arquivo estiver guardado neste PC, ele aparece aqui.</div>`;
+ $("#catalogSummary").textContent=items.length===1?"1 arquivo disponível.":items.length+" arquivos disponíveis.";
+ document.querySelectorAll("[data-download]").forEach(b=>b.onclick=()=>startDownload(b.dataset.download));
+ document.querySelectorAll("[data-pause-download]").forEach(b=>b.onclick=()=>{const d=downloads.get(b.dataset.pauseDownload);if(d){d.paused=true;draw()}});
+ document.querySelectorAll("[data-resume]").forEach(b=>b.onclick=()=>{const d=downloads.get(b.dataset.resume);if(d){d.paused=false;runDownload(b.dataset.resume)}});
+ document.querySelectorAll("[data-rate]").forEach(b=>b.onclick=async()=>{
+  try{await localPost("/local/v1/rate",{content_hash:b.dataset.rate,stars:Number(b.dataset.stars)});
+   toast("Nota salva: "+b.dataset.stars+" estrela(s) ★ Obrigado!");refresh();}
+  catch(e){notice("Não consegui salvar sua nota: "+e.message,"bad")}
+ });
+}
+async function sha256Hex(buffer){
+ if(!crypto?.subtle)return null;
+ const digest=await crypto.subtle.digest("SHA-256",buffer);
+ return [...new Uint8Array(digest)].map(x=>x.toString(16).padStart(2,"0")).join("");
+}
+async function startDownload(hash){
+ const item=items.find(x=>x.content_hash===hash);if(!item)return;
+ // Quando o navegador deixa (Chrome/Edge), o arquivo é gravado direto no
+ // disco pedaço a pedaço, sem juntar tudo na memória — vale pra 1 TB.
+ // Nos outros navegadores ele é juntado na memória antes de salvar, e aí
+ // avisamos antes se o arquivo for grande.
+ let writable=null;
+ if(window.showSaveFilePicker){
+  try{
+   const handle=await window.showSaveFilePicker({suggestedName:item.title});
+   writable=await handle.createWritable();
+  }catch(e){
+   if(e&&e.name==="AbortError")return; // pessoa cancelou a escolha do local
+   writable=null;
+  }
+ }
+ if(!writable&&item.size>512*1024*1024&&!confirm("Este arquivo é grande ("+bytes(item.size)+") e este navegador vai juntar tudo na memória antes de salvar, o que pode travar a aba. No Chrome ou Edge ele salva direto no disco, sem esse limite. Continuar mesmo assim?"))return;
+ downloads.set(hash,{parts:[],writable,next:0,total:item.chunks,paused:false,done:false,name:item.title,size:item.size,bytes:0,at:Date.now()});
+ draw();runDownload(hash);
+}
+async function runDownload(hash){
+ const d=downloads.get(hash);if(!d||d.running)return;d.running=true;draw();
+ try{
+  const manifest=await getJson("/api/v1/manifest?content_hash="+encodeURIComponent(hash));
+  d.total=manifest.chunks;
+  while(d.next<manifest.chunks){
+   if(d.paused){d.running=false;draw();return}
+   const r=await fetch(endpoint+"/api/v1/chunks/"+d.next+"?content_hash="+encodeURIComponent(hash),{cache:"no-store"});
+   if(!r.ok)throw new Error(r.status===503?"O compartilhamento está pausado neste computador. Aperte “Continuar tudo” no topo.":"Não consegui baixar um pedaço (erro "+r.status+").");
+   const part=await r.arrayBuffer();
+   const actual=await sha256Hex(part);
+   if(actual&&manifest.chunk_hashes[d.next]&&actual!==manifest.chunk_hashes[d.next])throw new Error("Um pedaço veio diferente do esperado e foi recusado. Tente de novo.");
+   if(d.writable)await d.writable.write(part);else d.parts[d.next]=part;
+   d.next++;d.bytes+=part.byteLength;
+   const now=Date.now();if(now-d.at>=500){downloadRate=d.bytes*1000/(now-d.at);d.bytes=0;d.at=now;$("#downloadValue").textContent=rate(downloadRate)}
+   draw();
+  }
+  if(d.writable){await d.writable.close();d.writable=null}
+  else{
+   const blob=new Blob(d.parts);const url=URL.createObjectURL(blob);
+   const a=document.createElement("a");a.href=url;a.download=d.name;document.body.appendChild(a);a.click();a.remove();
+   setTimeout(()=>URL.revokeObjectURL(url),60000);
+  }
+  d.done=true;d.parts=[];downloadRate=0;$("#downloadValue").textContent="0 KB/s";
+  localPost("/local/v1/download-complete",{content_hash:hash}).then(()=>refresh()).catch(()=>{});
+  toast("Pronto! "+d.name+" foi baixado e conferido ✓");
+ }catch(e){d.paused=true;notice(e.message||"O download parou. Você pode continuar de onde estava.","bad")}
+ d.running=false;draw();
+}
+
+function drawStatus(){
+ const s=localStatus;if(!s)return;
+ $("#statusDot").className="dot on";
+ $("#statusText").textContent=s.paused?"Pausado por você":"Funcionando";
+ const pause=$("#pauseButton");pause.disabled=false;
+ pause.textContent=s.paused?"▶ Continuar tudo":"⏸ Pausar tudo";
+ pause.className=s.paused?"primary":"danger";
+ $("#ramValue").textContent=s.process_ram_bytes==null?"Não medido":bytes(s.process_ram_bytes);
+ $("#ramHint").textContent=s.process_ram_bytes==null?"este sistema não informou a memória":"usada pelo programa agora";
+ $("#ramFill").style.width=s.process_ram_bytes==null?"0%":Math.min(100,s.process_ram_bytes/(512*1024*1024)*100)+"%";
+ $("#diskValue").textContent=bytes(s.disk_used_bytes);
+ $("#diskHint").textContent=(s.disk_limit_bytes?("de até "+bytes(s.disk_limit_bytes)+" que você permitiu"):"sem limite definido por você")+(s.disk_free_bytes!=null?(" · "+bytes(s.disk_free_bytes)+" livres no disco"):"");
+ $("#diskFill").style.width=s.disk_limit_bytes?Math.min(100,s.disk_used_bytes/s.disk_limit_bytes*100)+"%":"8%";
+ if(s.disk_over_limit)notice("O espaço usado passou do limite que você escolheu. Aumente o limite ou apague arquivos antigos da pasta data.","bad");
+ const now=Date.now(),elapsed=(now-lastUpload.at)/1000;
+ if(elapsed>=1){$("#uploadValue").textContent=rate(Math.max(0,s.uploaded_bytes-lastUpload.bytes)/elapsed);lastUpload={bytes:s.uploaded_bytes,at:now}}
+ $("#saveLimit").disabled=false;$("#clearLimit").disabled=false;
+ if(s.disk_limit_bytes&&document.activeElement!==$("#diskLimit")){
+   const gb=Math.max(1,Math.min(100,Math.round(s.disk_limit_bytes/(1024**3))));
+   $("#diskLimit").value=gb;$("#diskLimitValue").textContent=gb+" GB";
+ }
+}
+async function refresh(showError=false){
+ try{
+  const [catalog,status]=await Promise.all([getJson("/api/v1/catalog"),getJson("/local/v1/status")]);
+  items=Array.isArray(catalog.items)?catalog.items:[];localStatus=status;
+  draw();drawStatus();hideNotice();
+  $("#advancedSummary").textContent="Programa ligado há "+Math.floor(status.uptime_secs/60)+" min · "+status.shared_files+" arquivo(s) compartilhado(s) · total enviado nesta sessão: "+bytes(status.uploaded_bytes)+".";
+  $("#advancedData").textContent=JSON.stringify({catalogo:items,status_local:status},null,2);
+ }catch(e){
+  $("#statusDot").className="dot off";$("#statusText").textContent="Programa não encontrado";
+  $("#pauseButton").disabled=true;
+  if(showError||!items.length)notice("Não achei o DB Universal ligado neste computador. Abra o programa (ícone “Iniciar DB Universal”) e depois aperte Atualizar. Nenhum dado foi inventado aqui.","bad");
+  if(!items.length){$("#catalog").innerHTML=`<div class="empty"><strong>O programa está desligado</strong>Abra o DB Universal e aperte Atualizar para ver seus arquivos.</div>`}
+ }
+}
+$("#refresh").onclick=()=>refresh(true);
+$("#search").oninput=draw;$("#sort").onchange=draw;
+$("#pauseButton").onclick=async()=>{
+ try{
+  const pausing=!localStatus?.paused;
+  localStatus=await localPost(pausing?"/local/v1/pause":"/local/v1/resume");
+  if(pausing)downloads.forEach(d=>{if(!d.done)d.paused=true});
+  drawStatus();draw();toast(pausing?"Tudo pausado. Seu PC respira tranquilo.":"Continuando! Compartilhamento ligado de novo.");
+ }catch(e){notice("Não consegui pausar/continuar: "+e.message,"bad")}
+};
+$("#diskLimit").oninput=e=>$("#diskLimitValue").textContent=e.target.value+" GB";
+$("#saveLimit").onclick=async()=>{
+ try{localStatus=await localPost("/local/v1/settings",{disk_limit_bytes:Number($("#diskLimit").value)*1024**3});drawStatus();toast("Limite salvo: no máximo "+$("#diskLimit").value+" GB neste computador.")}
+ catch(e){notice("Não consegui salvar o limite: "+e.message,"bad")}
+};
+$("#clearLimit").onclick=async()=>{
+ try{localStatus=await localPost("/local/v1/settings",{disk_limit_bytes:null});drawStatus();toast("Limite removido.")}
+ catch(e){notice("Não consegui remover o limite: "+e.message,"bad")}
+};
+$("#saveEndpoint").onclick=()=>{endpoint=$("#endpoint").value.trim().replace(/\/$/,"");localStorage.setItem("db-universal-endpoint",endpoint);refresh(true)};
+
+// Adicionar arquivo (arrastar ou escolher), um de cada vez, com progresso real.
+const drop=$("#dropZone"),input=$("#fileInput");
+$("#chooseFile").onclick=()=>input.click();
+input.onchange=()=>{if(input.files.length)uploadFiles([...input.files]);input.value=""};
+["dragenter","dragover"].forEach(ev=>drop.addEventListener(ev,e=>{e.preventDefault();drop.classList.add("over")}));
+["dragleave","drop"].forEach(ev=>drop.addEventListener(ev,e=>{e.preventDefault();drop.classList.remove("over")}));
+drop.addEventListener("drop",e=>{const files=[...e.dataTransfer.files];if(files.length)uploadFiles(files)});
+let currentUpload=null; // {file,uploadId,offset,partSize,paused,cancelled}
+$("#uploadPause").onclick=()=>{
+ if(!currentUpload)return;
+ currentUpload.paused=!currentUpload.paused;
+ $("#uploadPause").textContent=currentUpload.paused?"Continuar envio":"Pausar envio";
+ if(currentUpload.paused)$("#uploadLabel").textContent="Envio pausado — pode continuar quando quiser, sem perder o que já foi.";
+};
+$("#uploadCancel").onclick=async()=>{
+ if(!currentUpload)return;
+ currentUpload.cancelled=true;currentUpload.paused=false;
+ try{await localPost("/local/v1/upload/cancel?upload_id="+encodeURIComponent(currentUpload.uploadId))}catch{}
+};
+async function uploadFiles(files){
+ for(const file of files){
+  if(file.size===0){notice("“"+file.name+"” está vazio e não foi adicionado.","bad");continue}
+  // Avisa antes se não couber: o limite é o disco, não um teto nosso.
+  const free=localStatus?.disk_free_bytes,limit=localStatus?.disk_limit_bytes,used=localStatus?.disk_used_bytes||0;
+  if(limit&&used+file.size>limit){notice("“"+file.name+"” tem "+bytes(file.size)+" e não cabe no limite de "+bytes(limit)+" que você escolheu em “Meu PC”. Aumente o limite ou libere espaço.","bad");continue}
+  if(free!=null&&file.size>free){notice("“"+file.name+"” tem "+bytes(file.size)+", mas só há "+bytes(free)+" livres neste disco. Libere espaço e tente de novo.","bad");continue}
+  try{const r=await uploadOne(file);if(r)toast("“"+file.name+"” entrou na sua biblioteca ✓")}
+  catch(e){notice("Não consegui adicionar “"+file.name+"”: "+e.message,"bad")}
+ }
+ currentUpload=null;
+ $("#uploadProgress").classList.remove("show");refresh();
+}
+// Envia em partes de 8 MB: nem a aba nem o programa guardam o arquivo
+// inteiro na memória. Dá para pausar, continuar e cancelar (o que já
+// foi enviado é limpo no cancelamento).
+async function uploadOne(file){
+ const begin=await localPost("/local/v1/upload/begin",{name:file.name,size:file.size});
+ currentUpload={file,uploadId:begin.upload_id,offset:begin.received||0,partSize:begin.part_size||8*1024*1024,paused:false,cancelled:false};
+ $("#uploadPause").textContent="Pausar envio";
+ $("#uploadProgress").classList.add("show");
+ const show=()=>{
+  const pct=file.size?Math.round(currentUpload.offset/file.size*100):100;
+  $("#uploadFill").style.width=pct+"%";
+  if(!currentUpload.paused)$("#uploadLabel").textContent="Guardando “"+file.name+"” — "+bytes(currentUpload.offset)+" de "+bytes(file.size)+" ("+pct+"%)";
+ };
+ show();
+ while(currentUpload.offset<file.size){
+  if(currentUpload.cancelled){notice("Envio de “"+file.name+"” cancelado e o que tinha sido enviado foi limpo.","");return null}
+  if(currentUpload.paused){await new Promise(r=>setTimeout(r,400));continue}
+  const end=Math.min(file.size,currentUpload.offset+currentUpload.partSize);
+  const part=file.slice(currentUpload.offset,end);
+  let r;
+  try{
+   r=await fetch(endpoint+"/local/v1/upload/part?upload_id="+encodeURIComponent(currentUpload.uploadId)+"&offset="+currentUpload.offset,
+    {method:"POST",headers:{"X-DB-Local-Control":"1"},body:part});
+  }catch(e){
+   // Conexão caiu no meio da parte: pergunta onde parou e retoma dali.
+   await new Promise(res=>setTimeout(res,800));
+   const st=await getJson("/local/v1/upload/status?upload_id="+encodeURIComponent(currentUpload.uploadId)).catch(()=>null);
+   if(!st)throw new Error("o programa não respondeu. Ele está aberto?");
+   currentUpload.offset=st.received;show();continue;
+  }
+  const data=await r.json().catch(()=>({}));
+  if(!r.ok)throw new Error(data.error||("erro "+r.status));
+  currentUpload.offset=data.received;show();
+ }
+ if(currentUpload.cancelled){notice("Envio de “"+file.name+"” cancelado e o que tinha sido enviado foi limpo.","");return null}
+ $("#uploadLabel").textContent="Conferindo e colocando na biblioteca…";
+ return localPost("/local/v1/upload/finish?upload_id="+encodeURIComponent(currentUpload.uploadId));
+}
+
+// Mini tutorial de boas-vindas.
+const tutorialSteps=[
+ {icon:"👋",title:"Bem-vindo ao DB Universal!",text:"Pense nele como uma loja dos seus próprios arquivos: tudo guardado, fácil de achar e de baixar de novo, sem comandos e sem palavras difíceis."},
+ {icon:"🛍️",title:"Na Loja você baixa",text:"Cada cartão é um arquivo guardado. Aperte o botão verde Baixar e ele vem para o seu computador, conferido pedaço por pedaço. Dá para pausar e continuar depois."},
+ {icon:"📦",title:"Adicionar é arrastar",text:"Solte um arquivo na área “Adicionar um arquivo” ou aperte Escolher arquivo. O DB prepara, confere e coloca na sua biblioteca automaticamente."},
+ {icon:"🖥️",title:"Você manda no seu PC",text:"No topo, “Meu PC” mostra memória, espaço em disco e velocidade. Você escolhe quanto espaço o DB pode usar e pode pausar tudo com um clique."},
+ {icon:"🔑",title:"Sua senha é sua chave",text:"Na primeira abertura você criou uma senha master. Guarde bem: ela protege sua identidade e não fica salva em lugar nenhum. Pronto, pode usar!"}
+];
+let tutorialIndex=0;
+function drawTutorial(){
+ const step=tutorialSteps[tutorialIndex];
+ $("#tutorialIcon").textContent=step.icon;$("#tutorialTitle").textContent=step.title;$("#tutorialText").textContent=step.text;
+ $("#tutorialDots").innerHTML=tutorialSteps.map((_,i)=>`<i class="${i===tutorialIndex?"on":""}"></i>`).join("");
+ $("#tutorialBack").disabled=tutorialIndex===0;
+ $("#tutorialNext").textContent=tutorialIndex===tutorialSteps.length-1?"Começar a usar":"Continuar";
+}
+function openTutorial(){tutorialIndex=0;drawTutorial();$("#tutorial").classList.add("show")}
+function closeTutorial(){localStorage.setItem("db-universal-tutorial-visto","1");$("#tutorial").classList.remove("show")}
+$("#openTutorial").onclick=openTutorial;
+$("#tutorialSkip").onclick=closeTutorial;
+$("#tutorialBack").onclick=()=>{tutorialIndex=Math.max(0,tutorialIndex-1);drawTutorial()};
+$("#tutorialNext").onclick=()=>{if(tutorialIndex>=tutorialSteps.length-1)closeTutorial();else{tutorialIndex++;drawTutorial()}};
+$("#tutorial").addEventListener("click",e=>{if(e.target.id==="tutorial")closeTutorial()});
+if(!localStorage.getItem("db-universal-tutorial-visto"))openTutorial();
+
+refresh(true);
+setInterval(()=>refresh(false),4000);
 </script>
 </body>
 </html>

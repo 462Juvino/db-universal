@@ -15,6 +15,7 @@ printf '%s\n' '[2/5] guardiões Fase 7'
 ./scripts/test_points_spend.sh
 ./scripts/test_accounts.sh
 ./scripts/test_api_readonly.sh
+./scripts/test_local_control.sh
 printf '%s\n' '[3/5] preparar árvore limpa'
 BASE="$(mktemp -d)"
 DEST="$BASE/delivery"

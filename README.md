@@ -2,29 +2,24 @@
 
 Base P2P autenticada para preservação, auditoria e distribuição verificável de arquivos digitais.
 
-## Instalação mais fácil: pacote portátil
+## Começar em 1 minuto (sem saber programar)
 
-A pessoa que só quer usar o programa não precisa instalar Rust, Cargo ou configurar comandos.
+Como baixar um jogo: baixe, abra, crie sua senha e pronto. A loja abre sozinha no navegador, com mini tutorial.
 
-1. Abra a aba [Releases](https://github.com/462Juvino/db-universal/releases).
-2. Baixe o pacote do seu sistema: Windows ou Linux.
-3. Extraia o ZIP ou `.tar.gz` para uma pasta.
-4. No Windows, clique duas vezes em `portable/Iniciar-DB-Universal.bat`.
-5. No macOS, abra `portable/Iniciar-DB-Universal.command`. No Linux, execute `portable/start-unix.sh`.
-6. Na primeira execução, escolha o arquivo que deseja preservar.
-7. A interface será aberta no navegador e o nó começará a funcionar localmente.
+1. Abra a aba [Releases](https://github.com/462Juvino/db-universal/releases) e baixe o pacote do seu sistema: Windows ou Linux.
+2. Extraia tudo para uma pasta.
+3. **Windows:** clique duas vezes em `portable/Instalar-DB-Universal.bat` (cria o atalho na Área de Trabalho) e abra o atalho **DB Universal**.
+   **Linux:** execute `portable/Instalar-DB-Universal.sh` uma vez, ou abra `portable/start-unix.sh`.
+4. Crie sua **senha master** (pelo menos 12 caracteres). Ela não fica salva — guarde bem.
+5. A loja abre no navegador: baixe arquivos, arraste um arquivo seu para guardar e veja no topo (“Meu PC”) quanto de memória/disco está sendo usado, com botão de pausar.
 
-A pasta `data/` será criada ao lado do executável. Ela guarda a identidade do nó, o pacote preservado e o estado local. Essa pasta não deve ser enviada ao GitHub nem compartilhada com outra pessoa. O passo a passo específico está em [portable/LEIA-ME.md](portable/LEIA-ME.md).
+O passo a passo completo está em [portable/LEIA-ME.md](portable/LEIA-ME.md). A pasta `data/` guarda sua identidade trancada e seus arquivos: não apague, não compartilhe e faça cópia de `data/master-identity.vault` num pendrive separado.
 
-Na primeira execução, o programa pede uma senha master com pelo menos 12 caracteres e a confirmação. A senha não é salva. A identidade fica no arquivo criptografado `data/master-identity.vault`; guarde uma cópia desse arquivo separada do computador e mantenha a senha em local seguro.
-
-Os pacotes portáteis são gerados automaticamente pelo GitHub Actions quando uma versão recebe uma tag `v`, como `v0.1.0`. O workflow também pode ser iniciado manualmente para gerar artefatos de teste.
-
-O macOS ainda não possui pacote pré-compilado nesta versão porque o runner macOS não está disponível na conta do GitHub. O código-fonte continua no repositório.
+Os pacotes são gerados automaticamente pelo GitHub Actions quando uma versão recebe uma tag `v`, como `v0.1.0`. O macOS ainda não tem pacote pré-compilado nesta versão porque o runner macOS não está disponível na conta do GitHub; o código-fonte continua no repositório.
 
 ## O que o pacote faz
 
-O núcleo Rust inclui protocolo P2P autenticado, persistência, retomada, failover, auditoria, réplicas, governança assinada, votação, tombstones, pontos, contas e API HTTP somente leitura. A pasta `ui/` contém a vitrine de catálogo e o painel técnico.
+O núcleo Rust inclui protocolo P2P autenticado, persistência, retomada, failover, auditoria, réplicas, governança assinada, votação, tombstones, pontos, contas e API HTTP somente leitura. A tela (`ui/`, também servida pelo núcleo em `http://127.0.0.1:7000/`) é uma loja simples estilo Epic/Steam: vitrine com botão Baixar, nota em estrelas e contagem de downloads de cada arquivo, biblioteca, arrastar-e-soltar para adicionar arquivos de qualquer tamanho (envio em partes; o limite é o espaço livre no disco), barra “Meu PC” com RAM/disco/velocidade e pausa, mini tutorial e área “Avançado” recolhida.
 
 O catálogo atual representa o nó conectado. A agregação automática de catálogos de vários peers é uma evolução futura.
 
@@ -36,7 +31,7 @@ O modelo de ADM master fundador, transição para conselho e quórum N-1 está d
 
 ## Para desenvolvedores
 
-É possível compilar e testar o núcleo na raiz do repositório:
+É possível compilar e testar o núcleo na raiz do repositório (requer Rust/Cargo):
 
 ```bash
 cargo build --release

@@ -1,16 +1,14 @@
-# DB Universal Control — Entregáveis
+# DB Universal — tela do usuário
 
-- [x] Vitrine estilo loja com catálogo de arquivos preservados.
-- [x] Cards com título, tamanho, chunks, disponibilidade, hash e Merkle root.
-- [x] Busca por nome/hash e ordenação por nome, tamanho ou disponibilidade.
-- [x] Detalhes do item e preparação segura do comando de download pelo núcleo.
-- [x] Estado vazio/offline sem dados fictícios; o catálogo vem do nó conectado.
-- [x] Dashboard operacional separado em painel recolhível para administração.
-- [x] Consulta da API versionada `/api/v1/catalog`, `/api/v1/diagnostics`, `/api/v1/metadata`, `/api/v1/metrics` e `/api/v1/availability`.
-- [x] Visualização de peers, disponibilidade, confiança e quarentena.
-- [x] Painel de réplicas, integridade, reparo e failover.
-- [x] Limites de armazenamento, memória, conexões, upload e transferências.
-- [x] Governança: políticas, quórum, propostas, votos e tombstones.
-- [x] Pontos: saldo, emissão, gastos, limites e ausência de valor monetário.
-- [x] Bootstrap de conta: primeira conta = ADM geral; ADM existente não é duplicado.
-- [x] Modo seguro quando nenhum nó está conectado; ações sensíveis não são executadas pelo navegador.
+- [x] Loja estilo Epic/Steam: cartões com capa por tipo de arquivo, nome simples, tamanho e botão grande Baixar.
+- [x] Download pela tela, pedaço por pedaço, com conferência, pausa e continuação.
+- [x] Minha biblioteca com os arquivos guardados neste computador.
+- [x] Adicionar arquivo arrastando ou escolhendo, sem limite de tamanho (envio em partes de 8 MB, pausar/continuar/cancelar, retomada, aviso de espaço antes).
+- [x] Barra “Meu PC”: RAM, disco usado/limite, velocidade de envio/download, Pausar tudo/Continuar e limite de disco com controle deslizante.
+- [x] Mini tutorial de boas-vindas em 5 passos (pular/rever).
+- [x] Área “Avançado” recolhida com endereço do programa e dados técnicos.
+- [x] Estado offline honesto, sem dados fictícios; responsivo no celular.
+- [x] Tela servida pelo próprio núcleo em `http://127.0.0.1:7000/` e também abrível como arquivo.
+- [ ] Juntar automaticamente os catálogos de vários computadores da rede (hoje: nó conectado).
+- [x] Download gravando direto no disco no Chrome/Edge (File System Access); nos demais, junta na memória com aviso prévio em arquivo grande.
+- [x] Notas em estrelas (média, contagem, sua nota, avaliação assinada e trocável) e contagem de downloads deste computador, com ordenação por nota e mais baixados.

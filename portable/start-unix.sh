@@ -5,24 +5,65 @@ BIN="$ROOT/db-fase0"
 DATA="$ROOT/data"
 PACKAGE="$DATA/package"
 VAULT="$DATA/master-identity.vault"
-UI="$ROOT/ui/index.html"
+URL="http://127.0.0.1:7000/"
 mkdir -p "$DATA"
-if [[ ! -x "$BIN" ]]; then echo "Executável não encontrado. Baixe o pacote portátil correto."; exit 1; fi
-if [[ ! -f "$PACKAGE/manifest.json" ]]; then
-  echo "Primeiro uso: informe o caminho do arquivo que deseja preservar."
-  read -r -p "Arquivo: " INPUT
-  [[ -f "$INPUT" ]] || { echo "Arquivo não encontrado."; exit 1; }
-  "$BIN" pack "$INPUT" --output "$PACKAGE"
+
+echo
+echo "========================================"
+echo "  DB Universal - seus arquivos guardados"
+echo "========================================"
+echo
+
+if [[ ! -x "$BIN" ]]; then
+  echo "Não encontrei o programa nesta pasta."
+  echo "Baixe o pacote do seu sistema, extraia tudo para uma pasta e abra de novo."
+  exit 1
 fi
+
+if [[ ! -f "$PACKAGE/manifest.json" ]]; then
+  echo "Primeira vez por aqui? Vamos deixar tudo pronto."
+  WELCOME="$DATA/Bem-vindo ao DB Universal.txt"
+  cat > "$WELCOME" <<'TXT'
+Bem-vindo ao DB Universal!
+
+Este é o seu primeiro arquivo guardado.
+Na tela que vai abrir, você pode:
+- baixar arquivos da loja;
+- arrastar um arquivo seu para guardar;
+- ver quanto do seu PC está sendo usado e pausar quando quiser.
+
+Sem comandos. Sem complicação.
+TXT
+  "$BIN" pack "$WELCOME" --output "$PACKAGE" >/dev/null
+  rm -f "$WELCOME"
+fi
+
 if [[ ! -f "$VAULT" ]]; then
+  echo
+  echo "Crie sua senha master (pelo menos 12 caracteres)."
+  echo "Ela protege sua conta e não fica salva em lugar nenhum. Guarde bem!"
   "$BIN" identity-secure-init "$VAULT"
 fi
-"$BIN" serve "$PACKAGE" --bind 127.0.0.1:7000 --identity "$VAULT" &
-PID=$!
-trap 'kill "$PID" 2>/dev/null || true' EXIT
-sleep 2
-if command -v xdg-open >/dev/null 2>&1; then xdg-open "$UI" >/dev/null 2>&1 &
-elif command -v open >/dev/null 2>&1; then open "$UI"
-else echo "Abra no navegador: file://$UI"; fi
-echo "DB Universal iniciado. A senha master será solicitada pelo núcleo. Pressione Ctrl+C para encerrar."
-wait "$PID"
+
+echo
+echo "Digite sua senha master para abrir o DB Universal."
+echo "A loja abre sozinha no navegador em seguida: $URL"
+echo "Para fechar o programa, aperte Ctrl+C nesta janela."
+echo
+
+# Espera o programa responder e abre a loja no navegador.
+(
+  for _ in $(seq 1 120); do
+    if command -v curl >/dev/null 2>&1; then
+      curl -fsS --max-time 2 "${URL}api/v1/health" >/dev/null 2>&1 && break
+    else
+      sleep 2; break
+    fi
+    sleep 0.5
+  done
+  if command -v xdg-open >/dev/null 2>&1; then xdg-open "$URL" >/dev/null 2>&1 || true
+  elif command -v open >/dev/null 2>&1; then open "$URL" || true
+  else echo "Abra no navegador: $URL"; fi
+) &
+
+exec "$BIN" serve "$PACKAGE" --bind 127.0.0.1:7000 --identity "$VAULT"
