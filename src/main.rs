@@ -556,6 +556,14 @@ struct CatalogItem {
     replica_target: usize,
     #[serde(default)]
     auto_replica: bool,
+    // Quem publicou/guarda este item e o selo Pro dele (calculado das
+    // provas assinadas; vazio = sem selo).
+    #[serde(default)]
+    publisher_public_key: String,
+    #[serde(default)]
+    publisher_pro_level: u8,
+    #[serde(default)]
+    publisher_pro_label: String,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
@@ -999,6 +1007,13 @@ struct LocalStats {
     // pedaços assina, quem serviu ganha ao sincronizar. Idempotente.
     #[serde(default)]
     receipts: Vec<CreditReceipt>,
+    // Atestados de apresentação assinados por quem foi apresentado por
+    // um servidor de encontro (super peer) e saídas assinadas do papel
+    // de ajudante. São a prova do selo Pro — nada auto-declarado.
+    #[serde(default)]
+    help_attestations: Vec<HelpAttestation>,
+    #[serde(default)]
+    help_optouts: Vec<HelpOptOut>,
 }
 
 /// Recibo assinado por QUEM RECEBEU os pedaços: prova verificável por
@@ -1087,6 +1102,206 @@ fn validate_credit_receipt(receipt: &CreditReceipt, now: u64) -> Result<()> {
         &credit_receipt_payload(receipt),
         &receipt.signature,
     )
+}
+
+// ---------------------------------------------------------------------------
+// Selo Pro: reconhecimento de quem ajuda a rede (servidor de encontro
+// e/ou guardião de cópias), sem nada obrigatório.
+//
+// O selo NUNCA é auto-declarado. Ele é calculado, em cada computador,
+// só de provas assinadas que já viajam na sincronização:
+// - apresentações: atestado `db-help/1` assinado por QUEM FOI
+//   apresentado usando o servidor de encontro do ajudante (1 por hora
+//   por beneficiário, id determinístico — replay não duplica);
+// - entrega de pedaços: recibo `db-credit-receipt/1` assinado por quem
+//   recebeu (o mesmo que paga o crédito);
+// - cópias guardadas: registro de catálogo assinado de cada guardião
+//   (o mesmo que conta cópias na rede), recente (30 dias).
+// Sair do papel gera uma saída assinada `db-help-optout/1` que se
+// espalha: o selo some nos outros computadores até uma prova de ajuda
+// mais nova que a saída aparecer (voltar a ajudar restaura).
+// ---------------------------------------------------------------------------
+
+const PRO_PROOF_WINDOW_SECS: u64 = 30 * 86_400;
+const PRO_CREDIT_MULTIPLIER: u64 = 2;
+const SYNC_MAX_HELP: usize = 1000;
+
+/// Atestado assinado pelo beneficiário: "o servidor de encontro desta
+/// pessoa me apresentou computadores". Prova de apresentação verificável
+/// por terceiros, como o recibo de crédito é pra entrega de pedaços.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+struct HelpAttestation {
+    version: String,
+    id: String,
+    helper_public_key: String,
+    helper_node_id: String,
+    beneficiary_public_key: String,
+    beneficiary_node_id: String,
+    // Endereço do servidor de encontro usado (o do anúncio assinado do
+    // ajudante). É contexto; a prova é a assinatura do beneficiário.
+    rendezvous_address: String,
+    created_at: u64,
+    signature: String,
+}
+
+fn help_attestation_id(attestation: &HelpAttestation) -> String {
+    hex_hash(hash(
+        format!(
+            "db-help/1\n{}\n{}\n{}",
+            attestation.helper_public_key,
+            attestation.beneficiary_public_key,
+            attestation.created_at / 3600
+        )
+        .as_bytes(),
+    ))
+}
+
+fn help_attestation_payload(attestation: &HelpAttestation) -> Vec<u8> {
+    let mut unsigned = attestation.clone();
+    unsigned.signature.clear();
+    let mut payload = b"db-help/1\n".to_vec();
+    payload.extend_from_slice(&serde_json::to_vec(&unsigned).expect("atestado serializável"));
+    payload
+}
+
+fn sign_help_attestation(
+    mut attestation: HelpAttestation,
+    secret: &str,
+) -> Result<HelpAttestation> {
+    attestation.id = help_attestation_id(&attestation);
+    attestation.signature = sign_with(secret, &help_attestation_payload(&attestation))?;
+    validate_help_attestation(&attestation, now_secs())?;
+    Ok(attestation)
+}
+
+fn validate_help_attestation(attestation: &HelpAttestation, now: u64) -> Result<()> {
+    if attestation.version != "db-help/1"
+        || attestation.helper_public_key == attestation.beneficiary_public_key
+        || attestation.created_at > now.saturating_add(300)
+        || attestation.created_at < now.saturating_sub(90 * 86_400)
+        || attestation.id != help_attestation_id(attestation)
+        || parse_peer(&attestation.rendezvous_address).is_err()
+    {
+        bail!("atestado de ajuda fora do formato");
+    }
+    let helper = decode_hash(&attestation.helper_public_key, "helper_public_key")?;
+    let beneficiary = decode_hash(
+        &attestation.beneficiary_public_key,
+        "beneficiary_public_key",
+    )?;
+    if hex_hash(hash(&helper)) != attestation.helper_node_id
+        || hex_hash(hash(&beneficiary)) != attestation.beneficiary_node_id
+    {
+        bail!("atestado de ajuda com identidade inconsistente");
+    }
+    verify_signed(
+        &attestation.beneficiary_public_key,
+        &help_attestation_payload(attestation),
+        &attestation.signature,
+    )
+}
+
+/// Saída assinada do papel de ajudante: quem sai avisa a rede e o selo
+/// Pro some até uma prova de ajuda mais nova aparecer.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+struct HelpOptOut {
+    version: String,
+    public_key: String,
+    node_id: String,
+    // "leave" = saiu do papel; "return" = voltou a aceitar ajudar.
+    #[serde(default)]
+    action: String,
+    created_at: u64,
+    signature: String,
+}
+
+fn help_optout_payload(optout: &HelpOptOut) -> Vec<u8> {
+    let mut unsigned = optout.clone();
+    unsigned.signature.clear();
+    let mut payload = b"db-help-optout/1\n".to_vec();
+    payload.extend_from_slice(&serde_json::to_vec(&unsigned).expect("saída serializável"));
+    payload
+}
+
+fn sign_help_optout(mut optout: HelpOptOut, secret: &str) -> Result<HelpOptOut> {
+    optout.signature = sign_with(secret, &help_optout_payload(&optout))?;
+    validate_help_optout(&optout, now_secs())?;
+    Ok(optout)
+}
+
+fn validate_help_optout(optout: &HelpOptOut, now: u64) -> Result<()> {
+    if optout.version != "db-help-optout/1"
+        || !matches!(optout.action.as_str(), "" | "leave" | "return")
+        || optout.created_at > now.saturating_add(300)
+        || optout.created_at < now.saturating_sub(90 * 86_400)
+    {
+        bail!("saída de ajudante fora do formato");
+    }
+    let key = decode_hash(&optout.public_key, "public_key")?;
+    if hex_hash(hash(&key)) != optout.node_id {
+        bail!("saída de ajudante com identidade inconsistente");
+    }
+    verify_signed(
+        &optout.public_key,
+        &help_optout_payload(optout),
+        &optout.signature,
+    )
+}
+
+/// Nível de ajuda calculado das provas. `level`: 0 = sem selo,
+/// 1 = Pro, 2 = Pro Ouro. Os números são o histórico de ajuda que
+/// este computador conhece (provas sincronizadas), não um censo global.
+#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
+struct ProStatus {
+    level: u8,
+    label: String,
+    presentations: u64,
+    presentation_beneficiaries: u64,
+    chunks_served: u64,
+    receivers: u64,
+    copies_held: u64,
+    copies_bytes: u64,
+    online_hours: u64,
+    first_help_at: Option<u64>,
+    last_help_at: Option<u64>,
+    opted_out: bool,
+}
+
+/// Regra do selo (documentada na tela): Pro exige prova recente
+/// (30 dias) e ajuda de verdade — apresentações pra pelo menos 2
+/// computadores, ou cópias guardadas com entrega comprovada, ou muita
+/// entrega. Pro Ouro é o mesmo caminho com números bem maiores.
+/// Uma identidade sozinha não fabrica o selo: recibo/atestado são
+/// assinados por OUTRA pessoa e contam beneficiários distintos.
+fn pro_level(
+    presentations: u64,
+    presentation_beneficiaries: u64,
+    chunks_served: u64,
+    receivers: u64,
+    copies_held: u64,
+) -> u8 {
+    let ouro = (presentations >= 100 && presentation_beneficiaries >= 5)
+        || (copies_held >= 10 && chunks_served >= 500 && receivers >= 5)
+        || (chunks_served >= 2000 && receivers >= 10);
+    if ouro {
+        return 2;
+    }
+    let pro = (presentations >= 10 && presentation_beneficiaries >= 2)
+        || (copies_held >= 3 && chunks_served >= 10 && receivers >= 2)
+        || (chunks_served >= 100 && receivers >= 3);
+    if pro {
+        1
+    } else {
+        0
+    }
+}
+
+fn pro_label(level: u8) -> &'static str {
+    match level {
+        2 => "Pro Ouro",
+        1 => "Pro",
+        _ => "",
+    }
 }
 
 /// Item do catálogo assinado por quem guarda/publica: é o que viaja na
@@ -1364,6 +1579,12 @@ impl LocalControl {
         stats
             .receipts
             .retain(|receipt| validate_credit_receipt(receipt, now_secs()).is_ok());
+        stats
+            .help_attestations
+            .retain(|item| validate_help_attestation(item, now_secs()).is_ok());
+        stats
+            .help_optouts
+            .retain(|item| validate_help_optout(item, now_secs()).is_ok());
         // Recibos gerados pelo download por linha de comando (P2P) moram
         // num arquivo próprio e entram no gossip na próxima abertura.
         for receipts_path in [
@@ -1673,11 +1894,16 @@ impl LocalControl {
     /// lançamento assinado e idempotente por faixa (replay não duplica).
     fn earn_rendezvous_credits(&self, served_total: u64, secret: &str) {
         let buckets = served_total / 10;
+        let multiplier = self.pro_credit_multiplier();
         for bucket in 0..buckets {
             self.earn_credit(
                 format!("earn:rendezvous:{}:{bucket}", now_secs() / 3600),
-                1,
-                "servidor de encontro: apresentou computadores",
+                multiplier,
+                if multiplier > 1 {
+                    "servidor de encontro: apresentou computadores (Pro, crédito em dobro)"
+                } else {
+                    "servidor de encontro: apresentou computadores"
+                },
                 &"0".repeat(64),
                 secret,
             );
@@ -1830,7 +2056,8 @@ impl LocalControl {
         if proof.available_chunks != package.manifest.chunks {
             return 0;
         }
-        let amount = (package.manifest.chunks as u64).clamp(1, 1024);
+        let multiplier = self.pro_credit_multiplier();
+        let amount = (package.manifest.chunks as u64).clamp(1, 1024) * multiplier;
         let before = self.credit_balance();
         self.earn_credit(
             format!(
@@ -1839,7 +2066,11 @@ impl LocalControl {
                 now_secs() / 86_400
             ),
             amount,
-            "guardou cópia automática pra rede",
+            if multiplier > 1 {
+                "guardou cópia automática pra rede (Pro, crédito em dobro)"
+            } else {
+                "guardou cópia automática pra rede"
+            },
             &package.manifest.content_hash,
             secret,
         );
@@ -2294,10 +2525,17 @@ impl LocalControl {
             }
         }
         let auto = self.auto_replica_hashes();
+        let mut pro_cache: std::collections::HashMap<String, ProStatus> =
+            std::collections::HashMap::new();
         for item in &mut items {
             item.copies_on_network = self.copies_on_network(&item.content_hash);
             item.replica_target = replica_target(self.demand_for(&item.content_hash, &stats));
             item.auto_replica = auto.contains(&item.content_hash);
+            let pro = pro_cache
+                .entry(item.publisher_public_key.clone())
+                .or_insert_with(|| self.pro_status_for(&item.publisher_public_key));
+            item.publisher_pro_level = pro.level;
+            item.publisher_pro_label = pro.label.clone();
         }
         items
     }
@@ -2512,6 +2750,13 @@ impl LocalControl {
     fn ingest_credit_receipt(&self, receipt: CreditReceipt, secret: &str) -> Result<bool> {
         validate_credit_receipt(&receipt, now_secs())?;
         let is_mine = receipt.server_public_key == self.public_key;
+        // Multiplicador Pro vale pelo selo ANTES deste recibo: quem já
+        // ajuda ganha em dobro; o recibo que completa o selo paga normal.
+        let multiplier = if is_mine {
+            self.pro_credit_multiplier()
+        } else {
+            1
+        };
         {
             let mut stats = self
                 .stats
@@ -2533,9 +2778,14 @@ impl LocalControl {
                     version: "db-credit/1".into(),
                     id: format!("earn:receipt:{}", receipt.id),
                     kind: "earn".into(),
-                    amount: receipt.amount,
+                    amount: receipt.amount * multiplier,
                     reason: format!(
-                        "pedaço(s) servido(s) a outro computador (recibo de {}…)",
+                        "pedaço(s) servido(s) a outro computador{} (recibo de {}…)",
+                        if multiplier > 1 {
+                            " (Pro, crédito em dobro)"
+                        } else {
+                            ""
+                        },
                         receipt
                             .receiver_public_key
                             .chars()
@@ -2554,16 +2804,369 @@ impl LocalControl {
         Ok(true)
     }
 
+    /// Selo Pro de uma identidade, calculado só das provas assinadas
+    /// conhecidas por este computador (atestados de apresentação,
+    /// recibos de entrega e registros de cópia recentes). Saída
+    /// assinada mais nova que a última prova apaga o selo; voltar a
+    /// ajudar (prova nova ou retorno assinado + provas recentes)
+    /// restaura. Banido da rede não exibe selo.
+    fn pro_status_for_at(&self, public_key: &str, now: u64) -> ProStatus {
+        let mut status = ProStatus::default();
+        let Ok(key_bytes) = decode_hash(public_key, "public_key") else {
+            return status;
+        };
+        let node_id = hex_hash(hash(&key_bytes));
+        if self.banned_node_ids().contains(&node_id) {
+            return status;
+        }
+        let stats = self
+            .stats
+            .lock()
+            .map(|stats| stats.clone())
+            .unwrap_or_default();
+        // Último aviso assinado de saída/retorno desta identidade.
+        let latest_notice = stats
+            .help_optouts
+            .iter()
+            .filter(|notice| {
+                notice.public_key == public_key && validate_help_optout(notice, now).is_ok()
+            })
+            .max_by_key(|notice| notice.created_at);
+        let opted_out_at = latest_notice
+            .filter(|notice| notice.action != "return")
+            .map(|notice| notice.created_at);
+        let cutoff = now.saturating_sub(PRO_PROOF_WINDOW_SECS);
+        let counts = |created_at: u64| {
+            created_at >= cutoff && opted_out_at.map(|at| created_at > at).unwrap_or(true)
+        };
+        let mut hours = std::collections::HashSet::new();
+        let mut note_time = |status: &mut ProStatus, created_at: u64| {
+            status.first_help_at = Some(
+                status
+                    .first_help_at
+                    .map(|first| first.min(created_at))
+                    .unwrap_or(created_at),
+            );
+            status.last_help_at = Some(
+                status
+                    .last_help_at
+                    .map(|last| last.max(created_at))
+                    .unwrap_or(created_at),
+            );
+            if counts(created_at) {
+                hours.insert(created_at / 3600);
+            }
+        };
+        let mut beneficiaries = std::collections::HashSet::new();
+        for attestation in stats.help_attestations.iter().filter(|item| {
+            item.helper_public_key == public_key && validate_help_attestation(item, now).is_ok()
+        }) {
+            note_time(&mut status, attestation.created_at);
+            if counts(attestation.created_at) {
+                status.presentations += 1;
+                beneficiaries.insert(attestation.beneficiary_node_id.clone());
+            }
+        }
+        status.presentation_beneficiaries = beneficiaries.len() as u64;
+        let mut receivers = std::collections::HashSet::new();
+        for receipt in stats.receipts.iter().filter(|item| {
+            item.server_public_key == public_key && validate_credit_receipt(item, now).is_ok()
+        }) {
+            note_time(&mut status, receipt.created_at);
+            if counts(receipt.created_at) {
+                status.chunks_served = status.chunks_served.saturating_add(receipt.amount);
+                receivers.insert(receipt.receiver_node_id.clone());
+            }
+        }
+        status.receivers = receivers.len() as u64;
+        // Cópias guardadas: registro assinado recente de cada item.
+        let hidden = self.tombstoned_hashes();
+        let mut copies: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+        if let Ok(records) = self.catalog_records.lock() {
+            for item in records.iter().filter(|item| {
+                item.record.publisher == public_key
+                    && !hidden.contains(&item.record.content_hash)
+                    && validate_catalog_record(&item.record).is_ok()
+            }) {
+                // Recência pelo último sinal, mas prova depois de uma
+                // saída só vale com registro assinado depois dela —
+                // sincronizar registro antigo não ressuscita o selo.
+                let seen_at = item.last_seen.max(item.record.updated_at);
+                note_time(&mut status, item.record.updated_at);
+                if seen_at >= cutoff
+                    && opted_out_at
+                        .map(|at| item.record.updated_at > at)
+                        .unwrap_or(true)
+                {
+                    copies.insert(item.record.content_hash.clone(), item.record.size);
+                }
+            }
+        }
+        if public_key == self.public_key {
+            if let Ok(packages) = self.packages.lock() {
+                for package in packages.iter().filter(|package| {
+                    package.manifest.kind != "cover"
+                        && !hidden.contains(&package.manifest.content_hash)
+                }) {
+                    copies
+                        .entry(package.manifest.content_hash.clone())
+                        .or_insert(package.manifest.size);
+                }
+            }
+        }
+        status.copies_held = copies.len() as u64;
+        status.copies_bytes = copies.values().copied().sum();
+        status.online_hours = hours.len() as u64;
+        // Saiu = selo apagado até voltar a aceitar (retorno assinado),
+        // mesmo que registro antigo sincronize depois da saída.
+        status.opted_out = opted_out_at.is_some();
+        status.level = if status.opted_out {
+            0
+        } else {
+            pro_level(
+                status.presentations,
+                status.presentation_beneficiaries,
+                status.chunks_served,
+                status.receivers,
+                status.copies_held,
+            )
+        };
+        status.label = pro_label(status.level).to_string();
+        status
+    }
+
+    fn pro_status_for(&self, public_key: &str) -> ProStatus {
+        self.pro_status_for_at(public_key, now_secs())
+    }
+
+    /// Vantagem Pro valendo NESTE computador: selo por prova + papel de
+    /// ajudante aceito (encontro e/ou cópias) + não pausado. Sair do
+    /// papel ou pausar tira a vantagem na hora, sem apagar o histórico.
+    fn my_pro_active(&self) -> bool {
+        !self.paused.load(Ordering::Relaxed)
+            && (self.rendezvous_consent() == Some(true) || self.replica_consent() == Some(true))
+            && self.pro_status_for(&self.public_key).level > 0
+    }
+
+    fn pro_credit_multiplier(&self) -> u64 {
+        if self.my_pro_active() {
+            PRO_CREDIT_MULTIPLIER
+        } else {
+            1
+        }
+    }
+
+    fn ingest_help_attestation(&self, attestation: HelpAttestation) -> Result<bool> {
+        validate_help_attestation(&attestation, now_secs())?;
+        if self
+            .banned_node_ids()
+            .contains(&attestation.beneficiary_node_id)
+        {
+            bail!("atestado de computador banido foi ignorado");
+        }
+        let mut stats = self
+            .stats
+            .lock()
+            .map_err(|_| anyhow::anyhow!("ajuda bloqueada"))?;
+        if stats
+            .help_attestations
+            .iter()
+            .any(|item| item.id == attestation.id)
+        {
+            return Ok(false);
+        }
+        stats.help_attestations.push(attestation);
+        if stats.help_attestations.len() > 5000 {
+            let excess = stats.help_attestations.len() - 5000;
+            stats.help_attestations.drain(..excess);
+        }
+        self.persist_stats(&stats);
+        Ok(true)
+    }
+
+    /// Assina o atestado de quem usou o servidor de encontro de outro
+    /// computador. Um por hora por ajudante (id determinístico).
+    fn record_help_attestation(
+        &self,
+        helper_public_key: &str,
+        helper_node_id: &str,
+        rendezvous_address: &str,
+        secret: &str,
+    ) -> Result<bool> {
+        if helper_public_key == self.public_key {
+            return Ok(false);
+        }
+        let attestation = sign_help_attestation(
+            HelpAttestation {
+                version: "db-help/1".into(),
+                id: String::new(),
+                helper_public_key: helper_public_key.into(),
+                helper_node_id: helper_node_id.into(),
+                beneficiary_public_key: self.public_key.clone(),
+                beneficiary_node_id: self.node_id.clone(),
+                rendezvous_address: rendezvous_address.into(),
+                created_at: now_secs(),
+                signature: String::new(),
+            },
+            secret,
+        )?;
+        self.ingest_help_attestation(attestation)
+    }
+
+    fn ingest_help_optout(&self, notice: HelpOptOut) -> Result<bool> {
+        validate_help_optout(&notice, now_secs())?;
+        let mut stats = self
+            .stats
+            .lock()
+            .map_err(|_| anyhow::anyhow!("ajuda bloqueada"))?;
+        if stats.help_optouts.iter().any(|item| {
+            item.public_key == notice.public_key
+                && item.created_at == notice.created_at
+                && item.action == notice.action
+        }) {
+            return Ok(false);
+        }
+        // Só o aviso mais novo de cada identidade interessa.
+        stats.help_optouts.retain(|item| {
+            item.public_key != notice.public_key || item.created_at > notice.created_at
+        });
+        if stats
+            .help_optouts
+            .iter()
+            .any(|item| item.public_key == notice.public_key)
+        {
+            return Ok(false);
+        }
+        stats.help_optouts.push(notice);
+        if stats.help_optouts.len() > 1000 {
+            let excess = stats.help_optouts.len() - 1000;
+            stats.help_optouts.drain(..excess);
+        }
+        self.persist_stats(&stats);
+        Ok(true)
+    }
+
+    fn sign_and_store_help_notice(&self, action: &str, secret: &str) -> Result<()> {
+        let notice = sign_help_optout(
+            HelpOptOut {
+                version: "db-help-optout/1".into(),
+                public_key: self.public_key.clone(),
+                node_id: self.node_id.clone(),
+                action: action.into(),
+                created_at: now_secs(),
+                signature: String::new(),
+            },
+            secret,
+        )?;
+        self.ingest_help_optout(notice)?;
+        Ok(())
+    }
+
+    /// Convite aceito com um clique: vira servidor de encontro e
+    /// guardião de cópias até o limite escolhido. Nada liga sem este
+    /// aceite; cada papel continua podendo ser desligado separado.
+    fn pro_accept(&self, replica_limit_bytes: u64, secret: &str) -> Result<serde_json::Value> {
+        self.set_replica_settings(true, Some(replica_limit_bytes))?;
+        let rendezvous_note = match self.set_rendezvous_consent(true) {
+            Ok(()) => String::new(),
+            Err(error) => {
+                format!("Cópias ligadas, mas não deu pra ser servidor de encontro agora: {error}")
+            }
+        };
+        self.sign_and_store_help_notice("return", secret)?;
+        let mut view = self.pro_view();
+        view["note"] = serde_json::json!(rendezvous_note);
+        Ok(view)
+    }
+
+    /// Sair com um clique: desliga os dois papéis e avisa a rede com
+    /// saída assinada — selo e vantagem somem, histórico fica.
+    fn pro_leave(&self, secret: &str) -> Result<serde_json::Value> {
+        let limit = self.replica_limit();
+        self.set_replica_settings(false, limit)?;
+        self.set_rendezvous_consent(false)?;
+        self.sign_and_store_help_notice("leave", secret)?;
+        Ok(self.pro_view())
+    }
+
+    /// Usou o servidor de encontro de outro computador e ele respondeu?
+    /// Assina o atestado de apresentação (1 por hora por ajudante) — é
+    /// a prova que faz o selo Pro dele, sem ele declarar nada.
+    fn attest_super_peers(&self, secret: &str) {
+        let banned = self.banned_node_ids();
+        let mut seen = std::collections::HashSet::new();
+        for announcement in rendezvous_super_peer_announcements(&self.rendezvous_servers_list()) {
+            if announcement.node_id == self.node_id
+                || banned.contains(&announcement.node_id)
+                || !seen.insert(announcement.node_id.clone())
+                || seen.len() > 8
+            {
+                continue;
+            }
+            let address = announcement.rendezvous_address.clone();
+            let used = rendezvous_roundtrip(
+                &address,
+                &RendezvousRequest {
+                    kind: "query".into(),
+                    announcement: None,
+                    content_hash: None,
+                },
+                std::time::Duration::from_millis(2000),
+            )
+            .is_ok();
+            if used {
+                let _ = self.record_help_attestation(
+                    &announcement.public_key,
+                    &announcement.node_id,
+                    &address,
+                    secret,
+                );
+            }
+        }
+    }
+
+    fn pro_view(&self) -> serde_json::Value {
+        let status = self.pro_status_for(&self.public_key);
+        serde_json::json!({
+            "ok": true,
+            "status": status,
+            "active": self.my_pro_active(),
+            "paused": self.paused.load(Ordering::Relaxed),
+            "rendezvous_consent": self.rendezvous_consent(),
+            "serving": self.super_peer_serving.load(Ordering::Relaxed),
+            "served_requests": self.super_peer_served.load(Ordering::Relaxed),
+            "replica_consent": self.replica_consent(),
+            "replica_limit_bytes": self.replica_limit(),
+            "credit_multiplier": self.pro_credit_multiplier(),
+            "how": "Quem ajuda a rede vira Pro: servidor de encontro (só apresenta computadores, usa pouca internet e não guarda arquivo de ninguém) e/ou guardião de cópias (até o limite de espaço que você escolher). O selo aparece no seu nick no chat, na loja e na Administração — mas só com prova assinada de ajuda de verdade, nunca por declaração. Pro baixa na frente da fila e ganha créditos em dobro ajudando. Nada é obrigatório: aceitar e sair é um clique, e pausar o Meu PC pausa a ajuda junto.",
+            "rule": "Pro: 10 apresentações pra pelo menos 2 computadores, ou 3 cópias guardadas com entrega comprovada, ou 100 pedaços entregues pra pelo menos 3 pessoas (provas dos últimos 30 dias). Pro Ouro: números bem maiores. Sair apaga o selo até voltar a ajudar.",
+        })
+    }
+
     /// Custo de baixar: 1 crédito por pedaço. Sem saldo suficiente, a
     /// fila é lenta (prioridade menor), nunca bloqueio.
     fn download_plan(&self, content_hash: &str) -> Option<(u64, u64, bool)> {
+        let (cost, balance, priority, _) = self.download_priority(content_hash)?;
+        Some((cost, balance, priority != "slow"))
+    }
+
+    /// Fila do download: Pro ativo vai na frente (sem espera, mesmo
+    /// sem saldo), quem tem saldo vai na fila normal e quem não tem
+    /// vai na fila lenta — ninguém é bloqueado.
+    fn download_priority(&self, content_hash: &str) -> Option<(u64, u64, &'static str, u64)> {
         let cost = if let Some(package) = self.package_for_hash(Some(content_hash)) {
             package.manifest.chunks as u64
         } else {
             self.known_catalog_item(content_hash)?.record.chunks as u64
         };
         let balance = self.credit_balance();
-        Some((cost, balance, balance >= cost))
+        if self.my_pro_active() {
+            Some((cost, balance, "pro", 0))
+        } else if balance >= cost {
+            Some((cost, balance, "fast", 50))
+        } else {
+            Some((cost, balance, "slow", 250))
+        }
     }
 
     /// Gasta no fim do download o que houver de saldo (até o custo).
@@ -2974,6 +3577,11 @@ fn catalog_item(
         copies_on_network: 0,
         replica_target: replica_target(0),
         auto_replica: false,
+        publisher_public_key: meta
+            .map(|m| m.publisher.clone())
+            .unwrap_or_else(|| my_public_key.to_string()),
+        publisher_pro_level: 0,
+        publisher_pro_label: String::new(),
     }
 }
 
@@ -3042,6 +3650,9 @@ fn remote_catalog_item(
         copies_on_network: 0,
         replica_target: replica_target(0),
         auto_replica: false,
+        publisher_public_key: record.publisher.clone(),
+        publisher_pro_level: 0,
+        publisher_pro_label: String::new(),
     }
 }
 
@@ -3731,9 +4342,7 @@ const RENDEZVOUS_RATE_PER_MIN: usize = 120;
 // o primeiro servidor real subir, troque aqui (nova versão) ou adicione o
 // endereço na tela "Servidores de encontro". Ver README.
 const DEFAULT_RENDEZVOUS_SERVERS: &[&str] = &[
-    "encontro1.db-universal.exemplo:7002",
-    "encontro2.db-universal.exemplo:7002",
-    "encontro3.db-universal.exemplo:7002",
+    "https://db-universal-encontro-default-rtdb.firebaseio.com",
 ];
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
@@ -4452,6 +5061,67 @@ fn rendezvous_discover_super_peers(servers: &[String]) -> Vec<String> {
                 && !servers.contains(&address)
             {
                 found.push(address);
+            }
+        }
+    }
+    found
+}
+
+/// Anúncios assinados de super peers conhecidos (quem se oferece como
+/// servidor de encontro), conferidos na leitura.
+fn rendezvous_super_peer_announcements(servers: &[String]) -> Vec<RendezvousAnnouncement> {
+    let now = now_secs();
+    let mut found: Vec<RendezvousAnnouncement> = Vec::new();
+    for server in servers {
+        if is_firebase_server(server) {
+            if let Ok(body) = ureq::get(&format!("{}/rendezvous.json", firebase_base(server)))
+                .timeout(std::time::Duration::from_secs(15))
+                .call()
+                .and_then(|response| response.into_string().map_err(ureq::Error::from))
+            {
+                if let Ok(board) = serde_json::from_str::<
+                    std::collections::HashMap<String, serde_json::Value>,
+                >(&body)
+                {
+                    for (path_node_id, value) in board.into_iter().take(1000) {
+                        if let Ok(announcement) =
+                            serde_json::from_value::<RendezvousAnnouncement>(value)
+                        {
+                            if announcement.node_id == path_node_id
+                                && !announcement.rendezvous_address.is_empty()
+                                && validate_rendezvous_announcement(&announcement, now).is_ok()
+                                && !found
+                                    .iter()
+                                    .any(|item| item.node_id == announcement.node_id)
+                            {
+                                found.push(announcement);
+                            }
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        let Ok(response) = rendezvous_roundtrip(
+            server,
+            &RendezvousRequest {
+                kind: "query".into(),
+                announcement: None,
+                content_hash: None,
+            },
+            std::time::Duration::from_millis(2000),
+        ) else {
+            continue;
+        };
+        for peer in response.peers {
+            let announcement = peer.announcement;
+            if !announcement.rendezvous_address.is_empty()
+                && validate_rendezvous_announcement(&announcement, now).is_ok()
+                && !found
+                    .iter()
+                    .any(|item| item.node_id == announcement.node_id)
+            {
+                found.push(announcement);
             }
         }
     }
@@ -6665,26 +7335,31 @@ impl LocalControl {
 
     fn admin_view(&self, secret: &str) -> Result<serde_json::Value> {
         self.ensure_admin(secret)?;
-        let mut admin = self
-            .admin
-            .lock()
-            .map_err(|_| anyhow::anyhow!("administração bloqueada"))?;
-        let state = admin.as_mut().context("administração indisponível")?;
-        // Propostas vencidas fecham sozinhas, com registro no histórico
-        // assinado por este nó (só marca o prazo, não decide nada).
-        let now = now_secs();
-        let mut changed = false;
-        for proposal in state.proposals.iter_mut() {
-            if proposal.status == "open" && proposal.expires_at < now {
-                proposal.status = "expired".into();
-                proposal.decided_at = Some(now);
-                proposal.decision_note = Some("prazo da votação acabou".into());
-                changed = true;
+        // Clona e solta a trava antes de montar a tela: o selo Pro dos
+        // ADMs consulta governança/catálogo e travaria de novo aqui.
+        let state = {
+            let mut admin = self
+                .admin
+                .lock()
+                .map_err(|_| anyhow::anyhow!("administração bloqueada"))?;
+            let state = admin.as_mut().context("administração indisponível")?;
+            // Propostas vencidas fecham sozinhas, com registro no
+            // histórico assinado por este nó (só marca o prazo).
+            let now = now_secs();
+            let mut changed = false;
+            for proposal in state.proposals.iter_mut() {
+                if proposal.status == "open" && proposal.expires_at < now {
+                    proposal.status = "expired".into();
+                    proposal.decided_at = Some(now);
+                    proposal.decision_note = Some("prazo da votação acabou".into());
+                    changed = true;
+                }
             }
-        }
-        if changed {
-            self.persist_admin(state);
-        }
+            if changed {
+                self.persist_admin(state);
+            }
+            state.clone()
+        };
         let governance = &state.governance;
         let needed = admin_needed(governance);
         let can_vote = admin_eligible(governance, &self.public_key);
@@ -6737,13 +7412,20 @@ impl LocalControl {
             "threshold": needed,
             "voter_total": admin_voter_total(governance),
             "rules": state.rules,
-            "council": governance.council.iter().map(|member| serde_json::json!({
+            "council": governance.council.iter().map(|member| {
+                let pro = self.pro_status_for(&member.public_key);
+                serde_json::json!({
                 "member_id": member.member_id,
                 "key_short": short(&member.public_key),
                 "is_me": member.public_key == self.public_key,
                 "is_master": member.public_key == governance.master_public_key,
                 "joined_at": member.joined_at,
-            })).collect::<Vec<_>>(),
+                "pro_level": pro.level,
+                "pro_label": pro.label,
+            })}).collect::<Vec<_>>(),
+            "master_pro_level": self.pro_status_for(&governance.master_public_key).level,
+            "master_pro_label": self.pro_status_for(&governance.master_public_key).label,
+            "my_pro": self.pro_view(),
             "proposals": proposals,
             "history": state.history.iter().rev().take(50).map(|decision| serde_json::json!({
                 "proposal_id": decision.proposal_id,
@@ -8416,6 +9098,8 @@ impl LocalControl {
                 "removed": is_removed,
                 "mine": message.public_key == self.public_key,
                 "author_is_adm": self.chat_is_adm(&governance, &message.public_key),
+                "author_pro_level": self.pro_status_for(&message.public_key).level,
+                "author_pro_label": self.pro_status_for(&message.public_key).label,
                 "created_at": message.created_at,
             }))
         };
@@ -8559,6 +9243,12 @@ struct SyncBundle {
     receipts: Vec<CreditReceipt>,
     #[serde(default)]
     ratings: Vec<RatingRecord>,
+    // Provas do selo Pro: atestados de apresentação e saídas/retornos
+    // assinados. Viajam como o resto, conferidos na chegada.
+    #[serde(default)]
+    help_attestations: Vec<HelpAttestation>,
+    #[serde(default)]
+    help_optouts: Vec<HelpOptOut>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
@@ -8573,6 +9263,8 @@ struct SyncReport {
     chat_moderation: usize,
     receipts: usize,
     ratings: usize,
+    help_attestations: usize,
+    help_optouts: usize,
     invalid: usize,
 }
 
@@ -8588,6 +9280,8 @@ impl SyncReport {
         self.chat_moderation += other.chat_moderation;
         self.receipts += other.receipts;
         self.ratings += other.ratings;
+        self.help_attestations += other.help_attestations;
+        self.help_optouts += other.help_optouts;
         self.invalid += other.invalid;
     }
 }
@@ -8756,6 +9450,12 @@ impl LocalControl {
             for rating in stats.ratings.iter().rev().take(100) {
                 have.push(sync_have_key("n", &sync_digest(rating)));
             }
+            for item in stats.help_attestations.iter().rev().take(200) {
+                have.push(sync_have_key("help", &item.id));
+            }
+            for item in stats.help_optouts.iter().rev().take(100) {
+                have.push(sync_have_key("optout", &sync_digest(item)));
+            }
         }
         have
     }
@@ -8851,7 +9551,7 @@ impl LocalControl {
         } else {
             ChatSyncBundle::default()
         };
-        let (receipts, ratings) = self
+        let (receipts, ratings, help_attestations, help_optouts) = self
             .stats
             .lock()
             .map(|stats| {
@@ -8871,6 +9571,21 @@ impl LocalControl {
                         .take(SYNC_MAX_RATINGS)
                         .cloned()
                         .collect(),
+                    stats
+                        .help_attestations
+                        .iter()
+                        .rev()
+                        .filter(|item| missing("help", &item.id))
+                        .take(SYNC_MAX_HELP)
+                        .cloned()
+                        .collect(),
+                    stats
+                        .help_optouts
+                        .iter()
+                        .filter(|item| missing("optout", &sync_digest(item)))
+                        .take(SYNC_MAX_HELP)
+                        .cloned()
+                        .collect(),
                 )
             })
             .unwrap_or_default();
@@ -8886,6 +9601,8 @@ impl LocalControl {
             chat,
             receipts,
             ratings,
+            help_attestations,
+            help_optouts,
         }
     }
 
@@ -9281,6 +9998,21 @@ impl LocalControl {
                 Err(_) => report.invalid += 1,
             }
         }
+        // Provas do selo Pro (atestados e saídas/retornos assinados).
+        for item in bundle.help_attestations.into_iter().take(SYNC_MAX_HELP) {
+            match self.ingest_help_attestation(item) {
+                Ok(true) => report.help_attestations += 1,
+                Ok(false) => {}
+                Err(_) => report.invalid += 1,
+            }
+        }
+        for item in bundle.help_optouts.into_iter().take(SYNC_MAX_HELP) {
+            match self.ingest_help_optout(item) {
+                Ok(true) => report.help_optouts += 1,
+                Ok(false) => {}
+                Err(_) => report.invalid += 1,
+            }
+        }
         // Chat geral + moderação no mesmo pacote (sala de ADMs vai pelo
         // pedido assinado separado, como já era).
         if !bundle.chat.messages.is_empty() || !bundle.chat.moderation.is_empty() {
@@ -9377,6 +10109,7 @@ impl LocalControl {
         if self.paused.load(Ordering::Relaxed) {
             return total;
         }
+        self.attest_super_peers(secret);
         let mut peers = load_peer_catalog();
         for peer in rendezvous_query_all(&self.rendezvous_servers_list(), None, &self.node_id) {
             if !peers.iter().any(|known| known.address == peer.address) {
@@ -12918,7 +13651,8 @@ fn serve_connection(
                         "ok": true,
                         "balance": control.credit_balance(),
                         "entries": entries,
-                        "how": "Você ganha 1 crédito por pedaço (1 MiB) que seu computador entrega a outra pessoa — quem recebe assina um recibo e o crédito entra quando os computadores se sincronizam. Baixar custa 1 crédito por pedaço. Sem crédito o download entra na fila lenta, nunca é bloqueado. Crédito não é dinheiro: não compra nem vende."
+                        "pro": control.pro_view(),
+                        "how": "Você ganha 1 crédito por pedaço (1 MiB) que seu computador entrega a outra pessoa — quem recebe assina um recibo e o crédito entra quando os computadores se sincronizam. Quem é Pro (ajuda a rede como servidor de encontro e/ou guardando cópias, com prova assinada) ganha em dobro e baixa na frente da fila. Baixar custa 1 crédito por pedaço. Sem crédito o download entra na fila lenta, nunca é bloqueado. Crédito não é dinheiro: não compra nem vende."
                     }),
                     origin,
                 )
@@ -12932,16 +13666,17 @@ fn serve_connection(
                 }
                 match serde_json::from_slice::<PlanRequest>(&body)
                     .ok()
-                    .and_then(|request| control.download_plan(&request.content_hash))
+                    .and_then(|request| control.download_priority(&request.content_hash))
                 {
-                    Some((cost, balance, fast)) => local_json(
+                    Some((cost, balance, priority, delay_ms)) => local_json(
                         &mut stream,
                         serde_json::json!({
                             "ok": true,
                             "cost": cost,
                             "balance": balance,
-                            "priority": if fast { "fast" } else { "slow" },
-                            "delay_ms": if fast { 0 } else { 250 },
+                            "priority": priority,
+                            "delay_ms": delay_ms,
+                            "pro": control.pro_view(),
                         }),
                         origin,
                     ),
@@ -13226,6 +13961,40 @@ fn serve_connection(
                             origin,
                         )
                     }
+                    _ => local_error(&mut stream, "400 Bad Request", "pedido inválido", origin),
+                }
+            }
+            ("GET", "/local/v1/pro") => local_json(&mut stream, control.pro_view(), origin),
+            ("POST", "/local/v1/pro") => {
+                let length = content_length.unwrap_or(0) as usize;
+                let body = read_exact_body(&mut stream, &initial_body, length, 16 * 1024)?;
+                #[derive(Deserialize)]
+                struct ProEdit {
+                    action: String,
+                    #[serde(default)]
+                    replica_limit_bytes: Option<u64>,
+                }
+                match serde_json::from_slice::<ProEdit>(&body) {
+                    Ok(edit) if edit.action == "accept" => {
+                        match control.pro_accept(
+                            edit.replica_limit_bytes.unwrap_or(10 * 1024 * 1024 * 1024),
+                            secret,
+                        ) {
+                            Ok(view) => local_json(&mut stream, view, origin),
+                            Err(error) => local_error(
+                                &mut stream,
+                                "400 Bad Request",
+                                &error.to_string(),
+                                origin,
+                            ),
+                        }
+                    }
+                    Ok(edit) if edit.action == "leave" => match control.pro_leave(secret) {
+                        Ok(view) => local_json(&mut stream, view, origin),
+                        Err(error) => {
+                            local_error(&mut stream, "400 Bad Request", &error.to_string(), origin)
+                        }
+                    },
                     _ => local_error(&mut stream, "400 Bad Request", "pedido inválido", origin),
                 }
             }
@@ -20393,6 +21162,228 @@ mod tests {
         fresh
             .restore_account_backup(&backup, "senha-master-forte", true)
             .unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+    fn pro_test_attestation(
+        helper: &NodeIdentity,
+        beneficiary: &NodeIdentity,
+        created_at: u64,
+    ) -> HelpAttestation {
+        sign_help_attestation(
+            HelpAttestation {
+                version: "db-help/1".into(),
+                id: String::new(),
+                helper_public_key: helper.public_key.clone(),
+                helper_node_id: helper.node_id.clone(),
+                beneficiary_public_key: beneficiary.public_key.clone(),
+                beneficiary_node_id: beneficiary.node_id.clone(),
+                rendezvous_address: "203.0.113.7:7002".into(),
+                created_at,
+                signature: String::new(),
+            },
+            &beneficiary.secret,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn pro_badge_only_with_signed_proof_priority_and_multiplier() {
+        // Regra pura: declaração não entra, só números de prova.
+        assert_eq!(pro_level(0, 0, 0, 0, 0), 0);
+        assert_eq!(pro_level(10, 1, 0, 0, 0), 0); // 1 beneficiário só não basta
+        assert_eq!(pro_level(10, 2, 0, 0, 0), 1);
+        assert_eq!(pro_level(0, 0, 10, 2, 3), 1);
+        assert_eq!(pro_level(100, 5, 0, 0, 0), 2);
+
+        let root =
+            std::env::temp_dir().join(format!("db-pro-test-{}-{}", std::process::id(), now_secs()));
+        let manifest = manifest_from_bytes("jogo.zip".into(), &vec![7_u8; CHUNK_SIZE + 5]);
+        let helper = rendezvous_test_identity(0xc1);
+        let beneficiary_a = rendezvous_test_identity(0xc2);
+        let beneficiary_b = rendezvous_test_identity(0xc3);
+        let control = chat_test_control(&root, "helper", &helper, &manifest);
+        let now = now_secs();
+
+        // Sem prova: sem selo, fila lenta sem saldo.
+        assert_eq!(control.pro_status_for(&helper.public_key).level, 0);
+        let (_, _, priority, delay) = control.download_priority(&manifest.content_hash).unwrap();
+        assert_eq!((priority, delay), ("slow", 250));
+
+        // Atestado forjado (assinatura não confere) não entra nem dá selo.
+        let mut forged = pro_test_attestation(&helper, &beneficiary_a, now);
+        forged.rendezvous_address = "203.0.113.99:7002".into();
+        assert!(control.ingest_help_attestation(forged).is_err());
+        assert_eq!(control.pro_status_for(&helper.public_key).level, 0);
+
+        // 10 apresentações provadas pra 2 computadores = Pro.
+        for hour in 0..5 {
+            for beneficiary in [&beneficiary_a, &beneficiary_b] {
+                assert!(control
+                    .ingest_help_attestation(pro_test_attestation(
+                        &helper,
+                        beneficiary,
+                        now - hour * 3600,
+                    ))
+                    .unwrap());
+            }
+        }
+        // Replay do mesmo atestado não duplica a contagem.
+        assert!(!control
+            .ingest_help_attestation(pro_test_attestation(&helper, &beneficiary_a, now))
+            .unwrap());
+        let status = control.pro_status_for(&helper.public_key);
+        assert_eq!(status.level, 1);
+        assert_eq!(status.label, "Pro");
+        assert_eq!(status.presentations, 10);
+        assert_eq!(status.presentation_beneficiaries, 2);
+        assert!(status.online_hours >= 5);
+
+        // Selo sem papel aceito ainda não dá vantagem neste PC.
+        assert!(!control.my_pro_active());
+        let (_, _, priority, _) = control.download_priority(&manifest.content_hash).unwrap();
+        assert_eq!(priority, "slow");
+
+        // Aceitar o convite liga os papéis e a vantagem: frente da fila
+        // mesmo sem saldo e crédito em dobro ajudando.
+        control.serve_port.store(
+            TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port()
+                .saturating_sub(2) as u64,
+            Ordering::Relaxed,
+        );
+        let view = control
+            .pro_accept(64 * 1024 * 1024, &helper.secret)
+            .unwrap();
+        assert_eq!(view["active"], true);
+        assert_eq!(view["credit_multiplier"], 2);
+        assert_eq!(control.rendezvous_consent(), Some(true));
+        assert_eq!(control.replica_consent(), Some(true));
+        let (_, _, priority, delay) = control.download_priority(&manifest.content_hash).unwrap();
+        assert_eq!((priority, delay), ("pro", 0));
+        // Recibo de entrega paga em dobro pro Pro ativo.
+        let receipt = sign_credit_receipt(
+            CreditReceipt {
+                version: "db-credit-receipt/1".into(),
+                id: String::new(),
+                server_public_key: helper.public_key.clone(),
+                server_node_id: helper.node_id.clone(),
+                receiver_public_key: beneficiary_a.public_key.clone(),
+                receiver_node_id: beneficiary_a.node_id.clone(),
+                content_hash: manifest.content_hash.clone(),
+                chunk_indexes: vec![0, 1],
+                chunk_hashes: manifest.chunk_hashes.clone(),
+                amount: 2,
+                created_at: now,
+                signature: String::new(),
+            },
+            &beneficiary_a.secret,
+        )
+        .unwrap();
+        assert!(control
+            .ingest_credit_receipt(receipt, &helper.secret)
+            .unwrap());
+        assert_eq!(control.credit_balance(), 4);
+
+        // Pausar tira a vantagem na hora (ajuda respeita a pausa).
+        control.paused.store(true, Ordering::Relaxed);
+        assert!(!control.my_pro_active());
+        control.paused.store(false, Ordering::Relaxed);
+        assert!(control.my_pro_active());
+
+        // Sair com um clique: papéis desligados, selo e vantagem somem.
+        let view = control.pro_leave(&helper.secret).unwrap();
+        assert_eq!(view["active"], false);
+        assert_eq!(view["status"]["level"], 0);
+        assert_eq!(control.rendezvous_consent(), Some(false));
+        assert_eq!(control.replica_consent(), Some(false));
+        let (_, balance, priority, _) = control.download_priority(&manifest.content_hash).unwrap();
+        assert_eq!(balance, 4);
+        assert_eq!(priority, "fast"); // saldo paga a fila normal, sem Pro
+
+        // Outro computador que recebe a saída assinada também apaga o
+        // selo; saída forjada é recusada.
+        let other = chat_test_control(&root, "other", &beneficiary_a, &manifest);
+        let bundle = control.sync_bundle(&std::collections::HashSet::new(), &helper.secret);
+        assert_eq!(bundle.help_attestations.len(), 10);
+        assert_eq!(bundle.help_optouts.len(), 1);
+        let report = other
+            .sync_merge_bundle(bundle, "127.0.0.1:7000", &beneficiary_a.secret, true)
+            .unwrap();
+        assert_eq!(report.help_attestations, 10);
+        assert_eq!(report.help_optouts, 1);
+        assert_eq!(other.pro_status_for(&helper.public_key).level, 0);
+        assert!(other.pro_status_for(&helper.public_key).opted_out);
+        let mut forged_optout = other.stats.lock().unwrap().help_optouts[0].clone();
+        forged_optout.created_at += 60;
+        assert!(other.ingest_help_optout(forged_optout).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn pro_copies_and_delivery_path_and_old_proof_expires() {
+        let root = std::env::temp_dir().join(format!(
+            "db-pro-copies-test-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let manifest = manifest_from_bytes("jogo.zip".into(), b"conteudo");
+        let helper = rendezvous_test_identity(0xd1);
+        let receiver_a = rendezvous_test_identity(0xd2);
+        let receiver_b = rendezvous_test_identity(0xd3);
+        let control = chat_test_control(&root, "helper", &helper, &manifest);
+        let now = now_secs();
+        // 3 cópias guardadas (registros assinados recentes).
+        for index in 0..3 {
+            let item = manifest_from_bytes(
+                format!("item-{index}.zip"),
+                format!("conteudo-{index}").as_bytes(),
+            );
+            control
+                .catalog_records
+                .lock()
+                .unwrap()
+                .push(replica_test_record(&helper, &item, "127.0.0.1:7000"));
+        }
+        // Cópia sozinha, sem entrega comprovada, ainda não é Pro.
+        assert_eq!(control.pro_status_for(&helper.public_key).copies_held, 4);
+        assert_eq!(control.pro_status_for(&helper.public_key).level, 0);
+        // Entrega comprovada pra 2 pessoas completa o selo.
+        for receiver in [&receiver_a, &receiver_b] {
+            let receipt = sign_credit_receipt(
+                CreditReceipt {
+                    version: "db-credit-receipt/1".into(),
+                    id: String::new(),
+                    server_public_key: helper.public_key.clone(),
+                    server_node_id: helper.node_id.clone(),
+                    receiver_public_key: receiver.public_key.clone(),
+                    receiver_node_id: receiver.node_id.clone(),
+                    content_hash: manifest.content_hash.clone(),
+                    chunk_indexes: vec![0, 1, 2, 3, 4],
+                    chunk_hashes: vec![hex_hash(hash(b"a")); 5],
+                    amount: 5,
+                    created_at: now,
+                    signature: String::new(),
+                },
+                &receiver.secret,
+            )
+            .unwrap();
+            assert!(control
+                .ingest_credit_receipt(receipt, &helper.secret)
+                .unwrap());
+        }
+        let status = control.pro_status_for(&helper.public_key);
+        assert_eq!(status.level, 1);
+        assert_eq!(status.chunks_served, 10);
+        assert_eq!(status.receivers, 2);
+        // Prova velha (fora dos 30 dias) não mantém selo pra sempre.
+        let later = now + PRO_PROOF_WINDOW_SECS + 86_400;
+        assert_eq!(
+            control.pro_status_for_at(&helper.public_key, later).level,
+            0
+        );
         fs::remove_dir_all(root).unwrap();
     }
 }

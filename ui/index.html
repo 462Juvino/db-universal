@@ -73,6 +73,7 @@ details{margin-top:42px;background:var(--panel);border:1px solid var(--line);bor
 .chat-head{font-size:13px;color:var(--muted);display:flex;gap:6px;flex-wrap:wrap;align-items:center}
 .chat-head b{color:var(--text);font-size:14px}
 .chat-adm-badge{background:linear-gradient(135deg,var(--accent),var(--accent2));color:#04140f;border-radius:99px;padding:1px 8px;font-size:11px;font-weight:900}
+.pro-badge{background:linear-gradient(135deg,#f59e0b,#facc15);color:#231a02;border-radius:99px;padding:1px 8px;font-size:11px;font-weight:900;white-space:nowrap}
 .chat-text{white-space:pre-wrap;overflow-wrap:anywhere;margin-top:3px}
 .chat-mod{display:inline-flex;gap:5px;flex-wrap:wrap}
 .chat-mod button{padding:3px 9px;font-size:12px;border-radius:99px}
@@ -88,7 +89,7 @@ footer{text-align:center;color:var(--muted);padding:28px;border-top:1px solid #f
 <body>
 <header><div class="bar">
   <div class="logo"><span class="logo-mark">DB</span> DB Universal</div>
-  <nav aria-label="Áreas"><a href="#loja">Loja</a><a href="#biblioteca">Minha biblioteca</a><a href="#creditos">Meus créditos</a><a href="#copias">Cópias na rede</a><a href="#conta">Minha conta</a><a href="#adicionar">Adicionar arquivo ou pasta</a><a href="#encontro">Servidores de encontro</a><a href="#chat">💬 Chat</a><a href="#administracao">Administração</a><a href="#apoiar">💛 Apoiar o criador</a></nav>
+  <nav aria-label="Áreas"><a href="#loja">Loja</a><a href="#biblioteca">Minha biblioteca</a><a href="#creditos">Meus créditos</a><a href="#copias">Cópias na rede</a><a href="#pro">⭐ Virar Pro</a><a href="#conta">Minha conta</a><a href="#adicionar">Adicionar arquivo ou pasta</a><a href="#encontro">Servidores de encontro</a><a href="#chat">💬 Chat</a><a href="#administracao">Administração</a><a href="#apoiar">💛 Apoiar o criador</a></nav>
   <div class="spacer"></div>
   <span class="status-pill"><span class="dot" id="statusDot"></span><span id="statusText">Procurando o programa…</span></span>
   <button class="ghost" id="openTutorial" type="button">Como funciona?</button>
@@ -167,6 +168,22 @@ footer{text-align:center;color:var(--muted);padding:28px;border-top:1px solid #f
         <button id="replicaRun" type="button">Procurar itens precisando de cópia agora</button>
       </div>
       <div id="replicaItems"></div>
+    </div>
+  </section>
+
+  <section id="pro">
+    <div class="section-head"><div><h2>⭐ Ajudar a rede e virar Pro</h2><p>Quem ajuda ganha selo no nick, baixa na frente da fila e ganha créditos em dobro. Nada é obrigatório.</p></div></div>
+    <div class="card" style="padding:20px">
+      <p style="margin-top:0" id="proHow">Ajudar é ser <b>servidor de encontro</b> (só apresenta os computadores, usa pouca internet e não guarda arquivo de ninguém) e/ou <b>guardar cópias</b> de itens até o limite que você escolher. O selo <b>Pro</b> aparece no seu nick no chat, na loja e na Administração — mas só com <b>prova assinada</b> de ajuda de verdade (quem foi apresentado ou recebeu pedaços assina a prova), nunca por declaração. Pausar o “Meu PC” pausa a ajuda junto.</p>
+      <p id="proState">Carregando…</p>
+      <p class="meta" id="proRule"></p>
+      <div class="limit">
+        <label for="proLimit">Guardar cópias usando no máximo</label>
+        <input id="proLimit" type="range" min="1" max="100" step="1" value="10" aria-label="Limite de espaço pras cópias em gigabytes">
+        <output id="proLimitValue">10 GB</output>
+        <button class="primary" id="proAccept" type="button">Aceito ajudar e virar Pro</button>
+        <button class="ghost" id="proLeave" type="button">Sair do papel de ajudante</button>
+      </div>
     </div>
   </section>
 
@@ -403,7 +420,7 @@ function cardHtml(item,library=false){
    <div class="meta">${esc(item.title)} · ${bytes(item.size)}</div>
    <div>${starsHtml(item)} <span class="meta">${item.rating_count?item.rating_average.toFixed(1).replace(".",",")+" · "+item.rating_count+(item.rating_count===1?" avaliação":" avaliações"):"Sem avaliações ainda"}</span></div>
    <div class="meta" title="Contagem deste computador: ${item.downloads_local||0} baixado(s) nesta tela e ${item.downloads_served||0} entregue(s) por completo a outras pessoas">⬇ ${item.downloads||0} download(s) neste computador</div>
-   <div class="meta">🗂️ Cópias na rede: ${item.copies_on_network||0} computador(es) guardam este item (meta ${item.replica_target||3})${item.auto_replica?" · cópia automática neste PC ✓":""}</div>
+   <div class="meta">🗂️ Cópias na rede: ${item.copies_on_network||0} computador(es) guardam este item (meta ${item.replica_target||3})${item.auto_replica?" · cópia automática neste PC ✓":""}${item.publisher_pro_level?` · <span class="pro-badge">⭐ ${esc(item.publisher_pro_label)}</span> de quem guarda`:""}</div>
    <div class="rate" aria-label="Avaliar ${esc(item.title)}"><span>Sua nota:</span>${[1,2,3,4,5].map(n=>`<button type="button" data-rate="${item.content_hash}" data-stars="${n}" class="${item.my_rating&&n<=item.my_rating?"on":""}" title="${n} estrela(s)">${item.my_rating&&n<=item.my_rating?"★":"☆"}</button>`).join("")}</div>
    <div class="${ready||item.remote?"ready":"missing"}">${item.remote?"🌐 Na rede, pronto para baixar":ready?"✓ Pronto para baixar":"⚠ Faltando pedaços ("+Math.round(item.availability_percent)+"%)"}</div>
    <div class="meta">${item.remote?"Guardado em outro computador da rede":library?"Guardado neste computador":"Disponível na sua biblioteca"}</div>
@@ -455,7 +472,8 @@ async function startDownload(hash){
  if(!writable&&item.size>512*1024*1024&&!confirm("Este arquivo é grande ("+bytes(item.size)+") e este navegador vai juntar tudo na memória antes de salvar, o que pode travar a aba. No Chrome ou Edge ele salva direto no disco, sem esse limite. Continuar mesmo assim?"))return;
  let plan=null;
  try{plan=await localPost("/local/v1/download-plan",{content_hash:hash})}catch{}
- if(plan&&plan.priority==="slow")notice("Você tem "+plan.balance+" crédito(s) e este download custa "+plan.cost+": ele vai pela fila lenta, sem bloquear. Deixe o programa compartilhando para ganhar créditos e baixar rápido da próxima vez.","");
+ if(plan&&plan.priority==="pro")toast("⭐ Download Pro: você ajuda a rede, então baixa na frente da fila.");
+ else if(plan&&plan.priority==="slow")notice("Você tem "+plan.balance+" crédito(s) e este download custa "+plan.cost+": ele vai pela fila lenta, sem bloquear. Ajude a rede e vire Pro pra baixar na frente da fila e ganhar créditos em dobro.","");
  downloads.set(hash,{delayMs:plan?plan.delay_ms:0,parts:[],writable,folder:folderDir?{root:folderDir,buffer:new Uint8Array(0),index:null,entry:0,remaining:0,writable:null,pos:0}:null,next:0,total:item.chunks,paused:false,done:false,name:item.title,size:item.size,bytes:0,at:Date.now()});
  draw();runDownload(hash);
 }
@@ -585,7 +603,7 @@ function drawAdmin(){
  if(!adminData){area.innerHTML=`<div class="empty"><strong>Administração indisponível</strong>Abra o programa neste computador para ver os ADMs e as votações.</div>`;return}
  const a=adminData;
  const roleText=a.my_role==="master"?"Você é o ADM master (fundador) 👑":a.my_role==="adm"?"Você é ADM do conselho 🗳️":"Você está vendo como usuário comum: pode acompanhar tudo, mas quem vota são os ADMs.";
- const council=a.council.length?a.council.map(m=>`<span class="adm-chip">${esc(m.member_id)}${m.is_master?" 👑":""}${m.is_me?" (você)":""} <small>${esc(m.key_short)}…</small></span>`).join(""):`<p>Nenhum ADM no conselho ainda. ${a.master_is_me?"Adicione pessoas de confiança com uma proposta abaixo; com pelo menos 2 ADMs além de você, ative o conselho e as decisões passam a ser por votação.":""}</p>`;
+ const council=a.council.length?a.council.map(m=>`<span class="adm-chip">${esc(m.member_id)}${m.pro_level?` <span class="pro-badge">⭐ ${esc(m.pro_label)}</span>`:""}${m.is_master?" 👑":""}${m.is_me?" (você)":""} <small>${esc(m.key_short)}…</small></span>`).join(""):`<p>Nenhum ADM no conselho ainda. ${a.master_is_me?"Adicione pessoas de confiança com uma proposta abaixo; com pelo menos 2 ADMs além de você, ative o conselho e as decisões passam a ser por votação.":""}</p>`;
  const proposals=a.proposals.length?a.proposals.map(pr=>{
   const canVote=a.can_vote&&pr.status==="open"&&pr.my_vote==null;
   const myVote=pr.my_vote==null?"":`<p>Seu voto: <b>${pr.my_vote?"a favor ✓":"contra ✗"}</b></p>`;
@@ -618,7 +636,7 @@ function drawAdmin(){
  area.innerHTML=`
   <div class="admin-box"><h3>${a.mode==="council"?"Conselho de ADMs ativo 🗳️":"Modo fundador 👑"}</h3>
    <p>${esc(a.how)}</p><p><b>${esc(roleText)}</b></p>
-   <p>ADM master (fundador): <b>${esc(a.master_short)}…</b>${a.master_is_me?" (você)":""} · Quórum atual: <b>${a.threshold} voto(s) a favor</b> de ${a.voter_total} votante(s).</p>
+   <p>ADM master (fundador): <b>${esc(a.master_short)}…</b>${a.master_pro_level?` <span class="pro-badge">⭐ ${esc(a.master_pro_label)}</span>`:""}${a.master_is_me?" (você)":""} · Quórum atual: <b>${a.threshold} voto(s) a favor</b> de ${a.voter_total} votante(s).</p>
    <p>Regra atual: ${esc(a.rules)}</p>
    <h3 style="margin-top:16px">ADMs do conselho</h3><div class="adm-list">${council}</div>
    <p>${esc(a.scope_note)}</p></div>
@@ -731,15 +749,55 @@ $("#restoreForm").onsubmit=async e=>{
  }
 };
 
+// Selo Pro: convite fácil, histórico de ajuda e sair com um clique.
+let proData=null;
+function drawPro(){
+ const box=$("#proState");if(!box)return;
+ if(!proData){box.textContent="Pro indisponível agora.";return}
+ const p=proData,st=p.status||{};
+ if(p.how)$("#proHow").textContent=p.how;
+ if(p.rule)$("#proRule").textContent=p.rule;
+ const helping=p.rendezvous_consent===true||p.replica_consent===true;
+ const badge=st.level?`<span class="pro-badge">⭐ ${esc(st.label)}</span> `:"";
+ const history=`Histórico de ajuda (provas dos últimos 30 dias): <b>${st.presentations||0}</b> apresentação(ões) pra ${st.presentation_beneficiaries||0} computador(es), <b>${st.chunks_served||0}</b> pedaço(s) entregue(s) pra ${st.receivers||0} pessoa(s), <b>${st.copies_held||0}</b> cópia(s) guardada(s) (${bytes(st.copies_bytes||0)}), ativo em ${st.online_hours||0} hora(s) diferente(s).`;
+ box.innerHTML=(p.active?`✅ ${badge}Você é Pro e a vantagem está valendo: download na frente da fila e créditos em dobro (×${p.credit_multiplier}).`
+  :st.level?`${badge}Você já tem o selo por prova de ajuda${p.paused?" — mas está pausado agora, então a vantagem espera você continuar":" — aceite ajudar abaixo pra vantagem valer"}.`
+  :helping?`🤝 Você está ajudando a rede${p.serving?" como servidor de encontro":""}${p.replica_consent===true?" guardando cópias":""}. O selo Pro chega quando as provas assinadas de ajuda atingirem a regra abaixo — apresentações feitas: <b>${p.served_requests||0}</b>.`
+  :"Você ainda não está ajudando. Aceitar é um clique, você escolhe o limite de espaço, e sair também é um clique — sem obrigação nenhuma.")
+  +`<br><span class="meta">${history}</span>`;
+ if(p.replica_limit_bytes&&document.activeElement!==$("#proLimit")){
+  const gb=Math.max(1,Math.min(100,Math.round(p.replica_limit_bytes/(1024**3))));
+  $("#proLimit").value=gb;$("#proLimitValue").textContent=gb+" GB";
+ }
+ $("#proLeave").disabled=!helping;
+}
+async function loadPro(){
+ try{proData=await getJson("/local/v1/pro");drawPro()}catch{proData=null;drawPro()}
+}
+$("#proLimit").oninput=e=>$("#proLimitValue").textContent=e.target.value+" GB";
+$("#proAccept").onclick=async()=>{
+ try{proData=await localPost("/local/v1/pro",{action:"accept",replica_limit_bytes:Number($("#proLimit").value)*1024**3});
+  drawPro();loadRendezvous();loadReplication();
+  toast(proData.note||"Obrigado! Seu computador agora ajuda a rede ⭐ O selo Pro vem com as provas de ajuda.")}
+ catch(e){notice("Não consegui ligar a ajuda: "+e.message,"bad")}
+};
+$("#proLeave").onclick=async()=>{
+ try{proData=await localPost("/local/v1/pro",{action:"leave"});
+  drawPro();loadRendezvous();loadReplication();
+  toast("Você saiu do papel de ajudante. Selo e vantagem desligados — pode voltar quando quiser.")}
+ catch(e){notice("Não consegui sair: "+e.message,"bad")}
+};
+
 async function refresh(showError=false){
  try{
   const [catalog,status,credits,admin,chat]=await Promise.all([getJson("/api/v1/catalog"),getJson("/local/v1/status"),getJson("/local/v1/credits").catch(()=>null),getJson("/local/v1/admin").catch(()=>null),getJson("/local/v1/chat").catch(()=>null)]);
   if(chat){chatData=chat;drawChat()}
-  adminData=admin;drawAdmin();loadReplication();
+  adminData=admin;drawAdmin();loadReplication();loadPro();
   items=Array.isArray(catalog.items)?catalog.items:[];localStatus=status;
   draw();drawStatus();hideNotice();
   if(credits){
    $("#creditBalance").textContent=credits.balance;
+   if(credits.pro){proData=credits.pro;drawPro()}
    if(credits.how)$("#creditHow").textContent=credits.how;
    $("#creditEntries").innerHTML=credits.entries.length?credits.entries.map(e=>`<p style="margin:6px 0">${e.kind==="earn"?"＋":"−"} ${e.amount} crédito(s) — ${esc(e.reason)}${e.origin?" · recibo de "+esc(e.origin)+"…":""} <span class="meta">${new Date(e.created_at*1000).toLocaleString("pt-BR")}</span></p>`).join(""):"<p>Nenhum movimento ainda. Deixe o programa aberto compartilhando para começar a ganhar.</p>";
   }
@@ -1076,7 +1134,7 @@ function drawChat(){
    </span>`:"";
   const localMute=m.mine?"":`<span class="chat-mod"><button type="button" data-chat-mute-local="${esc(m.public_key)}" title="Esconder as mensagens desta pessoa só neste computador">${(c.muted_local||[]).includes(m.public_key)?"🔊 Mostrar pra mim":"🔇 Silenciar pra mim"}</button></span>`;
   return `<div class="chat-msg${m.mine?" mine":""}${m.removed?" removed":""}">
-   <div class="chat-head"><b>${esc(m.nick)}</b>${m.author_is_adm?` <span class="chat-adm-badge">ADM</span>`:""} <span class="meta">#${esc(m.node_short)} · ${chatTime(m.created_at)}</span>${mod}${localMute}</div>
+   <div class="chat-head"><b>${esc(m.nick)}</b>${m.author_pro_level?` <span class="pro-badge" title="Ajuda a rede com prova assinada">⭐ ${esc(m.author_pro_label)}</span>`:""}${m.author_is_adm?` <span class="chat-adm-badge">ADM</span>`:""} <span class="meta">#${esc(m.node_short)} · ${chatTime(m.created_at)}</span>${mod}${localMute}</div>
    <div class="chat-text">${esc(m.text)}</div>
   </div>`}).join(""):`<p class="meta">${chatRoom==="adms"?"Nenhuma mensagem dos ADMs ainda. Esta sala é cifrada: só ADM lê.":"Nenhuma mensagem ainda. Seja a primeira pessoa a falar! 👋"}</p>`;
  box.scrollTop=box.scrollHeight;
@@ -1151,6 +1209,7 @@ const tutorialSteps=[
  {icon:"💬",title:"Chat da comunidade",text:"Na área Chat você conversa com todo mundo, sem servidor central: as mensagens viajam entre os computadores e são assinadas pelo seu nick. ADMs têm uma sala cifrada só deles e cuidam da moderação: apagar mensagem ofensiva, silenciar e banir do chat."},
  {icon:"💛",title:"Gratuito, com doação voluntária",text:"O DB é feito por uma pessoa só. Se ele te ajudar, você pode doar qualquer valor via Pix na área “Apoiar o criador” — coloque seu nick na doação. Doação é separada dos créditos da rede."},
  {icon:"🗂️",title:"Cópias que protegem a rede",text:"Na área “Cópias na rede” você pode aceitar guardar cópias de itens raros ou muito pedidos, até o limite que escolher, ganhando créditos. Assim o arquivo não some quando alguém desliga o PC."},
+ {icon:"⭐",title:"Ajudar vira Pro",text:"Na área “Virar Pro” você pode aceitar ajudar a rede: seu PC apresenta computadores e guarda cópias até o limite que você escolher. Com prova assinada de ajuda, ganha selo Pro no nick, baixa na frente da fila e ganha créditos em dobro. Sair é um clique — nada é obrigatório."},
  {icon:"🔑",title:"Guarde cópia da sua conta",text:"Na área “Minha conta”, baixe o arquivo cifrado da sua conta e guarde com a senha master. Esqueceu a senha e perdeu o arquivo = perdeu a conta: não há servidor pra recuperar. Pronto, pode usar!"}
 ];
 let tutorialIndex=0;
