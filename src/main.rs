@@ -578,6 +578,7 @@ struct NodeMetricsCounters {
 
 const LOCAL_SETTINGS_FILE: &str = "local-settings.json";
 const LOCAL_STATS_FILE: &str = "local-stats.json";
+const ADMIN_FILE: &str = "admin-governance.json";
 // Upload pela tela vai em partes deste tamanho: nem o navegador nem o
 // núcleo precisam guardar o arquivo inteiro na memória, então não há
 // teto artificial de tamanho — o limite real é o espaço livre em disco.
@@ -726,6 +727,8 @@ struct LocalControl {
     // somente quando o peer recebeu o arquivo inteiro deste nó.
     served_tracking:
         Mutex<std::collections::HashMap<(String, String), std::collections::HashSet<usize>>>,
+    admin_path: PathBuf,
+    admin: Mutex<Option<AdminState>>,
 }
 
 impl LocalControl {
@@ -803,6 +806,13 @@ impl LocalControl {
         // Avaliação com assinatura inválida é descartada na leitura:
         // nota forjada não entra na média.
         stats.ratings.retain(|record| verify_rating(record).is_ok());
+        let admin_path = data_directory.join(ADMIN_FILE);
+        // Estado de administração assinado; arquivo adulterado é ignorado
+        // (não vira decisão) em vez de derrubar o programa.
+        let admin = fs::read(&admin_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<AdminState>(&bytes).ok())
+            .filter(|state| validate_admin_state(state).is_ok());
         Arc::new(Self {
             paused: AtomicBool::new(false),
             disk_limit_bytes: AtomicU64::new(saved_limit.or(initial_disk_limit).unwrap_or(0)),
@@ -817,6 +827,8 @@ impl LocalControl {
             stats: Mutex::new(stats),
             uploads: Mutex::new(std::collections::HashMap::new()),
             served_tracking: Mutex::new(std::collections::HashMap::new()),
+            admin_path,
+            admin: Mutex::new(admin),
         })
     }
 
@@ -872,11 +884,13 @@ impl LocalControl {
             .lock()
             .map(|stats| stats.clone())
             .unwrap_or_default();
+        let hidden = self.tombstoned_hashes();
         self.packages
             .lock()
             .map(|packages| {
                 packages
                     .iter()
+                    .filter(|package| !hidden.contains(&package.manifest.content_hash))
                     .map(|package| catalog_item(package, &stats, &self.public_key))
                     .collect()
             })
@@ -1086,14 +1100,39 @@ impl LocalControl {
     }
 
     fn package_for_hash(&self, content_hash: Option<&str>) -> Option<SharedPackage> {
+        let hidden = self.tombstoned_hashes();
         let packages = self.packages.lock().ok()?;
         match content_hash {
-            Some(hash) => packages
+            Some(hash) => {
+                if hidden.contains(hash) {
+                    return None;
+                }
+                packages
+                    .iter()
+                    .find(|item| item.manifest.content_hash == hash)
+                    .cloned()
+            }
+            None => packages
                 .iter()
-                .find(|item| item.manifest.content_hash == hash)
+                .find(|item| !hidden.contains(&item.manifest.content_hash))
                 .cloned(),
-            None => packages.first().cloned(),
         }
+    }
+
+    fn tombstoned_hashes(&self) -> std::collections::HashSet<String> {
+        self.admin
+            .lock()
+            .ok()
+            .and_then(|admin| {
+                admin.as_ref().map(|state| {
+                    state
+                        .tombstones
+                        .iter()
+                        .map(|item| item.content_hash.clone())
+                        .collect()
+                })
+            })
+            .unwrap_or_default()
     }
 
     fn add_package(&self, package: SharedPackage) -> bool {
@@ -3329,6 +3368,814 @@ fn tombstone_verify(input: &Path) -> Result<()> {
         record.tombstone_id
     );
     Ok(())
+}
+
+/// Administração leiga sobre a governança existente: o ADM master
+/// fundador (primeira identidade) monta o conselho; depois, decisões
+/// importantes só valem com votação dos ADMs atingindo o quórum.
+/// Propostas, votos, decisões e despublicações são assinados Ed25519 e
+/// persistidos em data/admin-governance.json. Por enquanto o estado é
+/// deste computador (propagação entre PCs é o próximo passo): quem
+/// vota em outro PC ainda não enxerga a proposta daqui.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+struct AdminProposal {
+    version: String,
+    proposal_id: String,
+    kind: String, // add_adm | remove_adm | tombstone | change_rule
+    title: String,
+    details: String,
+    member_id: Option<String>,
+    member_key: Option<String>,
+    content_hash: Option<String>,
+    reason: Option<String>,
+    new_threshold: Option<u32>,
+    new_rules: Option<String>,
+    created_at: u64,
+    expires_at: u64,
+    proposer: String,
+    signature: String,
+    votes: Vec<CouncilVote>,
+    status: String, // open | applied | rejected | expired
+    decided_at: Option<u64>,
+    decision_note: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+struct AdminDecision {
+    proposal_id: String,
+    kind: String,
+    title: String,
+    result: String, // applied | rejected
+    note: String,
+    approvals: u32,
+    rejections: u32,
+    needed: u32,
+    decided_at: u64,
+    decided_by: String,
+    signature: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+struct AdminState {
+    version: String,
+    governance: NetworkGovernance,
+    rules: String,
+    proposals: Vec<AdminProposal>,
+    history: Vec<AdminDecision>,
+    tombstones: Vec<Tombstone>,
+}
+
+fn admin_proposal_payload(proposal: &AdminProposal) -> Result<Vec<u8>> {
+    let mut unsigned = proposal.clone();
+    unsigned.proposal_id.clear();
+    unsigned.signature.clear();
+    unsigned.votes.clear();
+    unsigned.status.clear();
+    unsigned.decided_at = None;
+    unsigned.decision_note = None;
+    Ok(serde_json::to_vec(&unsigned)?)
+}
+
+fn admin_decision_payload(decision: &AdminDecision) -> Result<Vec<u8>> {
+    let mut unsigned = decision.clone();
+    unsigned.signature.clear();
+    Ok(serde_json::to_vec(&unsigned)?)
+}
+
+fn sign_with(secret: &str, payload: &[u8]) -> Result<String> {
+    let secret = decode_hash(secret, "secret")?;
+    Ok(hex::encode(
+        SigningKey::from_bytes(&secret).sign(payload).to_bytes(),
+    ))
+}
+
+fn verify_signed(public_key: &str, payload: &[u8], signature: &str) -> Result<()> {
+    let key = decode_hash(public_key, "public_key")?;
+    let signature = Signature::from_slice(&hex::decode(signature)?)
+        .map_err(|_| anyhow::anyhow!("assinatura inválida"))?;
+    VerifyingKey::from_bytes(&key)?
+        .verify(payload, &signature)
+        .map_err(|_| anyhow::anyhow!("assinatura não confere"))?;
+    Ok(())
+}
+
+/// Quem pode votar/propor: no modo fundador, só o ADM master (ele monta
+/// o conselho); no modo conselho, os ADMs do conselho.
+fn admin_eligible(governance: &NetworkGovernance, public_key: &str) -> bool {
+    if governance.mode == "council" {
+        governance
+            .council
+            .iter()
+            .any(|member| member.public_key == public_key)
+    } else {
+        governance.master_public_key == public_key
+    }
+}
+
+fn admin_needed(governance: &NetworkGovernance) -> u32 {
+    if governance.mode == "council" {
+        governance.threshold.max(1)
+    } else {
+        1
+    }
+}
+
+fn admin_voter_total(governance: &NetworkGovernance) -> u32 {
+    if governance.mode == "council" {
+        governance.council.len() as u32
+    } else {
+        1
+    }
+}
+
+fn validate_admin_proposal(proposal: &AdminProposal, governance: &NetworkGovernance) -> Result<()> {
+    if proposal.version != "db-admin-proposal/1"
+        || !matches!(
+            proposal.kind.as_str(),
+            "add_adm" | "remove_adm" | "tombstone" | "change_rule"
+        )
+        || proposal.title.trim().is_empty()
+        || proposal.title.len() > 160
+        || proposal.details.len() > 1000
+        || proposal.expires_at <= proposal.created_at
+        || proposal.proposal_id != hex_hash(hash(&admin_proposal_payload(proposal)?))
+    {
+        bail!("proposta inválida");
+    }
+    match proposal.kind.as_str() {
+        "add_adm" => {
+            validate_member_id(proposal.member_id.as_deref().unwrap_or_default())?;
+            decode_hash(
+                proposal.member_key.as_deref().unwrap_or_default(),
+                "member_key",
+            )?;
+        }
+        "remove_adm" => {
+            validate_member_id(proposal.member_id.as_deref().unwrap_or_default())?;
+        }
+        "tombstone" => {
+            decode_hash(
+                proposal.content_hash.as_deref().unwrap_or_default(),
+                "content_hash",
+            )?;
+            if proposal
+                .reason
+                .as_deref()
+                .unwrap_or_default()
+                .trim()
+                .is_empty()
+            {
+                bail!("despublicar precisa de um motivo");
+            }
+        }
+        "change_rule" => {
+            if proposal.new_threshold.is_none()
+                && proposal
+                    .new_rules
+                    .as_deref()
+                    .unwrap_or_default()
+                    .trim()
+                    .is_empty()
+            {
+                bail!("mudança de regra vazia");
+            }
+        }
+        _ => unreachable!(),
+    }
+    if !admin_eligible(governance, &proposal.proposer) {
+        bail!("quem propôs não é ADM");
+    }
+    verify_signed(
+        &proposal.proposer,
+        &admin_proposal_payload(proposal)?,
+        &proposal.signature,
+    )?;
+    let mut voters = std::collections::HashSet::new();
+    for vote in &proposal.votes {
+        if !voters.insert(vote.voter.as_str()) {
+            bail!("voto duplicado");
+        }
+        if !admin_eligible(governance, &vote.voter) {
+            bail!("voto de quem não é ADM");
+        }
+        verify_signed(
+            &vote.voter,
+            &council_vote_payload(vote, &proposal.proposal_id)?,
+            &vote.signature,
+        )?;
+    }
+    Ok(())
+}
+
+fn validate_admin_state(state: &AdminState) -> Result<()> {
+    if state.version != "db-admin/1" {
+        bail!("versão de administração inválida");
+    }
+    validate_network_governance(&state.governance)?;
+    let mut ids = std::collections::HashSet::new();
+    for proposal in &state.proposals {
+        if !ids.insert(proposal.proposal_id.as_str()) {
+            bail!("proposta duplicada");
+        }
+        // Proposta antiga pode ter sido feita por quem já saiu do
+        // conselho; a assinatura continua conferindo, então só
+        // validamos formato/assinaturas, não a elegibilidade atual.
+        let mut check = proposal.clone();
+        let governance = &state.governance;
+        let eligible_now = admin_eligible(governance, &check.proposer);
+        if !eligible_now {
+            // Revalida sem a exigência de elegibilidade atual.
+            check
+                .votes
+                .retain(|vote| admin_eligible(governance, &vote.voter));
+            let payload = admin_proposal_payload(&check)?;
+            if check.proposal_id != hex_hash(hash(&payload)) {
+                bail!("proposta inválida");
+            }
+            verify_signed(&check.proposer, &payload, &check.signature)?;
+            let mut voters = std::collections::HashSet::new();
+            for vote in &proposal.votes {
+                if !voters.insert(vote.voter.as_str()) {
+                    bail!("voto duplicado");
+                }
+                verify_signed(
+                    &vote.voter,
+                    &council_vote_payload(vote, &proposal.proposal_id)?,
+                    &vote.signature,
+                )?;
+            }
+        } else {
+            validate_admin_proposal(proposal, governance)?;
+        }
+    }
+    for decision in &state.history {
+        verify_signed(
+            &decision.decided_by,
+            &admin_decision_payload(decision)?,
+            &decision.signature,
+        )?;
+    }
+    for tombstone in &state.tombstones {
+        verify_tombstone(tombstone)?;
+    }
+    Ok(())
+}
+
+impl LocalControl {
+    fn persist_admin(&self, state: &AdminState) {
+        if let Some(parent) = self.admin_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = write_json_atomic(state, &self.admin_path);
+    }
+
+    /// Garante o estado de administração: na primeira vez, quem abre o
+    /// programa é o ADM master fundador (mesma regra da primeira conta).
+    fn ensure_admin(&self, secret: &str) -> Result<()> {
+        let mut admin = self
+            .admin
+            .lock()
+            .map_err(|_| anyhow::anyhow!("administração bloqueada"))?;
+        if admin.is_none() {
+            let mut governance = NetworkGovernance {
+                version: "db-network-governance/1".into(),
+                network_id: "db-universal".into(),
+                master_public_key: self.public_key.clone(),
+                signed_by: self.public_key.clone(),
+                mode: "founder".into(),
+                council: Vec::new(),
+                threshold: 0,
+                sequence: 0,
+                signature: String::new(),
+            };
+            sign_network_governance(&mut governance, secret)?;
+            let state = AdminState {
+                version: "db-admin/1".into(),
+                governance,
+                rules: "Decisões importantes são votadas pelos ADMs e só valem quando atingem o quórum. Todo mundo pode ver as propostas e o histórico.".into(),
+                proposals: Vec::new(),
+                history: Vec::new(),
+                tombstones: Vec::new(),
+            };
+            validate_admin_state(&state)?;
+            self.persist_admin(&state);
+            *admin = Some(state);
+        }
+        Ok(())
+    }
+
+    fn admin_view(&self, secret: &str) -> Result<serde_json::Value> {
+        self.ensure_admin(secret)?;
+        let mut admin = self
+            .admin
+            .lock()
+            .map_err(|_| anyhow::anyhow!("administração bloqueada"))?;
+        let state = admin.as_mut().context("administração indisponível")?;
+        // Propostas vencidas fecham sozinhas, com registro no histórico
+        // assinado por este nó (só marca o prazo, não decide nada).
+        let now = now_secs();
+        let mut changed = false;
+        for proposal in state.proposals.iter_mut() {
+            if proposal.status == "open" && proposal.expires_at < now {
+                proposal.status = "expired".into();
+                proposal.decided_at = Some(now);
+                proposal.decision_note = Some("prazo da votação acabou".into());
+                changed = true;
+            }
+        }
+        if changed {
+            self.persist_admin(state);
+        }
+        let governance = &state.governance;
+        let needed = admin_needed(governance);
+        let can_vote = admin_eligible(governance, &self.public_key);
+        let my_role = if governance.master_public_key == self.public_key {
+            "master"
+        } else if can_vote {
+            "adm"
+        } else {
+            "usuario"
+        };
+        let short = |key: &str| key.chars().take(10).collect::<String>();
+        let proposals: Vec<serde_json::Value> = state
+            .proposals
+            .iter()
+            .rev()
+            .take(50)
+            .map(|proposal| {
+                let approvals = proposal.votes.iter().filter(|v| v.approve).count();
+                let rejections = proposal.votes.len() - approvals;
+                serde_json::json!({
+                    "proposal_id": proposal.proposal_id,
+                    "kind": proposal.kind,
+                    "title": proposal.title,
+                    "details": proposal.details,
+                    "member_id": proposal.member_id,
+                    "content_hash": proposal.content_hash,
+                    "reason": proposal.reason,
+                    "new_threshold": proposal.new_threshold,
+                    "new_rules": proposal.new_rules,
+                    "created_at": proposal.created_at,
+                    "expires_at": proposal.expires_at,
+                    "status": proposal.status,
+                    "decision_note": proposal.decision_note,
+                    "approvals": approvals,
+                    "rejections": rejections,
+                    "needed": needed,
+                    "voter_total": admin_voter_total(governance),
+                    "my_vote": proposal.votes.iter().find(|v| v.voter == self.public_key).map(|v| v.approve),
+                })
+            })
+            .collect();
+        Ok(serde_json::json!({
+            "ok": true,
+            "mode": governance.mode,
+            "master_short": short(&governance.master_public_key),
+            "master_is_me": governance.master_public_key == self.public_key,
+            "my_role": my_role,
+            "can_vote": can_vote,
+            "can_propose": can_vote,
+            "threshold": needed,
+            "voter_total": admin_voter_total(governance),
+            "rules": state.rules,
+            "council": governance.council.iter().map(|member| serde_json::json!({
+                "member_id": member.member_id,
+                "key_short": short(&member.public_key),
+                "is_me": member.public_key == self.public_key,
+                "is_master": member.public_key == governance.master_public_key,
+                "joined_at": member.joined_at,
+            })).collect::<Vec<_>>(),
+            "proposals": proposals,
+            "history": state.history.iter().rev().take(50).map(|decision| serde_json::json!({
+                "proposal_id": decision.proposal_id,
+                "kind": decision.kind,
+                "title": decision.title,
+                "result": decision.result,
+                "note": decision.note,
+                "approvals": decision.approvals,
+                "rejections": decision.rejections,
+                "needed": decision.needed,
+                "decided_at": decision.decided_at,
+            })).collect::<Vec<_>>(),
+            "tombstones": state.tombstones.iter().map(|item| serde_json::json!({
+                "content_hash": item.content_hash,
+                "reason": item.reason,
+                "created_at": item.created_at,
+            })).collect::<Vec<_>>(),
+            "how": "O ADM master criou a rede e monta o conselho de ADMs. Depois que o conselho é ativado, decisão importante (adicionar ou remover ADM, despublicar item, mudar regra) só vale com votação dos ADMs atingindo o quórum — ninguém decide sozinho, nem derruba outro ADM sozinho. Quem não é ADM vê tudo (transparência), mas não vota.",
+            "scope_note": "Por enquanto propostas e votos ficam neste computador; espalhar a votação entre os PCs da rede é o próximo passo.",
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn admin_propose_as(
+        &self,
+        kind: &str,
+        title: &str,
+        details: &str,
+        member_id: Option<String>,
+        member_key: Option<String>,
+        content_hash: Option<String>,
+        reason: Option<String>,
+        new_threshold: Option<u32>,
+        new_rules: Option<String>,
+        days: u64,
+        proposer: &str,
+        secret: &str,
+    ) -> Result<AdminProposal> {
+        self.ensure_admin(secret)?;
+        let mut admin = self
+            .admin
+            .lock()
+            .map_err(|_| anyhow::anyhow!("administração bloqueada"))?;
+        let state = admin.as_mut().context("administração indisponível")?;
+        if !admin_eligible(&state.governance, proposer) {
+            bail!("só ADM pode criar proposta. Você pode acompanhar tudo por aqui, mas a votação é dos ADMs.");
+        }
+        if kind == "remove_adm" {
+            let target = member_id.as_deref().unwrap_or_default();
+            if state.governance.council.iter().any(|m| {
+                m.member_id == target && m.public_key == state.governance.master_public_key
+            }) {
+                bail!("o ADM master fundador não pode ser removido por votação");
+            }
+            if !state
+                .governance
+                .council
+                .iter()
+                .any(|m| m.member_id == target)
+            {
+                bail!("esse ADM não está no conselho");
+            }
+        }
+        if kind == "add_adm" {
+            let id = member_id.as_deref().unwrap_or_default();
+            let key = member_key.as_deref().unwrap_or_default();
+            if state
+                .governance
+                .council
+                .iter()
+                .any(|m| m.member_id == id || m.public_key == key)
+            {
+                bail!("essa pessoa já é ADM do conselho");
+            }
+        }
+        if kind == "change_rule" {
+            if let Some(threshold) = new_threshold {
+                if state.governance.mode != "council" {
+                    bail!("o quórum só pode mudar depois que o conselho for ativado");
+                }
+                if threshold < 2 || threshold as usize > state.governance.council.len() {
+                    bail!(
+                        "quórum precisa ser de 2 até {} (número de ADMs)",
+                        state.governance.council.len()
+                    );
+                }
+            }
+        }
+        let now = now_secs();
+        let mut proposal = AdminProposal {
+            version: "db-admin-proposal/1".into(),
+            proposal_id: String::new(),
+            kind: kind.into(),
+            title: title.trim().into(),
+            details: details.trim().into(),
+            member_id,
+            member_key,
+            content_hash,
+            reason,
+            new_threshold,
+            new_rules,
+            created_at: now,
+            expires_at: now + days.clamp(1, 30) * 86_400,
+            proposer: proposer.into(),
+            signature: String::new(),
+            votes: Vec::new(),
+            status: "open".into(),
+            decided_at: None,
+            decision_note: None,
+        };
+        proposal.proposal_id = hex_hash(hash(&admin_proposal_payload(&proposal)?));
+        proposal.signature = sign_with(secret, &admin_proposal_payload(&proposal)?)?;
+        // Quem propõe já vota a favor (assinado), como numa assembleia.
+        let mut vote = CouncilVote {
+            voter: proposer.into(),
+            approve: true,
+            signature: String::new(),
+        };
+        sign_council_vote(&mut vote, &proposal.proposal_id, secret)?;
+        proposal.votes.push(vote);
+        validate_admin_proposal(&proposal, &state.governance)?;
+        let proposal_id = proposal.proposal_id.clone();
+        state.proposals.push(proposal);
+        self.persist_admin(state);
+        drop(admin);
+        // No modo fundador o voto do master já é o quórum: aplica já.
+        let _ = self.admin_maybe_apply(&proposal_id, proposer, secret);
+        let admin = self
+            .admin
+            .lock()
+            .map_err(|_| anyhow::anyhow!("administração bloqueada"))?;
+        admin
+            .as_ref()
+            .and_then(|state| {
+                state
+                    .proposals
+                    .iter()
+                    .find(|item| item.proposal_id == proposal_id)
+                    .cloned()
+            })
+            .context("proposta não encontrada")
+    }
+
+    fn admin_vote_as(
+        &self,
+        proposal_id: &str,
+        approve: bool,
+        voter: &str,
+        secret: &str,
+    ) -> Result<AdminProposal> {
+        self.ensure_admin(secret)?;
+        {
+            let mut admin = self
+                .admin
+                .lock()
+                .map_err(|_| anyhow::anyhow!("administração bloqueada"))?;
+            let state = admin.as_mut().context("administração indisponível")?;
+            if !admin_eligible(&state.governance, voter) {
+                bail!("só ADM vota nesta proposta. Você pode acompanhar o placar e o histórico por aqui.");
+            }
+            let proposal = state
+                .proposals
+                .iter_mut()
+                .find(|item| item.proposal_id == proposal_id)
+                .context("proposta não encontrada")?;
+            if proposal.status != "open" {
+                bail!("esta votação já terminou");
+            }
+            if proposal.expires_at < now_secs() {
+                proposal.status = "expired".into();
+                proposal.decided_at = Some(now_secs());
+                proposal.decision_note = Some("prazo da votação acabou".into());
+                self.persist_admin(state);
+                bail!("o prazo desta votação já acabou");
+            }
+            if proposal.votes.iter().any(|vote| vote.voter == voter) {
+                bail!("você já votou nesta proposta");
+            }
+            let mut vote = CouncilVote {
+                voter: voter.into(),
+                approve,
+                signature: String::new(),
+            };
+            sign_council_vote(&mut vote, proposal_id, secret)?;
+            proposal.votes.push(vote);
+            let check = proposal.clone();
+            validate_admin_proposal(&check, &state.governance)?;
+            self.persist_admin(state);
+        }
+        self.admin_maybe_apply(proposal_id, voter, secret)?;
+        let admin = self
+            .admin
+            .lock()
+            .map_err(|_| anyhow::anyhow!("administração bloqueada"))?;
+        admin
+            .as_ref()
+            .and_then(|state| {
+                state
+                    .proposals
+                    .iter()
+                    .find(|item| item.proposal_id == proposal_id)
+                    .cloned()
+            })
+            .context("proposta não encontrada")
+    }
+
+    /// Aplica se o quórum foi atingido; rejeita se ficou impossível.
+    /// Sem quórum, não mexe em nada.
+    fn admin_maybe_apply(&self, proposal_id: &str, applier: &str, secret: &str) -> Result<bool> {
+        let mut admin = self
+            .admin
+            .lock()
+            .map_err(|_| anyhow::anyhow!("administração bloqueada"))?;
+        let state = admin.as_mut().context("administração indisponível")?;
+        let Some(index) = state
+            .proposals
+            .iter()
+            .position(|item| item.proposal_id == proposal_id)
+        else {
+            bail!("proposta não encontrada");
+        };
+        if state.proposals[index].status != "open" {
+            return Ok(false);
+        }
+        let needed = admin_needed(&state.governance);
+        let total = admin_voter_total(&state.governance);
+        let approvals = state.proposals[index]
+            .votes
+            .iter()
+            .filter(|vote| vote.approve)
+            .count() as u32;
+        let rejections = state.proposals[index].votes.len() as u32 - approvals;
+        let now = now_secs();
+        if approvals < needed {
+            if rejections > total.saturating_sub(needed) {
+                let proposal = &mut state.proposals[index];
+                proposal.status = "rejected".into();
+                proposal.decided_at = Some(now);
+                proposal.decision_note =
+                    Some("votos contra suficientes para barrar a proposta".into());
+                let mut decision = AdminDecision {
+                    proposal_id: proposal.proposal_id.clone(),
+                    kind: proposal.kind.clone(),
+                    title: proposal.title.clone(),
+                    result: "rejected".into(),
+                    note: "votos contra suficientes para barrar a proposta".into(),
+                    approvals,
+                    rejections,
+                    needed,
+                    decided_at: now,
+                    decided_by: applier.into(),
+                    signature: String::new(),
+                };
+                decision.signature = sign_with(secret, &admin_decision_payload(&decision)?)?;
+                state.history.push(decision);
+                self.persist_admin(state);
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        // Quórum atingido: aplica de verdade.
+        let proposal = state.proposals[index].clone();
+        let outcome: Result<String> = (|| match proposal.kind.as_str() {
+            "add_adm" => {
+                let member_id = proposal.member_id.clone().unwrap_or_default();
+                let member_key = proposal.member_key.clone().unwrap_or_default();
+                if state
+                    .governance
+                    .council
+                    .iter()
+                    .any(|m| m.member_id == member_id || m.public_key == member_key)
+                {
+                    bail!("essa pessoa já é ADM do conselho");
+                }
+                state.governance.council.push(CouncilMember {
+                    member_id: member_id.clone(),
+                    public_key: member_key,
+                    joined_at: now,
+                });
+                state.governance.sequence += 1;
+                state.governance.signed_by = applier.into();
+                sign_network_governance(&mut state.governance, secret)?;
+                validate_network_governance(&state.governance)?;
+                Ok(format!("{member_id} entrou para o conselho de ADMs"))
+            }
+            "remove_adm" => {
+                let target = proposal.member_id.clone().unwrap_or_default();
+                if !state
+                    .governance
+                    .council
+                    .iter()
+                    .any(|member| member.member_id == target)
+                {
+                    bail!("esse ADM não está mais no conselho");
+                }
+                let remaining = state.governance.council.len() - 1;
+                if state.governance.mode == "council"
+                    && (remaining < 3 || state.governance.threshold as usize > remaining)
+                {
+                    bail!("remover agora deixaria o conselho pequeno demais para o quórum; adicione outro ADM antes");
+                }
+                state
+                    .governance
+                    .council
+                    .retain(|member| member.member_id != target);
+                state.governance.sequence += 1;
+                state.governance.signed_by = applier.into();
+                sign_network_governance(&mut state.governance, secret)?;
+                validate_network_governance(&state.governance)?;
+                Ok(format!("{target} saiu do conselho de ADMs por votação"))
+            }
+            "tombstone" => {
+                let content_hash = proposal.content_hash.clone().unwrap_or_default();
+                if state
+                    .tombstones
+                    .iter()
+                    .any(|item| item.content_hash == content_hash)
+                {
+                    bail!("este item já está despublicado");
+                }
+                let mut record = Tombstone {
+                    version: "db-tombstone/1".into(),
+                    tombstone_id: String::new(),
+                    policy_id: "db-admin".into(),
+                    content_hash,
+                    reason: proposal.reason.clone().unwrap_or_default(),
+                    created_at: now,
+                    signer: applier.into(),
+                    signature: String::new(),
+                };
+                record.tombstone_id = tombstone_id(&record);
+                record.signature = sign_with(secret, &tombstone_payload(&record))?;
+                verify_tombstone(&record)?;
+                state.tombstones.push(record);
+                Ok("item despublicado do catálogo (o arquivo não é apagado dos computadores, só sai da vitrine)".into())
+            }
+            "change_rule" => {
+                if let Some(threshold) = proposal.new_threshold {
+                    if state.governance.mode != "council"
+                        || threshold < 2
+                        || threshold as usize > state.governance.council.len()
+                    {
+                        bail!("quórum novo inválido para o conselho atual");
+                    }
+                    state.governance.threshold = threshold;
+                    state.governance.sequence += 1;
+                    state.governance.signed_by = applier.into();
+                    sign_network_governance(&mut state.governance, secret)?;
+                    validate_network_governance(&state.governance)?;
+                }
+                if let Some(rules) = proposal
+                    .new_rules
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|rules| !rules.is_empty())
+                {
+                    state.rules = rules.into();
+                }
+                Ok("regra atualizada por votação".into())
+            }
+            _ => bail!("tipo de proposta desconhecido"),
+        })();
+        let (result, note) = match outcome {
+            Ok(note) => ("applied", note),
+            Err(error) => ("rejected", error.to_string()),
+        };
+        let proposal = &mut state.proposals[index];
+        proposal.status = result.into();
+        proposal.decided_at = Some(now);
+        proposal.decision_note = Some(note.clone());
+        let mut decision = AdminDecision {
+            proposal_id: proposal.proposal_id.clone(),
+            kind: proposal.kind.clone(),
+            title: proposal.title.clone(),
+            result: result.into(),
+            note,
+            approvals,
+            rejections,
+            needed,
+            decided_at: now,
+            decided_by: applier.into(),
+            signature: String::new(),
+        };
+        decision.signature = sign_with(secret, &admin_decision_payload(&decision)?)?;
+        state.history.push(decision);
+        validate_admin_state(state)?;
+        self.persist_admin(state);
+        Ok(true)
+    }
+
+    /// Ativa o conselho (só o master, no modo fundador). Se o master
+    /// ainda não estiver no conselho, ele entra junto para poder votar.
+    fn admin_activate_council(&self, threshold: Option<u32>, secret: &str) -> Result<()> {
+        self.ensure_admin(secret)?;
+        let mut admin = self
+            .admin
+            .lock()
+            .map_err(|_| anyhow::anyhow!("administração bloqueada"))?;
+        let state = admin.as_mut().context("administração indisponível")?;
+        if state.governance.mode != "founder"
+            || state.governance.master_public_key != self.public_key
+        {
+            bail!("só o ADM master pode ativar o conselho, e uma única vez");
+        }
+        let master_in_council = state
+            .governance
+            .council
+            .iter()
+            .any(|member| member.public_key == self.public_key);
+        if state.governance.council.len() + usize::from(!master_in_council) < 3 {
+            bail!("adicione pelo menos 2 ADMs além de você antes de ativar o conselho");
+        }
+        if !master_in_council {
+            state.governance.council.push(CouncilMember {
+                member_id: "adm-master".into(),
+                public_key: self.public_key.clone(),
+                joined_at: now_secs(),
+            });
+            state.governance.sequence += 1;
+        }
+        state.governance.mode = "council".into();
+        state.governance.threshold = threshold
+            .unwrap_or((state.governance.council.len() as u32).saturating_sub(1))
+            .clamp(2, state.governance.council.len() as u32);
+        state.governance.sequence += 1;
+        state.governance.signed_by = self.public_key.clone();
+        sign_network_governance(&mut state.governance, secret)?;
+        validate_network_governance(&state.governance)?;
+        self.persist_admin(state);
+        Ok(())
+    }
 }
 
 fn validate_manifest(manifest: &Manifest) -> Result<()> {
@@ -6833,6 +7680,114 @@ fn serve_connection(
                         "arquivo não encontrado",
                         origin,
                     ),
+                }
+            }
+            ("GET", "/local/v1/admin") => match control.admin_view(secret) {
+                Ok(view) => local_json(&mut stream, view, origin),
+                Err(error) => local_error(
+                    &mut stream,
+                    "500 Internal Server Error",
+                    &error.to_string(),
+                    origin,
+                ),
+            },
+            ("POST", "/local/v1/admin/propose") => {
+                let length = content_length.unwrap_or(0) as usize;
+                let body = read_exact_body(&mut stream, &initial_body, length, 64 * 1024)?;
+                #[derive(Deserialize)]
+                struct ProposeRequest {
+                    kind: String,
+                    title: String,
+                    #[serde(default)]
+                    details: String,
+                    member_id: Option<String>,
+                    member_key: Option<String>,
+                    content_hash: Option<String>,
+                    reason: Option<String>,
+                    new_threshold: Option<u32>,
+                    new_rules: Option<String>,
+                    days: Option<u64>,
+                }
+                match serde_json::from_slice::<ProposeRequest>(&body) {
+                    Ok(request) => match control.admin_propose_as(
+                        &request.kind,
+                        &request.title,
+                        &request.details,
+                        request.member_id,
+                        request.member_key,
+                        request.content_hash,
+                        request.reason,
+                        request.new_threshold,
+                        request.new_rules,
+                        request.days.unwrap_or(7),
+                        public_key,
+                        secret,
+                    ) {
+                        Ok(proposal) => local_json(
+                            &mut stream,
+                            serde_json::json!({"ok": true, "proposal_id": proposal.proposal_id, "status": proposal.status, "note": proposal.decision_note}),
+                            origin,
+                        ),
+                        Err(error) => {
+                            local_error(&mut stream, "400 Bad Request", &error.to_string(), origin)
+                        }
+                    },
+                    Err(_) => local_error(
+                        &mut stream,
+                        "400 Bad Request",
+                        "proposta incompleta: confira os campos e tente de novo",
+                        origin,
+                    ),
+                }
+            }
+            ("POST", "/local/v1/admin/vote") => {
+                let length = content_length.unwrap_or(0) as usize;
+                let body = read_exact_body(&mut stream, &initial_body, length, 16 * 1024)?;
+                #[derive(Deserialize)]
+                struct VoteRequest {
+                    proposal_id: String,
+                    approve: bool,
+                }
+                match serde_json::from_slice::<VoteRequest>(&body) {
+                    Ok(request) => match control.admin_vote_as(
+                        &request.proposal_id,
+                        request.approve,
+                        public_key,
+                        secret,
+                    ) {
+                        Ok(proposal) => local_json(
+                            &mut stream,
+                            serde_json::json!({"ok": true, "proposal_id": proposal.proposal_id, "status": proposal.status, "note": proposal.decision_note}),
+                            origin,
+                        ),
+                        Err(error) => {
+                            local_error(&mut stream, "400 Bad Request", &error.to_string(), origin)
+                        }
+                    },
+                    Err(_) => local_error(&mut stream, "400 Bad Request", "voto inválido", origin),
+                }
+            }
+            ("POST", "/local/v1/admin/activate") => {
+                let length = content_length.unwrap_or(0) as usize;
+                let body = read_exact_body(&mut stream, &initial_body, length, 16 * 1024)?;
+                #[derive(Deserialize, Default)]
+                struct ActivateRequest {
+                    threshold: Option<u32>,
+                }
+                let request: ActivateRequest = serde_json::from_slice(&body).unwrap_or_default();
+                match control.admin_activate_council(request.threshold, secret) {
+                    Ok(()) => match control.admin_view(secret) {
+                        Ok(view) => local_json(&mut stream, view, origin),
+                        Err(error) => local_error(
+                            &mut stream,
+                            "500 Internal Server Error",
+                            &error.to_string(),
+                            origin,
+                        ),
+                    },
+                    Err(error) => {
+                        local_error(&mut stream, "400 Bad Request", &error.to_string(), origin)
+                    }
                 }
             }
             _ => local_http_response(
@@ -11406,6 +12361,188 @@ mod tests {
         let mut tampered = vault.clone();
         tampered.ciphertext.replace_range(0..2, "ff");
         assert!(decrypt_identity_vault(&tampered, "uma frase longa e exclusiva 2026!").is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn admin_council_quorum_remove_common_and_forged_vote() {
+        let root = std::env::temp_dir().join(format!(
+            "db-admin-test-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let package = root.join("data").join("package");
+        fs::create_dir_all(package.join("chunks")).unwrap();
+        let manifest = manifest_from_bytes("jogo.zip".into(), b"conteudo do jogo");
+        let master = load_identity(&root.join("master.json")).unwrap();
+        let adm_b = load_identity(&root.join("b.json")).unwrap();
+        let adm_c = load_identity(&root.join("c.json")).unwrap();
+        let adm_d = load_identity(&root.join("d.json")).unwrap();
+        let common = load_identity(&root.join("common.json")).unwrap();
+        let control = LocalControl::new(
+            &package,
+            manifest.clone(),
+            availability_from_manifest(&manifest),
+            None,
+            &master.node_id,
+            &master.public_key,
+        );
+        // Fundador monta o conselho: proposta + voto do master já aplica.
+        for (id, identity) in [("bia", &adm_b), ("caio", &adm_c), ("duda", &adm_d)] {
+            let proposal = control
+                .admin_propose_as(
+                    "add_adm",
+                    &format!("Adicionar {id} como ADM"),
+                    "ajuda a cuidar da rede",
+                    Some(id.into()),
+                    Some(identity.public_key.clone()),
+                    None,
+                    None,
+                    None,
+                    None,
+                    7,
+                    &master.public_key,
+                    &master.secret,
+                )
+                .unwrap();
+            assert_eq!(proposal.status, "applied");
+        }
+        control
+            .admin_activate_council(Some(2), &master.secret)
+            .unwrap();
+        let view = control.admin_view(&master.secret).unwrap();
+        assert_eq!(view["mode"], "council");
+        assert_eq!(view["council"].as_array().unwrap().len(), 4);
+        assert_eq!(view["threshold"], 2);
+
+        // Remover ADM: 1 voto não atinge o quórum e nada muda.
+        let removal = control
+            .admin_propose_as(
+                "remove_adm",
+                "Remover duda do conselho",
+                "não participa mais",
+                Some("duda".into()),
+                None,
+                None,
+                None,
+                None,
+                None,
+                7,
+                &adm_b.public_key,
+                &adm_b.secret,
+            )
+            .unwrap();
+        assert_eq!(removal.status, "open");
+        assert_eq!(
+            control.admin_view(&master.secret).unwrap()["council"]
+                .as_array()
+                .unwrap()
+                .len(),
+            4
+        );
+        // Usuário comum não vota; ADM não vota duas vezes.
+        assert!(control
+            .admin_vote_as(
+                &removal.proposal_id,
+                true,
+                &common.public_key,
+                &common.secret
+            )
+            .is_err());
+        assert!(control
+            .admin_vote_as(&removal.proposal_id, true, &adm_b.public_key, &adm_b.secret)
+            .is_err());
+        // Segundo voto a favor atinge o quórum e remove.
+        let decided = control
+            .admin_vote_as(&removal.proposal_id, true, &adm_c.public_key, &adm_c.secret)
+            .unwrap();
+        assert_eq!(decided.status, "applied");
+        let view = control.admin_view(&master.secret).unwrap();
+        assert_eq!(view["council"].as_array().unwrap().len(), 3);
+        assert_eq!(view["history"][0]["result"], "applied");
+
+        // Mudar quórum por votação.
+        let rule = control
+            .admin_propose_as(
+                "change_rule",
+                "Quórum passa a ser 3",
+                "decisão importante precisa de mais ADMs",
+                None,
+                None,
+                None,
+                None,
+                Some(3),
+                Some("Quórum de 3 ADMs para decisões importantes.".into()),
+                7,
+                &master.public_key,
+                &master.secret,
+            )
+            .unwrap();
+        assert_eq!(rule.status, "open");
+        let decided = control
+            .admin_vote_as(&rule.proposal_id, true, &adm_b.public_key, &adm_b.secret)
+            .unwrap();
+        assert_eq!(decided.status, "applied");
+        assert_eq!(control.admin_view(&master.secret).unwrap()["threshold"], 3);
+
+        // Despublicar item: precisa de 3 votos agora; sai do catálogo.
+        let tombstone = control
+            .admin_propose_as(
+                "tombstone",
+                "Despublicar jogo.zip",
+                "item denunciado pela comunidade",
+                None,
+                None,
+                Some(manifest.content_hash.clone()),
+                Some("denúncia confirmada".into()),
+                None,
+                None,
+                7,
+                &master.public_key,
+                &master.secret,
+            )
+            .unwrap();
+        assert_eq!(control.catalog_items().len(), 1);
+        control
+            .admin_vote_as(
+                &tombstone.proposal_id,
+                true,
+                &adm_b.public_key,
+                &adm_b.secret,
+            )
+            .unwrap();
+        assert_eq!(control.catalog_items().len(), 1);
+        let decided = control
+            .admin_vote_as(
+                &tombstone.proposal_id,
+                true,
+                &adm_c.public_key,
+                &adm_c.secret,
+            )
+            .unwrap();
+        assert_eq!(decided.status, "applied");
+        assert_eq!(control.catalog_items().len(), 0);
+        assert!(control
+            .package_for_hash(Some(&manifest.content_hash))
+            .is_none());
+
+        // Voto forjado no arquivo persistido invalida o estado na leitura.
+        let admin_path = root.join("data").join(ADMIN_FILE);
+        let mut saved: AdminState =
+            serde_json::from_slice(&fs::read(&admin_path).unwrap()).unwrap();
+        validate_admin_state(&saved).unwrap();
+        saved.proposals[0].votes[0].signature = "00".repeat(64);
+        assert!(validate_admin_state(&saved).is_err());
+        write_json_atomic(&saved, &admin_path).unwrap();
+        let reloaded = LocalControl::new(
+            &package,
+            manifest.clone(),
+            availability_from_manifest(&manifest),
+            None,
+            &master.node_id,
+            &master.public_key,
+        );
+        assert!(reloaded.admin.lock().unwrap().is_none());
         fs::remove_dir_all(root).unwrap();
     }
 }

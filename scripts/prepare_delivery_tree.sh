@@ -22,7 +22,7 @@ tar -C "$SOURCE" \
   --exclude='./accounts.json' \
   --exclude='./peers.json' \
   --exclude='./peer-quarantine.json' \
-  --exclude='./data' --exclude='*.vault' --exclude='local-settings.json' --exclude='local-stats.json' \
+  --exclude='./data' --exclude='*.vault' --exclude='local-settings.json' --exclude='local-stats.json' --exclude='admin-governance.json' \
   --exclude='*.pem' --exclude='*.key' --exclude='*.secret' \
   -cf - . | tar -C "$STAGING" -xf -
 

@@ -49,6 +49,13 @@ details{margin-top:42px;background:var(--panel);border:1px solid var(--line);bor
 #donateModal .dialog{width:min(620px,100%)}#donateQrWrap{display:none;text-align:center;margin:16px 0}
 #donateQrWrap.show{display:block}#donateQrWrap .qr{margin:auto}
 @media(max-width:700px){.donate-box{grid-template-columns:1fr}.donate-box .qr{margin:auto}}
+.admin-box{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:22px;margin-bottom:16px}
+.admin-box h3{margin:0 0 8px}.admin-box p{color:var(--muted)}
+.adm-list{display:flex;gap:9px;flex-wrap:wrap;margin:12px 0}.adm-chip{background:#0d1422;border:1px solid var(--line);border-radius:99px;padding:8px 13px;font-weight:700}.adm-chip small{color:var(--muted);font-weight:400}
+.proposal{border:1px solid var(--line);border-radius:14px;padding:16px;margin:12px 0;background:#0d1422}.proposal h4{margin:0 0 6px;font-size:18px}.proposal p{margin:4px 0}
+.score{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0}.score span{border-radius:99px;padding:5px 11px;background:#ffffff14;font-weight:800}.score .yes{background:#14532d}.score .no{background:#7f1d1d}
+.admin-form{display:grid;gap:10px}.admin-form label{font-weight:800}.admin-form input,.admin-form select,.admin-form textarea{width:100%;background:#0d1422;color:var(--text);border:1px solid var(--line);border-radius:12px;padding:11px 14px;font:inherit}
+.history p{margin:7px 0;color:var(--muted)}.history b{color:var(--text)}
 .toast{position:fixed;left:50%;bottom:24px;transform:translate(-50%,90px);z-index:60;background:#eafff7;color:#06231a;font-weight:800;padding:14px 19px;border-radius:14px;box-shadow:0 18px 50px #0009;transition:transform .25s;max-width:92vw;text-align:center}.toast.show{transform:translate(-50%,0)}
 footer{text-align:center;color:var(--muted);padding:28px;border-top:1px solid #ffffff10}
 @media(max-width:850px){.meters{grid-template-columns:1fr 1fr}.steps{grid-template-columns:1fr}.hero{padding-top:18px}}
@@ -58,7 +65,7 @@ footer{text-align:center;color:var(--muted);padding:28px;border-top:1px solid #f
 <body>
 <header><div class="bar">
   <div class="logo"><span class="logo-mark">DB</span> DB Universal</div>
-  <nav aria-label="Áreas"><a href="#loja">Loja</a><a href="#biblioteca">Minha biblioteca</a><a href="#creditos">Meus créditos</a><a href="#adicionar">Adicionar arquivo ou pasta</a><a href="#apoiar">💛 Apoiar o criador</a></nav>
+  <nav aria-label="Áreas"><a href="#loja">Loja</a><a href="#biblioteca">Minha biblioteca</a><a href="#creditos">Meus créditos</a><a href="#adicionar">Adicionar arquivo ou pasta</a><a href="#administracao">Administração</a><a href="#apoiar">💛 Apoiar o criador</a></nav>
   <div class="spacer"></div>
   <span class="status-pill"><span class="dot" id="statusDot"></span><span id="statusText">Procurando o programa…</span></span>
   <button class="ghost" id="openTutorial" type="button">Como funciona?</button>
@@ -141,6 +148,11 @@ footer{text-align:center;color:var(--muted);padding:28px;border-top:1px solid #f
     </div>
   </section>
 
+
+  <section id="administracao">
+    <div class="section-head"><div><h2>Administração</h2><p>Quem cuida da rede, o que está em votação e o que já foi decidido. Todo mundo pode ver; só ADM vota.</p></div></div>
+    <div id="adminArea"><div class="empty"><strong>Carregando…</strong>Procurando quem são os ADMs.</div></div>
+  </section>
 
   <section id="apoiar">
     <div class="section-head"><div><h2>💛 Apoiar o criador</h2><p>Doação voluntária, separada dos créditos da rede: crédito é prioridade no download, doação é ajuda direta pra quem desenvolve.</p></div></div>
@@ -426,9 +438,91 @@ function drawStatus(){
    $("#diskLimit").value=gb;$("#diskLimitValue").textContent=gb+" GB";
  }
 }
+
+// Administração e votação (linguagem simples, transparência pra todos).
+let adminData=null;
+const adminKindLabel={add_adm:"Adicionar ADM",remove_adm:"Remover ADM",tombstone:"Despublicar item",change_rule:"Mudar regra"};
+const adminStatusLabel={open:"em votação",applied:"aprovada e aplicada ✓",rejected:"não aprovada",expired:"prazo acabou"};
+function adminDate(ts){return new Date(ts*1000).toLocaleString("pt-BR")}
+function drawAdmin(){
+ const area=$("#adminArea");if(!area)return;
+ if(!adminData){area.innerHTML=`<div class="empty"><strong>Administração indisponível</strong>Abra o programa neste computador para ver os ADMs e as votações.</div>`;return}
+ const a=adminData;
+ const roleText=a.my_role==="master"?"Você é o ADM master (fundador) 👑":a.my_role==="adm"?"Você é ADM do conselho 🗳️":"Você está vendo como usuário comum: pode acompanhar tudo, mas quem vota são os ADMs.";
+ const council=a.council.length?a.council.map(m=>`<span class="adm-chip">${esc(m.member_id)}${m.is_master?" 👑":""}${m.is_me?" (você)":""} <small>${esc(m.key_short)}…</small></span>`).join(""):`<p>Nenhum ADM no conselho ainda. ${a.master_is_me?"Adicione pessoas de confiança com uma proposta abaixo; com pelo menos 2 ADMs além de você, ative o conselho e as decisões passam a ser por votação.":""}</p>`;
+ const proposals=a.proposals.length?a.proposals.map(pr=>{
+  const canVote=a.can_vote&&pr.status==="open"&&pr.my_vote==null;
+  const myVote=pr.my_vote==null?"":`<p>Seu voto: <b>${pr.my_vote?"a favor ✓":"contra ✗"}</b></p>`;
+  const buttons=pr.status==="open"?(canVote?`<div style="display:flex;gap:9px;flex-wrap:wrap"><button class="primary" data-admin-vote="${esc(pr.proposal_id)}" data-approve="1" type="button">Votar a favor</button><button class="danger" data-admin-vote="${esc(pr.proposal_id)}" data-approve="0" type="button">Votar contra</button></div>`:`<p>${a.can_vote?"Você já votou nesta proposta.":"Só ADM vota — você pode acompanhar o placar."}</p>`):"";
+  return `<article class="proposal"><h4>${esc(pr.title)}</h4>
+   <p><b>${esc(adminKindLabel[pr.kind]||pr.kind)}</b> · ${esc(adminStatusLabel[pr.status]||pr.status)} · prazo até ${adminDate(pr.expires_at)}</p>
+   ${pr.details?`<p>${esc(pr.details)}</p>`:""}${pr.reason?`<p>Motivo: ${esc(pr.reason)}</p>`:""}
+   <div class="score"><span class="yes">👍 ${pr.approvals} a favor</span><span class="no">👎 ${pr.rejections} contra</span><span>precisa de ${pr.needed} voto(s) a favor</span></div>
+   ${myVote}${pr.decision_note?`<p>Resultado: ${esc(pr.decision_note)}</p>`:""}${buttons}</article>`;
+ }).join(""):`<p>Nenhuma proposta ainda.</p>`;
+ const history=a.history.length?a.history.map(h=>`<p>${h.result==="applied"?"✅":"🚫"} <b>${esc(h.title)}</b> — ${esc(h.note)} <span class="meta">(${h.approvals} a favor, ${h.rejections} contra, precisava de ${h.needed} · ${adminDate(h.decided_at)})</span></p>`).join(""):`<p>Nenhuma decisão registrada ainda.</p>`;
+ const form=a.can_propose?`<div class="admin-box"><h3>Criar proposta</h3>
+  <form class="admin-form" id="adminProposalForm">
+   <label>O que você quer propor?
+    <select id="adminKind"><option value="add_adm">Adicionar um ADM ao conselho</option><option value="remove_adm">Remover um ADM do conselho</option><option value="tombstone">Despublicar um item da loja</option><option value="change_rule">Mudar uma regra / o quórum</option></select></label>
+   <label>Título simples<input id="adminTitle" maxlength="160" required placeholder="Ex.: Adicionar a Bia como ADM"></label>
+   <label>Explique o porquê<textarea id="adminDetails" rows="2" maxlength="1000" placeholder="Motivo em linguagem simples"></textarea></label>
+   <div data-kind-field="add_adm remove_adm"><label>Nome/nick do ADM<input id="adminMemberId" maxlength="128" placeholder="Ex.: bia"></label></div>
+   <div data-kind-field="add_adm"><label>Chave pública da pessoa (ela copia da área Avançado do DB dela)<input id="adminMemberKey" maxlength="64" placeholder="64 letras/números"></label></div>
+   <div data-kind-field="tombstone"><label>Item para despublicar<select id="adminContentHash">${items.map(i=>`<option value="${esc(i.content_hash)}">${esc(i.title)}</option>`).join("")}</select></label>
+   <label>Motivo da despublicação<input id="adminReason" maxlength="512" placeholder="Ex.: denúncia confirmada"></label></div>
+   <div data-kind-field="change_rule"><label>Novo quórum (votos a favor necessários)<input id="adminThreshold" type="number" min="2" max="50" placeholder="Ex.: 3"></label>
+   <label>Nova regra escrita<textarea id="adminRules" rows="2" maxlength="1000" placeholder="Texto da regra"></textarea></label></div>
+   <label>Prazo da votação (dias)<input id="adminDays" type="number" min="1" max="30" value="7"></label>
+   <button class="primary" type="submit">Enviar proposta para votação</button>
+   <p>Seu voto a favor já entra junto. A proposta só é aplicada se atingir o quórum.</p>
+  </form></div>`:`<div class="admin-box"><h3>Você pode acompanhar tudo</h3><p>Só ADM cria proposta e vota. Isso evita que qualquer pessoa derrube um ADM ou tire um item da loja sozinha — mas nada é escondido: propostas, placar e histórico ficam visíveis aqui.</p></div>`;
+ const activate=a.mode==="founder"&&a.master_is_me?`<div class="admin-box"><h3>Ativar o conselho</h3><p>Hoje você decide como fundador. Quando tiver pelo menos 2 ADMs além de você, ative o conselho: a partir daí, decisão importante só vale com votação atingindo o quórum.</p><button class="primary" id="adminActivate" type="button">Ativar conselho de ADMs</button></div>`:"";
+ area.innerHTML=`
+  <div class="admin-box"><h3>${a.mode==="council"?"Conselho de ADMs ativo 🗳️":"Modo fundador 👑"}</h3>
+   <p>${esc(a.how)}</p><p><b>${esc(roleText)}</b></p>
+   <p>ADM master (fundador): <b>${esc(a.master_short)}…</b>${a.master_is_me?" (você)":""} · Quórum atual: <b>${a.threshold} voto(s) a favor</b> de ${a.voter_total} votante(s).</p>
+   <p>Regra atual: ${esc(a.rules)}</p>
+   <h3 style="margin-top:16px">ADMs do conselho</h3><div class="adm-list">${council}</div>
+   <p>${esc(a.scope_note)}</p></div>
+  ${activate}
+  <div class="admin-box"><h3>Propostas e votações</h3>${proposals}</div>
+  ${form}
+  <div class="admin-box history"><h3>Histórico de decisões</h3>${history}</div>`;
+ area.querySelectorAll("[data-admin-vote]").forEach(b=>b.onclick=async()=>{
+  try{const r=await localPost("/local/v1/admin/vote",{proposal_id:b.dataset.adminVote,approve:b.dataset.approve==="1"});
+   toast(r.status==="applied"?"Voto registrado e proposta aplicada ✓":r.status==="rejected"?"Voto registrado: proposta não aprovada":"Voto registrado ✓");
+   refresh(true);
+  }catch(e){notice("Não consegui registrar o voto: "+e.message,"bad")}
+ });
+ const activateButton=$("#adminActivate");
+ if(activateButton)activateButton.onclick=async()=>{
+  try{adminData=await localPost("/local/v1/admin/activate",{});drawAdmin();toast("Conselho ativado 🗳️ Agora decisão importante é por votação.")}
+  catch(e){notice("Não consegui ativar o conselho: "+e.message,"bad")}
+ };
+ const kindSelect=$("#adminKind");
+ const syncKind=()=>{if(!kindSelect)return;area.querySelectorAll("[data-kind-field]").forEach(el=>{el.style.display=el.dataset.kindField.split(" ").includes(kindSelect.value)?"":"none"})};
+ if(kindSelect){kindSelect.onchange=syncKind;syncKind()}
+ const formEl=$("#adminProposalForm");
+ if(formEl)formEl.onsubmit=async e=>{
+  e.preventDefault();
+  const kind=kindSelect.value;
+  const body={kind,title:$("#adminTitle").value.trim(),details:$("#adminDetails").value.trim(),days:Number($("#adminDays").value)||7};
+  if(kind==="add_adm"||kind==="remove_adm")body.member_id=$("#adminMemberId").value.trim();
+  if(kind==="add_adm")body.member_key=$("#adminMemberKey").value.trim();
+  if(kind==="tombstone"){body.content_hash=$("#adminContentHash").value;body.reason=$("#adminReason").value.trim()}
+  if(kind==="change_rule"){const t=$("#adminThreshold").value;if(t)body.new_threshold=Number(t);const r=$("#adminRules").value.trim();if(r)body.new_rules=r}
+  try{const r=await localPost("/local/v1/admin/propose",body);
+   toast(r.status==="applied"?"Proposta aprovada e aplicada ✓":"Proposta criada e em votação 🗳️");
+   refresh(true);
+  }catch(err){notice("Não consegui criar a proposta: "+err.message,"bad")}
+ };
+}
+
 async function refresh(showError=false){
  try{
-  const [catalog,status,credits]=await Promise.all([getJson("/api/v1/catalog"),getJson("/local/v1/status"),getJson("/local/v1/credits").catch(()=>null)]);
+  const [catalog,status,credits,admin]=await Promise.all([getJson("/api/v1/catalog"),getJson("/local/v1/status"),getJson("/local/v1/credits").catch(()=>null),getJson("/local/v1/admin").catch(()=>null)]);
+  adminData=admin;drawAdmin();
   items=Array.isArray(catalog.items)?catalog.items:[];localStatus=status;
   draw();drawStatus();hideNotice();
   if(credits){
@@ -643,6 +737,7 @@ const tutorialSteps=[
  {icon:"📦",title:"Adicionar é arrastar",text:"Solte um arquivo ou uma pasta inteira na área “Adicionar” ou aperte Escolher arquivo/pasta. O DB prepara, confere e coloca na sua biblioteca automaticamente, com as subpastas nos lugares."},
  {icon:"🖥️",title:"Você manda no seu PC",text:"No topo, “Meu PC” mostra memória, espaço em disco e velocidade. Você escolhe quanto espaço o DB pode usar e pode pausar tudo com um clique."},
  {icon:"⭐",title:"Créditos: ajudar rende prioridade",text:"Quando seu computador entrega pedaços de arquivo para outras pessoas, você ganha créditos. Baixar gasta créditos; sem saldo o download vai pela fila lenta, nunca trava. Crédito não é dinheiro."},
+ {icon:"🗳️",title:"Administração é votação",text:"Na área Administração você vê quem são os ADMs, as propostas em votação e o histórico de decisões. Decisão importante só vale com votos suficientes dos ADMs — ninguém manda sozinho."},
  {icon:"💛",title:"Gratuito, com doação voluntária",text:"O DB é feito por uma pessoa só. Se ele te ajudar, você pode doar qualquer valor via Pix na área “Apoiar o criador” — coloque seu nick na doação. Doação é separada dos créditos da rede."},
  {icon:"🔑",title:"Sua senha é sua chave",text:"Na primeira abertura você criou uma senha master. Guarde bem: ela protege sua identidade e não fica salva em lugar nenhum. Pronto, pode usar!"}
 ];
