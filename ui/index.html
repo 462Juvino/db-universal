@@ -64,6 +64,21 @@ details{margin-top:42px;background:var(--panel);border:1px solid var(--line);bor
 .score{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0}.score span{border-radius:99px;padding:5px 11px;background:#ffffff14;font-weight:800}.score .yes{background:#14532d}.score .no{background:#7f1d1d}
 .admin-form{display:grid;gap:10px}.admin-form label{font-weight:800}.admin-form input,.admin-form select,.admin-form textarea{width:100%;background:#0d1422;color:var(--text);border:1px solid var(--line);border-radius:12px;padding:11px 14px;font:inherit}
 .history p{margin:7px 0;color:var(--muted)}.history b{color:var(--text)}
+.chat-notice{background:linear-gradient(135deg,#2a2110,#17130a);border:1px solid #ffc46b55;border-radius:14px;padding:13px 15px;margin-bottom:14px}
+.chat-tabs{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:8px}
+.chat-messages{max-height:460px;overflow-y:auto;display:grid;gap:10px;padding:6px 2px}
+.chat-msg{background:#0d1422;border:1px solid #ffffff12;border-radius:14px;padding:11px 14px;max-width:88%}
+.chat-msg.mine{justify-self:end;background:#123b35;border-color:#35d0a555}
+.chat-msg.removed{opacity:.65;font-style:italic}
+.chat-head{font-size:13px;color:var(--muted);display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+.chat-head b{color:var(--text);font-size:14px}
+.chat-adm-badge{background:linear-gradient(135deg,var(--accent),var(--accent2));color:#04140f;border-radius:99px;padding:1px 8px;font-size:11px;font-weight:900}
+.chat-text{white-space:pre-wrap;overflow-wrap:anywhere;margin-top:3px}
+.chat-mod{display:inline-flex;gap:5px;flex-wrap:wrap}
+.chat-mod button{padding:3px 9px;font-size:12px;border-radius:99px}
+.chat-form{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px}
+.chat-form input{background:#0d1422;color:var(--text);border:1px solid var(--line);border-radius:12px;padding:11px 14px;font:inherit}
+#chatNick{width:150px}#chatText{flex:1;min-width:220px}
 .toast{position:fixed;left:50%;bottom:24px;transform:translate(-50%,90px);z-index:60;background:#eafff7;color:#06231a;font-weight:800;padding:14px 19px;border-radius:14px;box-shadow:0 18px 50px #0009;transition:transform .25s;max-width:92vw;text-align:center}.toast.show{transform:translate(-50%,0)}
 footer{text-align:center;color:var(--muted);padding:28px;border-top:1px solid #ffffff10}
 @media(max-width:850px){.meters{grid-template-columns:1fr 1fr}.steps{grid-template-columns:1fr}.hero{padding-top:18px}}
@@ -73,7 +88,7 @@ footer{text-align:center;color:var(--muted);padding:28px;border-top:1px solid #f
 <body>
 <header><div class="bar">
   <div class="logo"><span class="logo-mark">DB</span> DB Universal</div>
-  <nav aria-label="Áreas"><a href="#loja">Loja</a><a href="#biblioteca">Minha biblioteca</a><a href="#creditos">Meus créditos</a><a href="#adicionar">Adicionar arquivo ou pasta</a><a href="#encontro">Servidores de encontro</a><a href="#administracao">Administração</a><a href="#apoiar">💛 Apoiar o criador</a></nav>
+  <nav aria-label="Áreas"><a href="#loja">Loja</a><a href="#biblioteca">Minha biblioteca</a><a href="#creditos">Meus créditos</a><a href="#adicionar">Adicionar arquivo ou pasta</a><a href="#encontro">Servidores de encontro</a><a href="#chat">💬 Chat</a><a href="#administracao">Administração</a><a href="#apoiar">💛 Apoiar o criador</a></nav>
   <div class="spacer"></div>
   <span class="status-pill"><span class="dot" id="statusDot"></span><span id="statusText">Procurando o programa…</span></span>
   <button class="ghost" id="openTutorial" type="button">Como funciona?</button>
@@ -107,6 +122,8 @@ footer{text-align:center;color:var(--muted);padding:28px;border-top:1px solid #f
   </section>
 
   <div class="notice" id="notice" role="status"></div>
+
+  <div id="officialNotice" class="chat-notice" hidden></div>
 
   <section id="loja">
     <div class="section-head">
@@ -180,6 +197,29 @@ footer{text-align:center;color:var(--muted);padding:28px;border-top:1px solid #f
         <button class="primary" type="submit">Adicionar servidor</button>
       </form>
       <p class="meta" id="rendezvousHint">Os endereços que já vêm na lista são exemplos reservados. Vale servidor host:porta, super peer de outro computador ou um Firebase gratuito (quadro de anúncios) — adicione quantos quiser: caiu um, os outros assumem.</p>
+    </div>
+  </section>
+
+  <section id="chat">
+    <div class="section-head"><div><h2>💬 Chat</h2><p>Conversa da comunidade viajando entre os computadores, sem servidor central. Cada mensagem é assinada pelo nick de quem mandou.</p></div></div>
+    <div class="admin-box">
+      <div id="chatNotice" class="chat-notice" hidden></div>
+      <div class="chat-tabs" role="tablist">
+        <button type="button" id="chatTabGeral" class="primary">Geral</button>
+        <button type="button" id="chatTabAdms" hidden>🔒 ADMs</button>
+        <span class="spacer"></span>
+        <button type="button" id="chatSync" class="ghost">↻ Buscar mensagens novas</button>
+      </div>
+      <p class="meta" id="chatHow">A sala de ADMs é cifrada: só ADM lê. ADM pode apagar mensagem ofensiva, silenciar e banir do chat — banido do chat continua baixando arquivos normalmente.</p>
+      <p class="meta" id="chatBlock" hidden></p>
+      <div id="chatMessages" class="chat-messages" aria-live="polite"><p class="meta">Carregando a conversa…</p></div>
+      <form id="chatForm" class="chat-form">
+        <input id="chatNick" placeholder="Seu nick" aria-label="Seu nick no chat" maxlength="40" autocomplete="off">
+        <input id="chatText" placeholder="Escreva sua mensagem e aperte Enter…" aria-label="Sua mensagem" maxlength="1000" autocomplete="off">
+        <button class="primary" type="submit">Enviar</button>
+        <button type="button" id="chatNoticeButton" hidden title="Publica um aviso oficial fixado no topo do chat e da loja">📢 Aviso oficial</button>
+      </form>
+      <div id="chatModeration"></div>
     </div>
   </section>
 
@@ -575,7 +615,8 @@ function drawAdmin(){
 
 async function refresh(showError=false){
  try{
-  const [catalog,status,credits,admin]=await Promise.all([getJson("/api/v1/catalog"),getJson("/local/v1/status"),getJson("/local/v1/credits").catch(()=>null),getJson("/local/v1/admin").catch(()=>null)]);
+  const [catalog,status,credits,admin,chat]=await Promise.all([getJson("/api/v1/catalog"),getJson("/local/v1/status"),getJson("/local/v1/credits").catch(()=>null),getJson("/local/v1/admin").catch(()=>null),getJson("/local/v1/chat").catch(()=>null)]);
+  if(chat){chatData=chat;drawChat()}
   adminData=admin;drawAdmin();
   items=Array.isArray(catalog.items)?catalog.items:[];localStatus=status;
   draw();drawStatus();hideNotice();
@@ -879,6 +920,106 @@ folderInput.onchange=()=>{
  if(folder&&folder.entries.length)uploadFolder(folder.name,folder.entries);
 };
 
+
+// Chat da comunidade + sala de ADMs + moderação.
+let chatData=null,chatRoom="geral";
+const chatActionLabel={remove_message:"apagou uma mensagem",mute:"silenciou",ban_chat:"baniu do chat",unban_chat:"desbaniu do chat",unmute:"tirou o silêncio de"};
+function chatTime(ts){return new Date(ts*1000).toLocaleString("pt-BR",{day:"2-digit",month:"2-digit",hour:"2-digit",minute:"2-digit"})}
+async function loadChat(){
+ try{chatData=await getJson("/local/v1/chat");drawChat()}catch(e){/* programa fechado: refresh já avisa */}
+}
+function drawChat(){
+ const box=$("#chatMessages");if(!box)return;
+ const banner=$("#officialNotice");
+ if(!chatData){box.innerHTML=`<p class="meta">Chat indisponível: abra o programa neste computador.</p>`;if(banner)banner.hidden=true;return}
+ const c=chatData;
+ if(c.notice&&banner){banner.hidden=false;banner.innerHTML=`📢 <b>Aviso oficial</b> · ${esc(c.notice.nick)} · ${chatTime(c.notice.created_at)}<br>${esc(c.notice.text)}`}
+ else if(banner)banner.hidden=true;
+ const noticeBox=$("#chatNotice");
+ if(c.notice){noticeBox.hidden=false;noticeBox.innerHTML=`📌 <b>Aviso oficial</b> · ${esc(c.notice.nick)} · ${chatTime(c.notice.created_at)}<br>${esc(c.notice.text)}`}
+ else noticeBox.hidden=true;
+ $("#chatTabAdms").hidden=!c.i_am_adm;
+ if(!c.i_am_adm&&chatRoom==="adms")chatRoom="geral";
+ $("#chatTabGeral").className=chatRoom==="geral"?"primary":"";
+ $("#chatTabAdms").className=chatRoom==="adms"?"primary":"";
+ $("#chatNoticeButton").hidden=!c.i_am_adm;
+ const nickInput=$("#chatNick");
+ if(c.nick&&document.activeElement!==nickInput)nickInput.value=c.nick;
+ const block=$("#chatBlock");
+ if(c.my_block){block.hidden=false;block.textContent="Você está "+c.my_block+" e não pode postar agora. Baixar arquivos continua normal."}
+ else block.hidden=true;
+ const list=(chatRoom==="adms"?c.adms:c.geral)||[];
+ box.innerHTML=list.length?list.map(m=>{
+  const mod=c.i_am_adm&&!m.removed?`<span class="chat-mod">
+    <button type="button" data-chat-remove="${esc(m.id)}" title="Apagar esta mensagem pra todo mundo">🗑 Apagar</button>
+    ${m.mine?"":`<button type="button" data-chat-mute="${esc(m.public_key)}" data-hours="1" title="Silenciar por 1 hora">🔇 1h</button>
+    <button type="button" data-chat-mute="${esc(m.public_key)}" data-hours="24" title="Silenciar por 1 dia">🔇 1 dia</button>
+    <button type="button" data-chat-ban="${esc(m.public_key)}" title="Banir do chat (continua baixando arquivos)">⛔ Banir do chat</button>`}
+   </span>`:"";
+  const localMute=m.mine?"":`<span class="chat-mod"><button type="button" data-chat-mute-local="${esc(m.public_key)}" title="Esconder as mensagens desta pessoa só neste computador">${(c.muted_local||[]).includes(m.public_key)?"🔊 Mostrar pra mim":"🔇 Silenciar pra mim"}</button></span>`;
+  return `<div class="chat-msg${m.mine?" mine":""}${m.removed?" removed":""}">
+   <div class="chat-head"><b>${esc(m.nick)}</b>${m.author_is_adm?` <span class="chat-adm-badge">ADM</span>`:""} <span class="meta">#${esc(m.node_short)} · ${chatTime(m.created_at)}</span>${mod}${localMute}</div>
+   <div class="chat-text">${esc(m.text)}</div>
+  </div>`}).join(""):`<p class="meta">${chatRoom==="adms"?"Nenhuma mensagem dos ADMs ainda. Esta sala é cifrada: só ADM lê.":"Nenhuma mensagem ainda. Seja a primeira pessoa a falar! 👋"}</p>`;
+ box.scrollTop=box.scrollHeight;
+ const modBox=$("#chatModeration");
+ if(c.i_am_adm&&(c.moderation||[]).length){
+  modBox.innerHTML=`<h3 style="margin:18px 0 8px">Histórico de moderação</h3>`+c.moderation.map(r=>`<p style="margin:6px 0;color:var(--muted)">🛡️ ADM ${esc(r.signer_short)}… ${esc(chatActionLabel[r.action]||r.action)}${r.target_public_key?" "+esc(r.target_public_key.slice(0,10))+"…":""}${r.reason?" — “"+esc(r.reason)+"”":""} <span class="meta">${chatTime(r.created_at)}${r.expires_at?" · até "+chatTime(r.expires_at):""}</span> ${r.effective?`<span class="score"><span class="yes">valendo</span></span>`:`<span class="score"><span class="no">aguardando quórum (${r.approvals} aprovação(ões))</span></span>`} ${r.can_approve?`<button type="button" data-chat-approve="${esc(r.id)}">Aprovar banimento</button>`:""} ${(r.action==="ban_chat"||r.action==="mute")&&r.effective&&r.target_public_key?`<button type="button" data-chat-unban="${esc(r.target_public_key)}" data-action="${r.action==="ban_chat"?"unban_chat":"unmute"}">${r.action==="ban_chat"?"Desbanir":"Tirar silêncio"}</button>`:""}</p>`).join("");
+ }else modBox.innerHTML="";
+ box.querySelectorAll("[data-chat-remove]").forEach(b=>b.onclick=async()=>{
+  if(!confirm("Apagar esta mensagem pra todo mundo? Ela some da tela de quem receber a moderação."))return;
+  const reason=prompt("Motivo (opcional):","mensagem ofensiva")||"";
+  try{await localPost("/local/v1/chat/moderate",{action:"remove_message",room:chatRoom,message_id:b.dataset.chatRemove,reason});toast("Mensagem apagada pela moderação 🛡️");loadChat()}
+  catch(e){notice("Não consegui apagar: "+e.message,"bad")}
+ });
+ box.querySelectorAll("[data-chat-mute]").forEach(b=>b.onclick=async()=>{
+  const hours=Number(b.dataset.hours)||1;
+  if(!confirm("Silenciar esta pessoa no chat por "+(hours===1?"1 hora":"1 dia")+"?"))return;
+  const reason=prompt("Motivo (opcional):","")||"";
+  try{await localPost("/local/v1/chat/moderate",{action:"mute",room:chatRoom,target_public_key:b.dataset.chatMute,reason,duration_secs:hours*3600});toast("Pessoa silenciada no chat 🔇");loadChat()}
+  catch(e){notice("Não consegui silenciar: "+e.message,"bad")}
+ });
+ box.querySelectorAll("[data-chat-ban]").forEach(b=>b.onclick=async()=>{
+  if(!confirm("Banir esta pessoa do chat? Ela não posta mais, mas continua baixando arquivos normalmente. Banimento permanente precisa do master ou do quórum de ADMs."))return;
+  const reason=prompt("Motivo (opcional):","")||"";
+  try{await localPost("/local/v1/chat/moderate",{action:"ban_chat",room:chatRoom,target_public_key:b.dataset.chatBan,reason});toast("Banimento do chat registrado ⛔");loadChat()}
+  catch(e){notice("Não consegui banir: "+e.message,"bad")}
+ });
+ box.querySelectorAll("[data-chat-mute-local]").forEach(b=>b.onclick=async()=>{
+  const muted=(chatData.muted_local||[]).includes(b.dataset.chatMuteLocal);
+  try{await localPost("/local/v1/chat/mute-local",{public_key:b.dataset.chatMuteLocal,mute:!muted});loadChat()}
+  catch(e){notice("Não consegui silenciar aqui: "+e.message,"bad")}
+ });
+ modBox.querySelectorAll("[data-chat-approve]").forEach(b=>b.onclick=async()=>{
+  try{await localPost("/local/v1/chat/approve",{moderation_id:b.dataset.chatApprove});toast("Aprovação registrada ✓");loadChat()}
+  catch(e){notice("Não consegui aprovar: "+e.message,"bad")}
+ });
+ modBox.querySelectorAll("[data-chat-unban]").forEach(b=>b.onclick=async()=>{
+  try{await localPost("/local/v1/chat/moderate",{action:b.dataset.action,room:chatRoom,target_public_key:b.dataset.chatUnban,reason:"revisão da moderação"});toast("Moderação revertida ✓");loadChat()}
+  catch(e){notice("Não consegui reverter: "+e.message,"bad")}
+ });
+}
+async function sendChat(kind="message"){
+ const text=$("#chatText").value.trim();if(!text)return;
+ try{
+  await localPost("/local/v1/chat",{room:kind==="notice"?"geral":chatRoom,kind,nick:$("#chatNick").value.trim(),text});
+  $("#chatText").value="";await loadChat();
+  if(kind==="notice")toast("Aviso oficial publicado 📢");
+ }catch(e){notice("Não consegui enviar: "+e.message,"bad")}
+}
+$("#chatForm").onsubmit=e=>{e.preventDefault();sendChat("message")};
+$("#chatNoticeButton").onclick=()=>sendChat("notice");
+$("#chatTabGeral").onclick=()=>{chatRoom="geral";drawChat()};
+$("#chatTabAdms").onclick=()=>{chatRoom="adms";drawChat()};
+$("#chatSync").onclick=async()=>{
+ const b=$("#chatSync");b.disabled=true;b.textContent="Buscando…";
+ try{const r=await localPost("/local/v1/chat/sync",{});await loadChat();toast(r.messages_in||r.moderation_in?("Chegaram "+r.messages_in+" mensagem(ns) nova(s) 💬"):"Nada novo por enquanto.")}
+ catch(e){notice("Não consegui buscar mensagens: "+e.message,"bad")}
+ b.disabled=false;b.textContent="↻ Buscar mensagens novas";
+};
+setInterval(loadChat,15000);
+
+
 // Mini tutorial de boas-vindas.
 const tutorialSteps=[
  {icon:"👋",title:"Bem-vindo ao DB Universal!",text:"Pense nele como uma loja dos seus próprios arquivos: tudo guardado, fácil de achar e de baixar de novo, sem comandos e sem palavras difíceis."},
@@ -889,6 +1030,7 @@ const tutorialSteps=[
  {icon:"⭐",title:"Créditos: ajudar rende prioridade",text:"Quando seu computador entrega pedaços de arquivo para outras pessoas, você ganha créditos. Baixar gasta créditos; sem saldo o download vai pela fila lenta, nunca trava. Crédito não é dinheiro."},
  {icon:"🤝",title:"Como os computadores se acham",text:"Servidores de encontro só apresentam os computadores uns aos outros pela internet — não guardam seus arquivos. Seu PC usa vários ao mesmo tempo: se um cair, os outros continuam. Dá pra adicionar mais na área “Servidores de encontro”."},
  {icon:"🗳️",title:"Administração é votação",text:"Na área Administração você vê quem são os ADMs, as propostas em votação e o histórico de decisões. Decisão importante só vale com votos suficientes dos ADMs — ninguém manda sozinho."},
+ {icon:"💬",title:"Chat da comunidade",text:"Na área Chat você conversa com todo mundo, sem servidor central: as mensagens viajam entre os computadores e são assinadas pelo seu nick. ADMs têm uma sala cifrada só deles e cuidam da moderação: apagar mensagem ofensiva, silenciar e banir do chat."},
  {icon:"💛",title:"Gratuito, com doação voluntária",text:"O DB é feito por uma pessoa só. Se ele te ajudar, você pode doar qualquer valor via Pix na área “Apoiar o criador” — coloque seu nick na doação. Doação é separada dos créditos da rede."},
  {icon:"🔑",title:"Sua senha é sua chave",text:"Na primeira abertura você criou uma senha master. Guarde bem: ela protege sua identidade e não fica salva em lugar nenhum. Pronto, pode usar!"}
 ];

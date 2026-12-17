@@ -9,7 +9,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use rand::RngCore;
 use rpassword::prompt_password;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha512};
 use socket2::{Domain, Protocol, Socket, Type};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -628,6 +628,9 @@ struct LocalSettings {
     rendezvous_consent: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rendezvous_region: Option<String>,
+    // Nick mostrado no chat (assinado junto de cada mensagem).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    chat_nick: Option<String>,
 }
 
 /// Lista de servidores de encontro vigente fora da tela (CLI/download):
@@ -969,6 +972,9 @@ struct LocalControl {
         Mutex<std::collections::HashMap<(String, String), std::collections::HashSet<usize>>>,
     admin_path: PathBuf,
     admin: Mutex<Option<AdminState>>,
+    chat_path: PathBuf,
+    chat: Mutex<ChatStore>,
+    chat_nick: Mutex<Option<String>>,
     metas: Mutex<std::collections::HashMap<String, ItemMeta>>,
     rendezvous_servers: Mutex<Vec<String>>,
     rendezvous_consent: Mutex<Option<bool>>,
@@ -1014,6 +1020,10 @@ impl LocalControl {
             .and_then(|settings| settings.rendezvous_region.clone())
             .or_else(|| std::env::var("DB_REGION").ok())
             .unwrap_or_default();
+        let chat_nick = saved_settings
+            .as_ref()
+            .and_then(|settings| settings.chat_nick.clone())
+            .filter(|nick| sanitize_chat_nick(nick).is_ok());
         let rendezvous_servers = saved_settings
             .and_then(|settings| settings.rendezvous_servers)
             .filter(|servers| !servers.is_empty())
@@ -1090,6 +1100,18 @@ impl LocalControl {
             .ok()
             .and_then(|bytes| serde_json::from_slice::<AdminState>(&bytes).ok())
             .filter(|state| validate_admin_state(state).is_ok());
+        // Chat persistido localmente; mensagem/moderação forjada ou
+        // adulterada é descartada na leitura, não derruba o programa.
+        let chat_path = data_directory.join(CHAT_FILE);
+        let mut chat: ChatStore = fs::read(&chat_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<ChatStore>(&bytes).ok())
+            .unwrap_or_default();
+        chat.messages
+            .retain(|message| validate_chat_message(message, now_secs()).is_ok());
+        chat.moderation
+            .retain(|record| validate_chat_moderation(record, now_secs()).is_ok());
+        trim_chat_store(&mut chat);
         Arc::new(Self {
             paused: AtomicBool::new(false),
             disk_limit_bytes: AtomicU64::new(saved_limit.or(initial_disk_limit).unwrap_or(0)),
@@ -1106,6 +1128,9 @@ impl LocalControl {
             served_tracking: Mutex::new(std::collections::HashMap::new()),
             admin_path,
             admin: Mutex::new(admin),
+            chat_path,
+            chat: Mutex::new(chat),
+            chat_nick: Mutex::new(chat_nick),
             metas: Mutex::new(metas),
             rendezvous_servers: Mutex::new(rendezvous_servers),
             rendezvous_consent: Mutex::new(rendezvous_consent),
@@ -1141,6 +1166,7 @@ impl LocalControl {
                 rendezvous_servers: Some(self.rendezvous_servers_list()),
                 rendezvous_consent: self.rendezvous_consent(),
                 rendezvous_region: Some(self.rendezvous_region.clone()),
+                chat_nick: self.chat_nick(),
             },
             &self.settings_path,
         )?;
@@ -1185,6 +1211,7 @@ impl LocalControl {
                 rendezvous_servers: Some(clean.clone()),
                 rendezvous_consent: self.rendezvous_consent(),
                 rendezvous_region: Some(self.rendezvous_region.clone()),
+                chat_nick: self.chat_nick(),
             },
             &self.settings_path,
         )?;
@@ -1272,6 +1299,7 @@ impl LocalControl {
                 rendezvous_servers: Some(self.rendezvous_servers_list()),
                 rendezvous_consent: Some(accept),
                 rendezvous_region: Some(self.rendezvous_region.clone()),
+                chat_nick: self.chat_nick(),
             },
             &self.settings_path,
         )?;
@@ -5895,6 +5923,1271 @@ impl LocalControl {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Chat da comunidade + chat de ADMs + moderação.
+//
+// Mensagem é um registro assinado Ed25519 (`db-chat/1`) com nick, sala
+// ("geral" | "adms"), hora e prova de trabalho leve: qualquer nó confere
+// assinatura/PoW/ritmo antes de aceitar, e mensagem forjada ou adulterada
+// é ignorada. Não há servidor central de chat: cada nó guarda o histórico
+// local (últimas 500 por sala) e sincroniza puxando dos peers conhecidos
+// (gossip por `GET /api/v1/chat`, API pública continua somente leitura);
+// o Firebase segue só como bootstrap de encontro.
+//
+// Sala de ADMs é CIFRADA de verdade: o texto vai em XChaCha20-Poly1305 com
+// chave de mensagem aleatória, e a chave é embrulhada pra cada ADM/master
+// via X25519 derivado da identidade Ed25519 (conversão Edwards→Montgomery).
+// Usuário comum não recebe o conteúdo: a tela não mostra a aba, o endpoint
+// local não entrega, a sincronização da sala exige assinatura de ADM e,
+// mesmo com o texto cifrado na mão, sem a chave de um ADM não abre.
+//
+// Moderação (Rafael): registro assinado `db-chat-mod/1` que se propaga no
+// mesmo gossip — apagar mensagem (some da tela de quem recebe, com marca
+// discreta), silenciar temporário (1h/1 dia) e banir do chat. Banimento do
+// chat é separado do banimento geral da rede: banido do chat não posta
+// (os nós ignoram), mas continua baixando e usando o DB normalmente.
+// Quem pode: ADM do conselho apaga/silencia sozinho; banimento permanente
+// do chat exige o master OU aprovações de ADMs atingindo o quórum do
+// conselho (aprovações assinadas viajam junto do registro e se somam no
+// gossip). Master sempre pode. Histórico de moderação é visível pros ADMs.
+// ---------------------------------------------------------------------------
+
+const CHAT_FILE: &str = "chat.json";
+const CHAT_MAX_PER_ROOM: usize = 500;
+const CHAT_MAX_NOTICES: usize = 20;
+const CHAT_MAX_MODERATION: usize = 500;
+const CHAT_MAX_TEXT_CHARS: usize = 1000;
+const CHAT_MAX_NICK_CHARS: usize = 40;
+const CHAT_POW_BITS: u32 = 10;
+const CHAT_RATE_MAX: usize = 10;
+const CHAT_RATE_WINDOW_SECS: u64 = 60;
+const CHAT_CLOCK_SKEW_SECS: u64 = 300;
+const CHAT_MAX_AGE_SECS: u64 = 90 * 86_400;
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+struct ChatWrappedKey {
+    public_key: String,
+    wrap_nonce: String,
+    wrapped_key: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+struct ChatMessage {
+    version: String,
+    id: String,
+    room: String, // "geral" | "adms"
+    kind: String, // "message" | "notice"
+    nick: String,
+    public_key: String,
+    node_id: String,
+    // Texto claro (sala geral/aviso). Na sala de ADMs fica vazio e o
+    // conteúdo mora só no texto cifrado abaixo.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    body: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    cipher_nonce: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    ciphertext: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    ephemeral_public: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    recipients: Vec<ChatWrappedKey>,
+    created_at: u64,
+    nonce: String,
+    pow_nonce: u64,
+    signature: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+struct ChatApproval {
+    voter: String,
+    signature: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+struct ChatModeration {
+    version: String,
+    id: String,
+    // remove_message | mute | ban_chat | unban_chat | unmute
+    action: String,
+    room: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target_public_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target_node_id: Option<String>,
+    reason: String,
+    created_at: u64,
+    // Silenciar tem prazo; banimento permanente não (None).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expires_at: Option<u64>,
+    signer: String,
+    signer_node_id: String,
+    nonce: String,
+    pow_nonce: u64,
+    signature: String,
+    // Aprovações de ADMs pro banimento permanente atingir o quórum.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    approvals: Vec<ChatApproval>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
+struct ChatStore {
+    #[serde(default)]
+    version: String,
+    #[serde(default)]
+    messages: Vec<ChatMessage>,
+    #[serde(default)]
+    moderation: Vec<ChatModeration>,
+    // Silenciar só neste computador (chaves públicas), escolha pessoal.
+    #[serde(default)]
+    muted_local: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+struct ChatSyncBundle {
+    #[serde(default)]
+    messages: Vec<ChatMessage>,
+    #[serde(default)]
+    moderation: Vec<ChatModeration>,
+}
+
+fn sanitize_chat_nick(value: &str) -> Result<String> {
+    let cleaned: String = value.trim().chars().filter(|c| !c.is_control()).collect();
+    if cleaned.is_empty() || cleaned.chars().count() > CHAT_MAX_NICK_CHARS {
+        bail!("nick precisa ter de 1 a {CHAT_MAX_NICK_CHARS} caracteres");
+    }
+    Ok(cleaned)
+}
+
+fn sanitize_chat_text(value: &str) -> Result<String> {
+    let cleaned: String = value
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control() || *c == '\n')
+        .collect();
+    if cleaned.is_empty() {
+        bail!("mensagem vazia não entra no chat");
+    }
+    if cleaned.chars().count() > CHAT_MAX_TEXT_CHARS {
+        bail!("mensagem pode ter no máximo {CHAT_MAX_TEXT_CHARS} caracteres");
+    }
+    Ok(cleaned)
+}
+
+fn chat_pow_ok(payload: &[u8]) -> bool {
+    let digest = hash(payload);
+    let value = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]);
+    value >> (32 - CHAT_POW_BITS) == 0
+}
+
+fn chat_message_payload(message: &ChatMessage) -> Vec<u8> {
+    let mut unsigned = message.clone();
+    unsigned.id.clear();
+    unsigned.signature.clear();
+    let mut payload = b"db-chat/1\n".to_vec();
+    payload.extend_from_slice(&serde_json::to_vec(&unsigned).expect("mensagem serializável"));
+    payload
+}
+
+fn chat_moderation_payload(record: &ChatModeration) -> Vec<u8> {
+    let mut unsigned = record.clone();
+    unsigned.id.clear();
+    unsigned.signature.clear();
+    unsigned.approvals.clear();
+    let mut payload = b"db-chat-mod/1\n".to_vec();
+    payload.extend_from_slice(&serde_json::to_vec(&unsigned).expect("moderação serializável"));
+    payload
+}
+
+fn chat_approval_payload(moderation_id: &str, voter: &str) -> Vec<u8> {
+    format!("db-chat-mod-approve/1\n{moderation_id}\n{voter}").into_bytes()
+}
+
+fn validate_chat_clock(created_at: u64, now: u64) -> Result<()> {
+    // Tolerância a relógio: aceita um pouco de futuro, recusa absurdo.
+    if created_at > now.saturating_add(CHAT_CLOCK_SKEW_SECS)
+        || created_at < now.saturating_sub(CHAT_MAX_AGE_SECS)
+    {
+        bail!("hora da mensagem fora do limite aceito");
+    }
+    Ok(())
+}
+
+fn validate_chat_message(message: &ChatMessage, now: u64) -> Result<()> {
+    if message.version != "db-chat/1"
+        || !matches!(message.room.as_str(), "geral" | "adms")
+        || !matches!(message.kind.as_str(), "message" | "notice")
+        || (message.kind == "notice" && message.room != "geral")
+    {
+        bail!("mensagem fora do formato");
+    }
+    sanitize_chat_nick(&message.nick)?;
+    validate_chat_clock(message.created_at, now)?;
+    if message.nonce.len() < 16 || message.nonce.len() > 64 {
+        bail!("nonce da mensagem fora do limite");
+    }
+    let public_key = decode_hash(&message.public_key, "public_key")?;
+    if hex_hash(hash(&public_key)) != message.node_id {
+        bail!("node_id não corresponde à chave pública da mensagem");
+    }
+    if message.room == "geral" {
+        sanitize_chat_text(&message.body)?;
+        if !message.ciphertext.is_empty() || !message.recipients.is_empty() {
+            bail!("mensagem da sala geral não leva texto cifrado");
+        }
+    } else {
+        // Sala de ADMs: nada em texto claro, só cifrado pros ADMs.
+        if !message.body.is_empty() {
+            bail!("mensagem de ADM não pode ir em texto claro");
+        }
+        let ciphertext = hex::decode(&message.ciphertext)
+            .map_err(|_| anyhow::anyhow!("texto cifrado inválido"))?;
+        if ciphertext.is_empty() || ciphertext.len() > CHAT_MAX_TEXT_CHARS * 4 + 64 {
+            bail!("texto cifrado fora do limite");
+        }
+        if hex::decode(&message.cipher_nonce).map(|v| v.len()) != Ok(24)
+            || hex::decode(&message.ephemeral_public).map(|v| v.len()) != Ok(32)
+        {
+            bail!("cifragem da mensagem de ADM incompleta");
+        }
+        if message.recipients.is_empty() || message.recipients.len() > 64 {
+            bail!("mensagem de ADM sem destinatários");
+        }
+        let mut seen = std::collections::HashSet::new();
+        for recipient in &message.recipients {
+            decode_hash(&recipient.public_key, "recipient")?;
+            if !seen.insert(recipient.public_key.as_str())
+                || hex::decode(&recipient.wrap_nonce).map(|v| v.len()) != Ok(24)
+                || hex::decode(&recipient.wrapped_key).map(|v| v.len()) != Ok(48)
+            {
+                bail!("chave embrulhada inválida");
+            }
+        }
+    }
+    let payload = chat_message_payload(message);
+    if message.id != hex_hash(hash(&payload)) {
+        bail!("id da mensagem não confere");
+    }
+    if !chat_pow_ok(&payload) {
+        bail!("prova de trabalho da mensagem não confere");
+    }
+    verify_signed(&message.public_key, &payload, &message.signature)
+}
+
+fn validate_chat_moderation(record: &ChatModeration, now: u64) -> Result<()> {
+    if record.version != "db-chat-mod/1"
+        || !matches!(
+            record.action.as_str(),
+            "remove_message" | "mute" | "ban_chat" | "unban_chat" | "unmute"
+        )
+        || !matches!(record.room.as_str(), "geral" | "adms")
+        || record.reason.chars().count() > 300
+    {
+        bail!("moderação fora do formato");
+    }
+    validate_chat_clock(record.created_at, now)?;
+    if record.nonce.len() < 16 || record.nonce.len() > 64 {
+        bail!("nonce da moderação fora do limite");
+    }
+    match record.action.as_str() {
+        "remove_message" => {
+            decode_hash(
+                record.message_id.as_deref().unwrap_or_default(),
+                "message_id",
+            )?;
+        }
+        "mute" => {
+            decode_hash(
+                record.target_public_key.as_deref().unwrap_or_default(),
+                "target",
+            )?;
+            let expires = record.expires_at.context("silenciar precisa de prazo")?;
+            if expires <= record.created_at || expires > record.created_at + 30 * 86_400 {
+                bail!("prazo de silêncio fora do limite");
+            }
+        }
+        _ => {
+            decode_hash(
+                record.target_public_key.as_deref().unwrap_or_default(),
+                "target",
+            )?;
+        }
+    }
+    let signer = decode_hash(&record.signer, "signer")?;
+    if hex_hash(hash(&signer)) != record.signer_node_id {
+        bail!("node_id de quem moderou não corresponde à chave");
+    }
+    let payload = chat_moderation_payload(record);
+    if record.id != hex_hash(hash(&payload)) {
+        bail!("id da moderação não confere");
+    }
+    if !chat_pow_ok(&payload) {
+        bail!("prova de trabalho da moderação não confere");
+    }
+    verify_signed(&record.signer, &payload, &record.signature)?;
+    let mut voters = std::collections::HashSet::new();
+    for approval in &record.approvals {
+        if !voters.insert(approval.voter.as_str()) {
+            bail!("aprovação duplicada na moderação");
+        }
+        decode_hash(&approval.voter, "voter")?;
+        verify_signed(
+            &approval.voter,
+            &chat_approval_payload(&record.id, &approval.voter),
+            &approval.signature,
+        )?;
+    }
+    Ok(())
+}
+
+fn trim_chat_store(store: &mut ChatStore) {
+    store
+        .messages
+        .sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
+    for room in ["geral", "adms"] {
+        let mut count = store
+            .messages
+            .iter()
+            .filter(|m| m.room == room && m.kind == "message")
+            .count();
+        if count > CHAT_MAX_PER_ROOM {
+            store.messages.retain(|m| {
+                if m.room == room && m.kind == "message" && count > CHAT_MAX_PER_ROOM {
+                    count -= 1;
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+    }
+    let mut notices = store.messages.iter().filter(|m| m.kind == "notice").count();
+    if notices > CHAT_MAX_NOTICES {
+        store.messages.retain(|m| {
+            if m.kind == "notice" && notices > CHAT_MAX_NOTICES {
+                notices -= 1;
+                false
+            } else {
+                true
+            }
+        });
+    }
+    store
+        .moderation
+        .sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
+    if store.moderation.len() > CHAT_MAX_MODERATION {
+        let excess = store.moderation.len() - CHAT_MAX_MODERATION;
+        store.moderation.drain(..excess);
+    }
+    store.muted_local.sort();
+    store.muted_local.dedup();
+}
+
+/// X25519 a partir da identidade Ed25519: o segredo de assinatura vira o
+/// escalar (SHA-512 + clamp, como no Ed25519) e a chave pública Edwards
+/// vira o ponto Montgomery correspondente. Assim a mesma identidade que
+/// assina também recebe mensagem cifrada, sem cadastro de outra chave.
+fn chat_montgomery_public(
+    public_key_hex: &str,
+) -> Result<curve25519_dalek::montgomery::MontgomeryPoint> {
+    let bytes = decode_hash(public_key_hex, "public_key")?;
+    let compressed = curve25519_dalek::edwards::CompressedEdwardsY(bytes);
+    let point = compressed
+        .decompress()
+        .context("chave pública não é um ponto válido")?;
+    Ok(point.to_montgomery())
+}
+
+fn chat_own_scalar_bytes(secret: &str) -> Result<[u8; 32]> {
+    let seed = decode_hash(secret, "secret")?;
+    let digest = Sha512::digest(seed);
+    let mut scalar = [0_u8; 32];
+    scalar.copy_from_slice(&digest[..32]);
+    Ok(scalar)
+}
+
+fn chat_wrap_key(shared: &[u8; 32], recipient: &str, ephemeral_public: &[u8; 32]) -> [u8; 32] {
+    let mut material = Vec::new();
+    material.extend_from_slice(b"db-chat-wrap/1\n");
+    material.extend_from_slice(shared);
+    material.extend_from_slice(recipient.as_bytes());
+    material.extend_from_slice(ephemeral_public);
+    hash(&material)
+}
+
+fn chat_encrypt_for_adms(
+    text: &str,
+    recipients: &[String],
+) -> Result<(String, String, String, Vec<ChatWrappedKey>)> {
+    let mut message_key = [0_u8; 32];
+    rand::thread_rng().fill_bytes(&mut message_key);
+    let mut cipher_nonce = [0_u8; 24];
+    rand::thread_rng().fill_bytes(&mut cipher_nonce);
+    let cipher = XChaCha20Poly1305::new((&message_key).into());
+    let ciphertext = cipher
+        .encrypt(XNonce::from_slice(&cipher_nonce), text.as_bytes())
+        .map_err(|_| anyhow::anyhow!("não deu pra cifrar a mensagem"))?;
+    let mut ephemeral_secret = [0_u8; 32];
+    rand::thread_rng().fill_bytes(&mut ephemeral_secret);
+    let ephemeral_public =
+        curve25519_dalek::montgomery::MontgomeryPoint::mul_base_clamped(ephemeral_secret);
+    let mut wrapped = Vec::new();
+    for recipient in recipients {
+        let point = chat_montgomery_public(recipient)?;
+        let shared = point.mul_clamped(ephemeral_secret);
+        if shared.to_bytes() == [0_u8; 32] {
+            bail!("chave de um ADM não serve pra cifrar");
+        }
+        let wrap_key = chat_wrap_key(&shared.to_bytes(), recipient, &ephemeral_public.to_bytes());
+        let mut wrap_nonce = [0_u8; 24];
+        rand::thread_rng().fill_bytes(&mut wrap_nonce);
+        let wrapped_key = XChaCha20Poly1305::new((&wrap_key).into())
+            .encrypt(XNonce::from_slice(&wrap_nonce), message_key.as_slice())
+            .map_err(|_| anyhow::anyhow!("não deu pra embrulhar a chave"))?;
+        wrapped.push(ChatWrappedKey {
+            public_key: recipient.clone(),
+            wrap_nonce: hex::encode(wrap_nonce),
+            wrapped_key: hex::encode(wrapped_key),
+        });
+    }
+    message_key.zeroize();
+    ephemeral_secret.zeroize();
+    Ok((
+        hex::encode(cipher_nonce),
+        hex::encode(ciphertext),
+        hex::encode(ephemeral_public.to_bytes()),
+        wrapped,
+    ))
+}
+
+fn chat_decrypt_for_me(message: &ChatMessage, my_public_key: &str, secret: &str) -> Option<String> {
+    let recipient = message
+        .recipients
+        .iter()
+        .find(|item| item.public_key == my_public_key)?;
+    let ephemeral = hex::decode(&message.ephemeral_public).ok()?;
+    let ephemeral_point = curve25519_dalek::montgomery::MontgomeryPoint(ephemeral.try_into().ok()?);
+    let scalar = chat_own_scalar_bytes(secret).ok()?;
+    let shared = ephemeral_point.mul_clamped(scalar);
+    if shared.to_bytes() == [0_u8; 32] {
+        return None;
+    }
+    let wrap_key = chat_wrap_key(
+        &shared.to_bytes(),
+        my_public_key,
+        &ephemeral_point.to_bytes(),
+    );
+    let wrap_nonce = hex::decode(&recipient.wrap_nonce).ok()?;
+    let wrapped_key = hex::decode(&recipient.wrapped_key).ok()?;
+    let message_key = XChaCha20Poly1305::new((&wrap_key).into())
+        .decrypt(XNonce::from_slice(&wrap_nonce), wrapped_key.as_slice())
+        .ok()?;
+    let cipher_nonce = hex::decode(&message.cipher_nonce).ok()?;
+    let ciphertext = hex::decode(&message.ciphertext).ok()?;
+    let plain = XChaCha20Poly1305::new(message_key.as_slice().into())
+        .decrypt(XNonce::from_slice(&cipher_nonce), ciphertext.as_slice())
+        .ok()?;
+    String::from_utf8(plain).ok()
+}
+
+fn chat_random_nonce() -> String {
+    let mut bytes = [0_u8; 16];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    hex::encode(bytes)
+}
+
+impl LocalControl {
+    fn chat_nick(&self) -> Option<String> {
+        self.chat_nick.lock().ok().and_then(|nick| nick.clone())
+    }
+
+    fn set_chat_nick(&self, nick: &str) -> Result<String> {
+        let clean = sanitize_chat_nick(nick)?;
+        if let Some(parent) = self.settings_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        write_json_atomic(
+            &LocalSettings {
+                disk_limit_bytes: self.disk_limit(),
+                rendezvous_servers: Some(self.rendezvous_servers_list()),
+                rendezvous_consent: self.rendezvous_consent(),
+                rendezvous_region: Some(self.rendezvous_region.clone()),
+                chat_nick: Some(clean.clone()),
+            },
+            &self.settings_path,
+        )?;
+        if let Ok(mut current) = self.chat_nick.lock() {
+            *current = Some(clean.clone());
+        }
+        Ok(clean)
+    }
+
+    fn persist_chat(&self, store: &ChatStore) {
+        if let Some(parent) = self.chat_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = write_json_atomic(store, &self.chat_path);
+    }
+
+    /// Governança conhecida por este nó (garante o estado inicial).
+    fn chat_governance(&self, secret: &str) -> Result<NetworkGovernance> {
+        self.ensure_admin(secret)?;
+        let admin = self
+            .admin
+            .lock()
+            .map_err(|_| anyhow::anyhow!("administração bloqueada"))?;
+        Ok(admin
+            .as_ref()
+            .context("administração indisponível")?
+            .governance
+            .clone())
+    }
+
+    fn chat_is_adm(&self, governance: &NetworkGovernance, public_key: &str) -> bool {
+        governance.master_public_key == public_key
+            || governance
+                .council
+                .iter()
+                .any(|member| member.public_key == public_key)
+    }
+
+    fn chat_adm_recipients(&self, governance: &NetworkGovernance) -> Vec<String> {
+        let mut keys = vec![governance.master_public_key.clone()];
+        for member in &governance.council {
+            if !keys.contains(&member.public_key) {
+                keys.push(member.public_key.clone());
+            }
+        }
+        keys
+    }
+
+    /// Moderação só vale se quem assinou é ADM/master na governança que
+    /// este nó conhece. Banimento permanente: master sozinho, ou
+    /// aprovações de ADMs atingindo o quórum (quem propôs conta).
+    fn chat_moderation_effective(
+        &self,
+        record: &ChatModeration,
+        governance: &NetworkGovernance,
+    ) -> bool {
+        if !self.chat_is_adm(governance, &record.signer) {
+            return false;
+        }
+        if record.action != "ban_chat" {
+            return true;
+        }
+        if record.signer == governance.master_public_key {
+            return true;
+        }
+        let needed = admin_needed(governance).max(2);
+        let mut voters: Vec<&str> = vec![record.signer.as_str()];
+        for approval in &record.approvals {
+            if self.chat_is_adm(governance, &approval.voter)
+                && !voters.contains(&approval.voter.as_str())
+            {
+                voters.push(approval.voter.as_str());
+            }
+        }
+        voters.len() as u32 >= needed
+    }
+
+    /// Estado de um usuário no chat num instante: banido/silenciado vale
+    /// a partir do registro de moderação (mensagem anterior continua).
+    fn chat_user_blocked_at(
+        &self,
+        store: &ChatStore,
+        governance: &NetworkGovernance,
+        public_key: &str,
+        node_id: &str,
+        at: u64,
+    ) -> Option<&'static str> {
+        self.chat_user_blocked_inner(store, governance, public_key, node_id, at, false)
+    }
+
+    /// Pra mensagem já postada: moderação do mesmo segundo não apaga o
+    /// passado (a ordem dentro do segundo não dá pra saber).
+    fn chat_user_blocked_for_message(
+        &self,
+        store: &ChatStore,
+        governance: &NetworkGovernance,
+        public_key: &str,
+        node_id: &str,
+        at: u64,
+    ) -> Option<&'static str> {
+        self.chat_user_blocked_inner(store, governance, public_key, node_id, at, true)
+    }
+
+    fn chat_user_blocked_inner(
+        &self,
+        store: &ChatStore,
+        governance: &NetworkGovernance,
+        public_key: &str,
+        node_id: &str,
+        at: u64,
+        strict_before: bool,
+    ) -> Option<&'static str> {
+        if load_banlist_node_ids().contains(node_id) {
+            return Some("banido da rede pela governança");
+        }
+        // Última decisão sobre a pessoa até o instante da mensagem.
+        let mut latest: Option<&ChatModeration> = None;
+        for record in &store.moderation {
+            if record.target_public_key.as_deref() != Some(public_key)
+                || record.created_at > at
+                || (strict_before && record.created_at == at)
+                || !self.chat_moderation_effective(record, governance)
+            {
+                continue;
+            }
+            if latest
+                .map(|current| (record.created_at, &record.id) > (current.created_at, &current.id))
+                .unwrap_or(true)
+            {
+                latest = Some(record);
+            }
+        }
+        match latest {
+            Some(record) if record.action == "ban_chat" => Some("banido do chat"),
+            Some(record)
+                if record.action == "mute"
+                    && record
+                        .expires_at
+                        .map(|expires| at < expires)
+                        .unwrap_or(false) =>
+            {
+                Some("silenciado no chat")
+            }
+            _ => None,
+        }
+    }
+
+    fn chat_removed_ids(
+        &self,
+        store: &ChatStore,
+        governance: &NetworkGovernance,
+    ) -> std::collections::HashSet<String> {
+        store
+            .moderation
+            .iter()
+            .filter(|record| {
+                record.action == "remove_message"
+                    && self.chat_moderation_effective(record, governance)
+            })
+            .filter_map(|record| record.message_id.clone())
+            .collect()
+    }
+
+    fn chat_rate_exceeded(store: &ChatStore, public_key: &str, at: u64) -> bool {
+        store
+            .messages
+            .iter()
+            .filter(|message| {
+                message.public_key == public_key
+                    && message.created_at <= at
+                    && message.created_at > at.saturating_sub(CHAT_RATE_WINDOW_SECS)
+            })
+            .count()
+            >= CHAT_RATE_MAX
+    }
+
+    /// Aceita mensagem vinda de peer/gossip. Devolve true se entrou.
+    /// Forjada, duplicada, de banido/silenciado, flood ou aviso de quem
+    /// não é ADM: ignorada em silêncio (não derruba a sincronização).
+    fn chat_ingest_message(
+        &self,
+        store: &mut ChatStore,
+        governance: &NetworkGovernance,
+        message: ChatMessage,
+        now: u64,
+    ) -> bool {
+        if validate_chat_message(&message, now).is_err()
+            || store.messages.iter().any(|item| item.id == message.id)
+        {
+            return false;
+        }
+        if message.kind == "notice" && !self.chat_is_adm(governance, &message.public_key) {
+            return false;
+        }
+        if message.room == "adms" && !self.chat_is_adm(governance, &message.public_key) {
+            return false;
+        }
+        if self
+            .chat_user_blocked_for_message(
+                store,
+                governance,
+                &message.public_key,
+                &message.node_id,
+                message.created_at,
+            )
+            .is_some()
+        {
+            return false;
+        }
+        if Self::chat_rate_exceeded(store, &message.public_key, message.created_at) {
+            return false;
+        }
+        store.messages.push(message);
+        trim_chat_store(store);
+        true
+    }
+
+    fn chat_ingest_moderation(
+        &self,
+        store: &mut ChatStore,
+        governance: &NetworkGovernance,
+        record: ChatModeration,
+        now: u64,
+    ) -> bool {
+        if validate_chat_moderation(&record, now).is_err()
+            || !self.chat_is_adm(governance, &record.signer)
+        {
+            return false;
+        }
+        // Mesmo registro com aprovações novas: soma as aprovações (é
+        // assim que o banimento permanente atinge o quórum no gossip).
+        if let Some(existing) = store
+            .moderation
+            .iter_mut()
+            .find(|item| item.id == record.id)
+        {
+            let mut changed = false;
+            for approval in record.approvals {
+                if self.chat_is_adm(governance, &approval.voter)
+                    && !existing
+                        .approvals
+                        .iter()
+                        .any(|item| item.voter == approval.voter)
+                {
+                    existing.approvals.push(approval);
+                    changed = true;
+                }
+            }
+            return changed;
+        }
+        store.moderation.push(record);
+        trim_chat_store(store);
+        true
+    }
+
+    fn chat_merge_bundle_at(
+        &self,
+        bundle: ChatSyncBundle,
+        secret: &str,
+        now: u64,
+    ) -> Result<(usize, usize)> {
+        let governance = self.chat_governance(secret)?;
+        let mut store = self
+            .chat
+            .lock()
+            .map_err(|_| anyhow::anyhow!("chat bloqueado"))?;
+        // Moderação primeiro: banimento/remoção que veio junto já vale
+        // pras mensagens do mesmo pacote.
+        let mut moderation_in = 0;
+        for record in bundle.moderation.into_iter().take(CHAT_MAX_MODERATION) {
+            if self.chat_ingest_moderation(&mut store, &governance, record, now) {
+                moderation_in += 1;
+            }
+        }
+        let mut messages_in = 0;
+        for message in bundle
+            .messages
+            .into_iter()
+            .take(CHAT_MAX_PER_ROOM * 2 + CHAT_MAX_NOTICES)
+        {
+            if self.chat_ingest_message(&mut store, &governance, message, now) {
+                messages_in += 1;
+            }
+        }
+        if messages_in > 0 || moderation_in > 0 {
+            self.persist_chat(&store);
+        }
+        Ok((messages_in, moderation_in))
+    }
+
+    fn chat_post_at(
+        &self,
+        room: &str,
+        kind: &str,
+        nick: Option<&str>,
+        text: &str,
+        secret: &str,
+        now: u64,
+    ) -> Result<ChatMessage> {
+        let governance = self.chat_governance(secret)?;
+        if self.paused.load(Ordering::Relaxed) {
+            bail!("compartilhamento pausado neste computador; despause pra conversar");
+        }
+        let body_text = sanitize_chat_text(text)?;
+        if kind == "notice" && !self.chat_is_adm(&governance, &self.public_key) {
+            bail!("aviso oficial só ADM pode publicar");
+        }
+        if room == "adms" && !self.chat_is_adm(&governance, &self.public_key) {
+            bail!("a sala de ADMs é só pra ADMs do conselho");
+        }
+        if !matches!(room, "geral" | "adms") || !matches!(kind, "message" | "notice") {
+            bail!("sala ou tipo de mensagem desconhecido");
+        }
+        let nick = match nick {
+            Some(value) if !value.trim().is_empty() => self.set_chat_nick(value)?,
+            _ => self.chat_nick().unwrap_or_else(|| {
+                format!("usuario-{}", &self.node_id[..6.min(self.node_id.len())])
+            }),
+        };
+        {
+            let store = self
+                .chat
+                .lock()
+                .map_err(|_| anyhow::anyhow!("chat bloqueado"))?;
+            if let Some(reason) =
+                self.chat_user_blocked_at(&store, &governance, &self.public_key, &self.node_id, now)
+            {
+                bail!(
+                    "você está {reason} e não pode postar agora (baixar arquivos continua normal)"
+                );
+            }
+            if Self::chat_rate_exceeded(&store, &self.public_key, now) {
+                bail!("calma aí: muitas mensagens em pouco tempo; espere um minuto");
+            }
+        }
+        let (body, cipher_nonce, ciphertext, ephemeral_public, recipients) = if room == "adms" {
+            let recipients = self.chat_adm_recipients(&governance);
+            let (nonce, ciphertext, ephemeral, wrapped) =
+                chat_encrypt_for_adms(&body_text, &recipients)?;
+            (String::new(), nonce, ciphertext, ephemeral, wrapped)
+        } else {
+            (
+                body_text,
+                String::new(),
+                String::new(),
+                String::new(),
+                Vec::new(),
+            )
+        };
+        let mut message = ChatMessage {
+            version: "db-chat/1".into(),
+            id: String::new(),
+            room: room.into(),
+            kind: kind.into(),
+            nick,
+            public_key: self.public_key.clone(),
+            node_id: self.node_id.clone(),
+            body,
+            cipher_nonce,
+            ciphertext,
+            ephemeral_public,
+            recipients,
+            created_at: now,
+            nonce: chat_random_nonce(),
+            pow_nonce: 0,
+            signature: String::new(),
+        };
+        // Prova de trabalho leve: flood custa, conversa normal nem sente.
+        loop {
+            let payload = chat_message_payload(&message);
+            if chat_pow_ok(&payload) {
+                message.id = hex_hash(hash(&payload));
+                message.signature = sign_with(secret, &payload)?;
+                break;
+            }
+            message.pow_nonce += 1;
+        }
+        validate_chat_message(&message, now)?;
+        let mut store = self
+            .chat
+            .lock()
+            .map_err(|_| anyhow::anyhow!("chat bloqueado"))?;
+        if !self.chat_ingest_message(&mut store, &governance, message.clone(), now) {
+            bail!("mensagem recusada pelas regras do chat");
+        }
+        self.persist_chat(&store);
+        Ok(message)
+    }
+
+    fn chat_post(
+        &self,
+        room: &str,
+        kind: &str,
+        nick: Option<&str>,
+        text: &str,
+        secret: &str,
+    ) -> Result<ChatMessage> {
+        self.chat_post_at(room, kind, nick, text, secret, now_secs())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn chat_moderate_at(
+        &self,
+        action: &str,
+        room: &str,
+        message_id: Option<String>,
+        target_public_key: Option<String>,
+        reason: &str,
+        duration_secs: Option<u64>,
+        secret: &str,
+        now: u64,
+    ) -> Result<ChatModeration> {
+        let governance = self.chat_governance(secret)?;
+        if !self.chat_is_adm(&governance, &self.public_key) {
+            bail!("só ADM pode moderar o chat");
+        }
+        let (target_node_id, expires_at) = match action {
+            "remove_message" => {
+                let id = message_id.clone().unwrap_or_default();
+                decode_hash(&id, "message_id")?;
+                (None, None)
+            }
+            "mute" => {
+                let target = target_public_key.clone().unwrap_or_default();
+                let bytes = decode_hash(&target, "target")?;
+                let duration = duration_secs.unwrap_or(3600).clamp(60, 30 * 86_400);
+                (Some(hex_hash(hash(&bytes))), Some(now + duration))
+            }
+            "ban_chat" | "unban_chat" | "unmute" => {
+                let target = target_public_key.clone().unwrap_or_default();
+                let bytes = decode_hash(&target, "target")?;
+                (Some(hex_hash(hash(&bytes))), None)
+            }
+            _ => bail!("ação de moderação desconhecida"),
+        };
+        if target_public_key.as_deref() == Some(governance.master_public_key.as_str())
+            && matches!(action, "mute" | "ban_chat")
+        {
+            bail!("o ADM master fundador não pode ser silenciado nem banido do chat");
+        }
+        let mut record = ChatModeration {
+            version: "db-chat-mod/1".into(),
+            id: String::new(),
+            action: action.into(),
+            room: if room == "adms" {
+                "adms".into()
+            } else {
+                "geral".into()
+            },
+            message_id,
+            target_public_key,
+            target_node_id,
+            reason: reason.trim().chars().take(300).collect(),
+            created_at: now,
+            expires_at,
+            signer: self.public_key.clone(),
+            signer_node_id: self.node_id.clone(),
+            nonce: chat_random_nonce(),
+            pow_nonce: 0,
+            signature: String::new(),
+            approvals: Vec::new(),
+        };
+        loop {
+            let payload = chat_moderation_payload(&record);
+            if chat_pow_ok(&payload) {
+                record.id = hex_hash(hash(&payload));
+                record.signature = sign_with(secret, &payload)?;
+                break;
+            }
+            record.pow_nonce += 1;
+        }
+        validate_chat_moderation(&record, now)?;
+        let mut store = self
+            .chat
+            .lock()
+            .map_err(|_| anyhow::anyhow!("chat bloqueado"))?;
+        if !self.chat_ingest_moderation(&mut store, &governance, record.clone(), now) {
+            bail!("moderação recusada pelas regras do chat");
+        }
+        self.persist_chat(&store);
+        Ok(record)
+    }
+
+    fn chat_approve_moderation(&self, moderation_id: &str, secret: &str) -> Result<ChatModeration> {
+        let governance = self.chat_governance(secret)?;
+        if !self.chat_is_adm(&governance, &self.public_key) {
+            bail!("só ADM aprova banimento do chat");
+        }
+        let mut store = self
+            .chat
+            .lock()
+            .map_err(|_| anyhow::anyhow!("chat bloqueado"))?;
+        let record = store
+            .moderation
+            .iter_mut()
+            .find(|item| item.id == moderation_id)
+            .context("registro de moderação não encontrado")?;
+        if record.action != "ban_chat" {
+            bail!("só banimento permanente precisa de aprovação");
+        }
+        if record.signer == self.public_key
+            || record
+                .approvals
+                .iter()
+                .any(|approval| approval.voter == self.public_key)
+        {
+            bail!("você já aprovou este banimento");
+        }
+        record.approvals.push(ChatApproval {
+            voter: self.public_key.clone(),
+            signature: sign_with(
+                secret,
+                &chat_approval_payload(moderation_id, &self.public_key),
+            )?,
+        });
+        let updated = record.clone();
+        validate_chat_moderation(&updated, now_secs().max(updated.created_at))?;
+        self.persist_chat(&store);
+        Ok(updated)
+    }
+
+    fn chat_mute_local(&self, public_key: &str, mute: bool) -> Result<()> {
+        decode_hash(public_key, "public_key")?;
+        let mut store = self
+            .chat
+            .lock()
+            .map_err(|_| anyhow::anyhow!("chat bloqueado"))?;
+        if mute {
+            if !store.muted_local.contains(&public_key.to_string()) {
+                store.muted_local.push(public_key.to_string());
+            }
+        } else {
+            store.muted_local.retain(|item| item != public_key);
+        }
+        trim_chat_store(&mut store);
+        self.persist_chat(&store);
+        Ok(())
+    }
+
+    /// Pacote de sincronização pública: sala geral + avisos + moderação
+    /// da sala geral. Sala de ADMs nunca sai por aqui.
+    fn chat_public_bundle(&self) -> ChatSyncBundle {
+        let Ok(store) = self.chat.lock() else {
+            return ChatSyncBundle::default();
+        };
+        ChatSyncBundle {
+            messages: store
+                .messages
+                .iter()
+                .filter(|message| message.room == "geral")
+                .cloned()
+                .collect(),
+            moderation: store
+                .moderation
+                .iter()
+                .filter(|record| record.room == "geral")
+                .cloned()
+                .collect(),
+        }
+    }
+
+    /// Pacote da sala de ADMs (só texto cifrado + moderação dela), pra
+    /// sincronizar entre ADMs com pedido assinado.
+    fn chat_adm_bundle(&self) -> ChatSyncBundle {
+        let Ok(store) = self.chat.lock() else {
+            return ChatSyncBundle::default();
+        };
+        ChatSyncBundle {
+            messages: store
+                .messages
+                .iter()
+                .filter(|message| message.room == "adms")
+                .cloned()
+                .collect(),
+            moderation: store
+                .moderation
+                .iter()
+                .filter(|record| record.room == "adms")
+                .cloned()
+                .collect(),
+        }
+    }
+
+    /// Puxa o chat de um peer conhecido (gossip): geral sempre; sala de
+    /// ADMs só se eu for ADM, com pedido assinado provando isso.
+    fn chat_sync_from_peer(&self, peer: &str, secret: &str) -> Result<(usize, usize)> {
+        let (host, port) = parse_peer(peer)?;
+        let governance = self.chat_governance(secret)?;
+        let fetch = |path: &str, signed: bool| -> Result<ChatSyncBundle> {
+            let mut request = ureq::get(&format!("http://{host}:{port}{path}"))
+                .timeout(std::time::Duration::from_secs(10));
+            if signed {
+                let time = now_secs();
+                let signature = sign_with(
+                    secret,
+                    format!("db-chat-sync/1\n{time}\n{}", self.public_key).as_bytes(),
+                )?;
+                request = request
+                    .set("x-db-chat-key", &self.public_key)
+                    .set("x-db-chat-time", &time.to_string())
+                    .set("x-db-chat-signature", &signature);
+            }
+            let body = request
+                .call()
+                .map_err(|error| anyhow::anyhow!("peer não respondeu o chat: {error}"))?
+                .into_string()?;
+            if body.len() > 8 * 1024 * 1024 {
+                bail!("pacote de chat grande demais");
+            }
+            Ok(serde_json::from_str(&body)?)
+        };
+        let (mut messages, mut moderation) =
+            self.chat_merge_bundle_at(fetch("/api/v1/chat", false)?, secret, now_secs())?;
+        if self.chat_is_adm(&governance, &self.public_key) {
+            if let Ok(bundle) = fetch("/api/v1/chat-adms", true) {
+                let (m, r) = self.chat_merge_bundle_at(bundle, secret, now_secs())?;
+                messages += m;
+                moderation += r;
+            }
+        }
+        Ok((messages, moderation))
+    }
+
+    /// Sincroniza com peers conhecidos (catálogo local + encontro).
+    fn chat_sync_known_peers(&self, secret: &str) -> (usize, usize) {
+        if self.paused.load(Ordering::Relaxed) {
+            return (0, 0);
+        }
+        let mut peers = load_peer_catalog();
+        for peer in rendezvous_query_all(&self.rendezvous_servers_list(), None, &self.node_id) {
+            if !peers.iter().any(|known| known.address == peer.address) {
+                peers.push(peer);
+            }
+        }
+        let mut totals = (0, 0);
+        for peer in peers.iter().take(16) {
+            if let Ok((messages, moderation)) = self.chat_sync_from_peer(&peer.address, secret) {
+                totals.0 += messages;
+                totals.1 += moderation;
+            }
+        }
+        totals
+    }
+
+    fn chat_view_at(&self, secret: &str, now: u64) -> Result<serde_json::Value> {
+        let governance = self.chat_governance(secret)?;
+        let store = self
+            .chat
+            .lock()
+            .map_err(|_| anyhow::anyhow!("chat bloqueado"))?;
+        let i_am_adm = self.chat_is_adm(&governance, &self.public_key);
+        let removed = self.chat_removed_ids(&store, &governance);
+        let render = |message: &ChatMessage| -> Option<serde_json::Value> {
+            if store.muted_local.contains(&message.public_key)
+                && message.public_key != self.public_key
+            {
+                return None;
+            }
+            if self
+                .chat_user_blocked_for_message(
+                    &store,
+                    &governance,
+                    &message.public_key,
+                    &message.node_id,
+                    message.created_at,
+                )
+                .is_some()
+            {
+                return None;
+            }
+            let is_removed = removed.contains(&message.id);
+            let text = if is_removed {
+                "mensagem removida pela moderação".to_string()
+            } else if message.room == "adms" {
+                chat_decrypt_for_me(message, &self.public_key, secret)
+                    .unwrap_or_else(|| "🔒 mensagem cifrada pra outro ADM".into())
+            } else {
+                message.body.clone()
+            };
+            Some(serde_json::json!({
+                "id": message.id,
+                "room": message.room,
+                "kind": message.kind,
+                "nick": message.nick,
+                "public_key": message.public_key,
+                "node_short": message.node_id.chars().take(6).collect::<String>(),
+                "text": text,
+                "removed": is_removed,
+                "mine": message.public_key == self.public_key,
+                "author_is_adm": self.chat_is_adm(&governance, &message.public_key),
+                "created_at": message.created_at,
+            }))
+        };
+        let geral: Vec<serde_json::Value> = store
+            .messages
+            .iter()
+            .filter(|m| m.room == "geral" && m.kind == "message")
+            .filter_map(render)
+            .collect();
+        // Usuário comum não recebe conteúdo da sala de ADMs, ponto.
+        let adms: Vec<serde_json::Value> = if i_am_adm {
+            store
+                .messages
+                .iter()
+                .filter(|m| m.room == "adms")
+                .filter_map(render)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let notice = store
+            .messages
+            .iter()
+            .rev()
+            .find(|m| {
+                m.kind == "notice"
+                    && !removed.contains(&m.id)
+                    && self.chat_is_adm(&governance, &m.public_key)
+            })
+            .and_then(render);
+        let my_block =
+            self.chat_user_blocked_at(&store, &governance, &self.public_key, &self.node_id, now);
+        // Histórico de moderação: transparência pros ADMs.
+        let moderation: Vec<serde_json::Value> = if i_am_adm {
+            store
+                .moderation
+                .iter()
+                .rev()
+                .take(100)
+                .map(|record| {
+                    let effective = self.chat_moderation_effective(record, &governance);
+                    serde_json::json!({
+                        "id": record.id,
+                        "action": record.action,
+                        "room": record.room,
+                        "message_id": record.message_id,
+                        "target_public_key": record.target_public_key,
+                        "reason": record.reason,
+                        "created_at": record.created_at,
+                        "expires_at": record.expires_at,
+                        "signer_short": record.signer.chars().take(10).collect::<String>(),
+                        "approvals": record.approvals.len(),
+                        "effective": effective,
+                        "needs_approval": record.action == "ban_chat" && !effective,
+                        "can_approve": record.action == "ban_chat" && !effective
+                            && record.signer != self.public_key
+                            && !record.approvals.iter().any(|a| a.voter == self.public_key),
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Ok(serde_json::json!({
+            "ok": true,
+            "nick": self.chat_nick(),
+            "i_am_adm": i_am_adm,
+            "i_am_master": governance.master_public_key == self.public_key,
+            "my_block": my_block,
+            "notice": notice,
+            "geral": geral,
+            "adms": adms,
+            "moderation": moderation,
+            "muted_local": store.muted_local,
+            "how": "Conversa da comunidade viajando entre os computadores, sem servidor central. Cada mensagem é assinada pelo nick de quem mandou. A sala de ADMs é cifrada: só ADM lê. ADM pode apagar mensagem ofensiva, silenciar e banir do chat (banido do chat continua baixando arquivos normalmente).",
+        }))
+    }
+
+    fn chat_view(&self, secret: &str) -> Result<serde_json::Value> {
+        self.chat_view_at(secret, now_secs())
+    }
+}
+
 fn validate_manifest(manifest: &Manifest) -> Result<()> {
     if manifest.chunk_size == 0 || manifest.chunk_size > 64 * 1024 * 1024 {
         bail!("chunk_size fora do limite seguro");
@@ -9723,6 +11016,181 @@ fn serve_connection(
                     }
                 }
             }
+            ("GET", "/local/v1/chat") => match control.chat_view(secret) {
+                Ok(view) => local_json(&mut stream, view, origin),
+                Err(error) => local_error(
+                    &mut stream,
+                    "500 Internal Server Error",
+                    &error.to_string(),
+                    origin,
+                ),
+            },
+            ("POST", "/local/v1/chat") => {
+                let length = content_length.unwrap_or(0) as usize;
+                let body = read_exact_body(&mut stream, &initial_body, length, 64 * 1024)?;
+                #[derive(Deserialize)]
+                struct ChatPostRequest {
+                    #[serde(default = "default_chat_room")]
+                    room: String,
+                    #[serde(default = "default_chat_kind")]
+                    kind: String,
+                    nick: Option<String>,
+                    text: String,
+                }
+                fn default_chat_room() -> String {
+                    "geral".into()
+                }
+                fn default_chat_kind() -> String {
+                    "message".into()
+                }
+                match serde_json::from_slice::<ChatPostRequest>(&body) {
+                    Ok(request) => match control.chat_post(
+                        &request.room,
+                        &request.kind,
+                        request.nick.as_deref(),
+                        &request.text,
+                        secret,
+                    ) {
+                        Ok(message) => local_json(
+                            &mut stream,
+                            serde_json::json!({"ok": true, "id": message.id, "room": message.room}),
+                            origin,
+                        ),
+                        Err(error) => {
+                            local_error(&mut stream, "400 Bad Request", &error.to_string(), origin)
+                        }
+                    },
+                    Err(_) => {
+                        local_error(&mut stream, "400 Bad Request", "mensagem inválida", origin)
+                    }
+                }
+            }
+            ("POST", "/local/v1/chat/moderate") => {
+                let length = content_length.unwrap_or(0) as usize;
+                let body = read_exact_body(&mut stream, &initial_body, length, 64 * 1024)?;
+                #[derive(Deserialize)]
+                struct ChatModerateRequest {
+                    action: String,
+                    #[serde(default = "default_chat_room")]
+                    room: String,
+                    message_id: Option<String>,
+                    target_public_key: Option<String>,
+                    #[serde(default)]
+                    reason: String,
+                    duration_secs: Option<u64>,
+                }
+                fn default_chat_room() -> String {
+                    "geral".into()
+                }
+                match serde_json::from_slice::<ChatModerateRequest>(&body) {
+                    Ok(request) => match control.chat_moderate_at(
+                        &request.action,
+                        &request.room,
+                        request.message_id,
+                        request.target_public_key,
+                        &request.reason,
+                        request.duration_secs,
+                        secret,
+                        now_secs(),
+                    ) {
+                        Ok(record) => local_json(
+                            &mut stream,
+                            serde_json::json!({"ok": true, "id": record.id, "action": record.action}),
+                            origin,
+                        ),
+                        Err(error) => {
+                            local_error(&mut stream, "400 Bad Request", &error.to_string(), origin)
+                        }
+                    },
+                    Err(_) => local_error(
+                        &mut stream,
+                        "400 Bad Request",
+                        "pedido de moderação inválido",
+                        origin,
+                    ),
+                }
+            }
+            ("POST", "/local/v1/chat/approve") => {
+                let length = content_length.unwrap_or(0) as usize;
+                let body = read_exact_body(&mut stream, &initial_body, length, 16 * 1024)?;
+                #[derive(Deserialize)]
+                struct ChatApproveRequest {
+                    moderation_id: String,
+                }
+                match serde_json::from_slice::<ChatApproveRequest>(&body) {
+                    Ok(request) => match control
+                        .chat_approve_moderation(&request.moderation_id, secret)
+                    {
+                        Ok(record) => local_json(
+                            &mut stream,
+                            serde_json::json!({"ok": true, "id": record.id, "approvals": record.approvals.len()}),
+                            origin,
+                        ),
+                        Err(error) => {
+                            local_error(&mut stream, "400 Bad Request", &error.to_string(), origin)
+                        }
+                    },
+                    Err(_) => {
+                        local_error(&mut stream, "400 Bad Request", "aprovação inválida", origin)
+                    }
+                }
+            }
+            ("POST", "/local/v1/chat/mute-local") => {
+                let length = content_length.unwrap_or(0) as usize;
+                let body = read_exact_body(&mut stream, &initial_body, length, 16 * 1024)?;
+                #[derive(Deserialize)]
+                struct ChatMuteLocalRequest {
+                    public_key: String,
+                    #[serde(default = "default_true")]
+                    mute: bool,
+                }
+                fn default_true() -> bool {
+                    true
+                }
+                match serde_json::from_slice::<ChatMuteLocalRequest>(&body) {
+                    Ok(request) => match control.chat_mute_local(&request.public_key, request.mute)
+                    {
+                        Ok(()) => local_json(
+                            &mut stream,
+                            serde_json::json!({"ok": true, "muted": request.mute}),
+                            origin,
+                        ),
+                        Err(error) => {
+                            local_error(&mut stream, "400 Bad Request", &error.to_string(), origin)
+                        }
+                    },
+                    Err(_) => {
+                        local_error(&mut stream, "400 Bad Request", "pedido inválido", origin)
+                    }
+                }
+            }
+            ("POST", "/local/v1/chat/sync") => {
+                let length = content_length.unwrap_or(0) as usize;
+                let body = read_exact_body(&mut stream, &initial_body, length, 16 * 1024)?;
+                #[derive(Deserialize, Default)]
+                struct ChatSyncRequest {
+                    peer: Option<String>,
+                }
+                let request: ChatSyncRequest = serde_json::from_slice(&body).unwrap_or_default();
+                let result = match request
+                    .peer
+                    .as_deref()
+                    .filter(|peer| !peer.trim().is_empty())
+                {
+                    Some(peer) => control.chat_sync_from_peer(peer.trim(), secret),
+                    None => Ok(control.chat_sync_known_peers(secret)),
+                };
+                match result {
+                    Ok((messages, moderation)) => local_json(
+                        &mut stream,
+                        serde_json::json!({"ok": true, "messages_in": messages, "moderation_in": moderation}),
+                        origin,
+                    ),
+                    Err(error) => {
+                        local_error(&mut stream, "400 Bad Request", &error.to_string(), origin)
+                    }
+                }
+            }
             _ => local_http_response(
                 &mut stream,
                 "404 Not Found",
@@ -9775,6 +11243,8 @@ fn serve_connection(
         "/api/v1/banlist" => Some("/banlist"),
         "/api/v1/item-meta" => Some("/item-meta"),
         "/api/v1/cover" => Some("/cover"),
+        "/api/v1/chat" => Some("/chat"),
+        "/api/v1/chat-adms" => Some("/chat-adms"),
         _ => None,
     };
     let route_path = api_path.unwrap_or(path);
@@ -9870,6 +11340,47 @@ fn serve_connection(
                 );
             }
         }
+    } else if route_path == "/chat" {
+        // Gossip do chat geral: só leitura, mensagens/moderação assinadas
+        // (quem recebe confere tudo). Sala de ADMs nunca sai por aqui.
+        serde_json::to_vec(&control.chat_public_bundle())?
+    } else if route_path == "/chat-adms" {
+        // Sala de ADMs: só entrega (texto cifrado) pra pedido assinado
+        // por ADM/master da governança conhecida, com hora fresca.
+        let key = header("x-db-chat-key").unwrap_or_default().to_string();
+        let time: u64 = header("x-db-chat-time")
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0);
+        let signature = header("x-db-chat-signature")
+            .unwrap_or_default()
+            .to_string();
+        let now = now_secs();
+        let authorized = control
+            .chat_governance(secret)
+            .map(|governance| control.chat_is_adm(&governance, &key))
+            .unwrap_or(false)
+            && time.abs_diff(now) <= CHAT_CLOCK_SKEW_SECS
+            && verify_signed(
+                &key,
+                format!("db-chat-sync/1\n{time}\n{key}").as_bytes(),
+                &signature,
+            )
+            .is_ok();
+        if !authorized {
+            return http_response(
+                &mut stream,
+                "403 Forbidden",
+                "application/json",
+                br#"{"error":"sala de ADMs e so pra ADMs"}"#,
+                node_id,
+                request_id,
+                path,
+                secret,
+                public_key,
+                max_upload_bytes_per_sec,
+            );
+        }
+        serde_json::to_vec(&control.chat_adm_bundle())?
     } else if route_path == "/manifest" {
         match control.package_for_hash(requested_hash.as_deref()) {
             Some(selected) => serde_json::to_vec(&selected.manifest)?,
@@ -10031,6 +11542,8 @@ fn serve_connection(
         || route_path == "/metrics"
         || route_path == "/diagnostics"
         || route_path == "/item-meta"
+        || route_path == "/chat"
+        || route_path == "/chat-adms"
     {
         "application/json"
     } else {
@@ -10262,6 +11775,17 @@ fn serve(
                 }
                 thread::sleep(std::time::Duration::from_secs(60));
             }
+        });
+    }
+    // Gossip do chat: puxa mensagens/moderação dos peers conhecidos
+    // (catálogo local + servidores de encontro) a cada minuto. Sem
+    // servidor central; pausado não sincroniza.
+    {
+        let control = Arc::clone(&control);
+        let secret = secret.clone();
+        thread::spawn(move || loop {
+            thread::sleep(std::time::Duration::from_secs(60));
+            let _ = control.chat_sync_known_peers(&secret);
         });
     }
     eprintln!(
@@ -15301,6 +16825,471 @@ mod tests {
         )
         .unwrap();
         assert!(control_b.cover_bytes(&manifest.content_hash).is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn chat_test_control(
+        root: &Path,
+        name: &str,
+        identity: &NodeIdentity,
+        manifest: &Manifest,
+    ) -> Arc<LocalControl> {
+        let package = root.join(name).join("data").join("package");
+        fs::create_dir_all(package.join("chunks")).unwrap();
+        LocalControl::new(
+            &package,
+            manifest.clone(),
+            availability_from_manifest(manifest),
+            None,
+            &identity.node_id,
+            &identity.public_key,
+        )
+    }
+
+    fn chat_test_install_governance(control: &LocalControl, governance: &NetworkGovernance) {
+        let state = AdminState {
+            version: "db-admin/1".into(),
+            governance: governance.clone(),
+            rules: "regras de teste".into(),
+            proposals: Vec::new(),
+            history: Vec::new(),
+            tombstones: Vec::new(),
+        };
+        validate_admin_state(&state).unwrap();
+        control.persist_admin(&state);
+        *control.admin.lock().unwrap() = Some(state);
+    }
+
+    fn chat_test_council(
+        master_control: &LocalControl,
+        master: &NodeIdentity,
+        adms: &[(&str, &NodeIdentity)],
+    ) -> NetworkGovernance {
+        for (id, identity) in adms {
+            master_control
+                .admin_propose_as(
+                    "add_adm",
+                    &format!("Adicionar {id}"),
+                    "conselho de teste",
+                    Some(id.to_string()),
+                    Some(identity.public_key.clone()),
+                    None,
+                    None,
+                    None,
+                    None,
+                    7,
+                    &master.public_key,
+                    &master.secret,
+                )
+                .unwrap();
+        }
+        master_control
+            .admin_activate_council(Some(2), &master.secret)
+            .unwrap();
+        master_control.chat_governance(&master.secret).unwrap()
+    }
+
+    #[test]
+    fn chat_general_gossip_forged_duplicate_flood_and_notice() {
+        let root = std::env::temp_dir().join(format!(
+            "db-chat-test-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let manifest = manifest_from_bytes("jogo.zip".into(), b"conteudo do jogo");
+        let master = rendezvous_test_identity(0x61);
+        let user = rendezvous_test_identity(0x62);
+        let adm_b = rendezvous_test_identity(0x63);
+        let adm_c = rendezvous_test_identity(0x64);
+        let control_master = chat_test_control(&root, "master", &master, &manifest);
+        let governance = chat_test_council(
+            &control_master,
+            &master,
+            &[("bia", &adm_b), ("caio", &adm_c)],
+        );
+        let control_user = chat_test_control(&root, "user", &user, &manifest);
+        chat_test_install_governance(&control_user, &governance);
+        let now = now_secs();
+
+        // Usuário comum posta no geral; gossip leva pro outro nó.
+        let first = control_user
+            .chat_post_at(
+                "geral",
+                "message",
+                Some("bia-user"),
+                "oi pessoal!",
+                &user.secret,
+                now,
+            )
+            .unwrap();
+        assert_eq!(first.nick, "bia-user");
+        let (messages_in, _) = control_master
+            .chat_merge_bundle_at(control_user.chat_public_bundle(), &master.secret, now)
+            .unwrap();
+        assert_eq!(messages_in, 1);
+        let view = control_master.chat_view_at(&master.secret, now).unwrap();
+        assert_eq!(view["geral"][0]["text"], "oi pessoal!");
+        assert_eq!(view["geral"][0]["nick"], "bia-user");
+        // Duplicada não repete.
+        let (messages_in, _) = control_master
+            .chat_merge_bundle_at(control_user.chat_public_bundle(), &master.secret, now)
+            .unwrap();
+        assert_eq!(messages_in, 0);
+        assert_eq!(
+            control_master.chat_view_at(&master.secret, now).unwrap()["geral"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Forjada/adulterada é ignorada.
+        let second = control_user
+            .chat_post_at(
+                "geral",
+                "message",
+                None,
+                "segunda mensagem",
+                &user.secret,
+                now,
+            )
+            .unwrap();
+        let mut forged = second.clone();
+        forged.body = "mensagem trocada por outro".into();
+        assert!(validate_chat_message(&forged, now).is_err());
+        let (messages_in, _) = control_master
+            .chat_merge_bundle_at(
+                ChatSyncBundle {
+                    messages: vec![forged],
+                    moderation: Vec::new(),
+                },
+                &master.secret,
+                now,
+            )
+            .unwrap();
+        assert_eq!(messages_in, 0);
+
+        // Aviso oficial: usuário comum não publica; master sim, e fixa.
+        assert!(control_user
+            .chat_post_at("geral", "notice", None, "aviso falso", &user.secret, now)
+            .is_err());
+        control_master
+            .chat_post_at(
+                "geral",
+                "notice",
+                Some("rafael"),
+                "versão nova no ar!",
+                &master.secret,
+                now,
+            )
+            .unwrap();
+        control_user
+            .chat_merge_bundle_at(control_master.chat_public_bundle(), &user.secret, now)
+            .unwrap();
+        let view_user = control_user.chat_view_at(&user.secret, now).unwrap();
+        assert_eq!(view_user["notice"]["text"], "versão nova no ar!");
+        assert_eq!(view_user["i_am_adm"], false);
+
+        // Flood: 10 mensagens no minuto passa, a 11ª é barrada.
+        for index in 0..8 {
+            control_user
+                .chat_post_at(
+                    "geral",
+                    "message",
+                    None,
+                    &format!("mensagem {index}"),
+                    &user.secret,
+                    now,
+                )
+                .unwrap();
+        }
+        assert!(control_user
+            .chat_post_at("geral", "message", None, "spam demais", &user.secret, now)
+            .is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn chat_adm_room_encrypted_and_common_cannot_read_or_post() {
+        let root = std::env::temp_dir().join(format!(
+            "db-chat-adm-test-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let manifest = manifest_from_bytes("jogo.zip".into(), b"conteudo do jogo");
+        let master = rendezvous_test_identity(0x71);
+        let adm_b = rendezvous_test_identity(0x72);
+        let adm_c = rendezvous_test_identity(0x73);
+        let common = rendezvous_test_identity(0x74);
+        let control_master = chat_test_control(&root, "master", &master, &manifest);
+        let governance = chat_test_council(
+            &control_master,
+            &master,
+            &[("bia", &adm_b), ("caio", &adm_c)],
+        );
+        let control_b = chat_test_control(&root, "b", &adm_b, &manifest);
+        let control_c = chat_test_control(&root, "c", &adm_c, &manifest);
+        let control_common = chat_test_control(&root, "common", &common, &manifest);
+        for control in [&control_b, &control_c, &control_common] {
+            chat_test_install_governance(control, &governance);
+        }
+        let now = now_secs();
+
+        // ADM posta na sala cifrada: nada em texto claro no registro.
+        let message = control_b
+            .chat_post_at(
+                "adms",
+                "message",
+                Some("bia"),
+                "segredo do conselho",
+                &adm_b.secret,
+                now,
+            )
+            .unwrap();
+        assert!(message.body.is_empty());
+        assert!(!message.ciphertext.is_empty());
+        assert_eq!(message.recipients.len(), 3); // master + 2 ADMs
+
+        // Master e outro ADM leem depois do gossip da sala.
+        for (control, identity) in [(&control_master, &master), (&control_c, &adm_c)] {
+            control
+                .chat_merge_bundle_at(control_b.chat_adm_bundle(), &identity.secret, now)
+                .unwrap();
+            let view = control.chat_view_at(&identity.secret, now).unwrap();
+            assert_eq!(view["i_am_adm"], true);
+            assert_eq!(view["adms"][0]["text"], "segredo do conselho");
+        }
+
+        // Usuário comum: não posta, não vê a sala e não abre o cifrado.
+        assert!(control_common
+            .chat_post_at(
+                "adms",
+                "message",
+                Some("curioso"),
+                "oi?",
+                &common.secret,
+                now
+            )
+            .is_err());
+        control_common
+            .chat_merge_bundle_at(control_b.chat_adm_bundle(), &common.secret, now)
+            .unwrap();
+        let view_common = control_common.chat_view_at(&common.secret, now).unwrap();
+        assert_eq!(view_common["i_am_adm"], false);
+        assert!(view_common["adms"].as_array().unwrap().is_empty());
+        assert!(chat_decrypt_for_me(&message, &common.public_key, &common.secret).is_none());
+        // E o pacote público nunca carrega a sala de ADMs.
+        assert!(control_b.chat_public_bundle().messages.is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn chat_moderation_remove_mute_ban_quorum_unban_and_download() {
+        let root = std::env::temp_dir().join(format!(
+            "db-chat-mod-test-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let manifest = manifest_from_bytes("jogo.zip".into(), b"conteudo do jogo");
+        let master = rendezvous_test_identity(0x81);
+        let adm_b = rendezvous_test_identity(0x82);
+        let adm_c = rendezvous_test_identity(0x83);
+        let offender = rendezvous_test_identity(0x84);
+        let control_master = chat_test_control(&root, "master", &master, &manifest);
+        let governance = chat_test_council(
+            &control_master,
+            &master,
+            &[("bia", &adm_b), ("caio", &adm_c)],
+        );
+        let control_b = chat_test_control(&root, "b", &adm_b, &manifest);
+        let control_c = chat_test_control(&root, "c", &adm_c, &manifest);
+        let control_offender = chat_test_control(&root, "offender", &offender, &manifest);
+        for control in [&control_b, &control_c, &control_offender] {
+            chat_test_install_governance(control, &governance);
+        }
+        let now = now_secs();
+
+        // Mensagem ofensiva viaja; não-ADM não apaga; ADM apaga e some.
+        let offensive = control_offender
+            .chat_post_at(
+                "geral",
+                "message",
+                Some("zoeiro"),
+                "ofensa aqui",
+                &offender.secret,
+                now,
+            )
+            .unwrap();
+        for (control, identity) in [(&control_master, &master), (&control_b, &adm_b)] {
+            control
+                .chat_merge_bundle_at(control_offender.chat_public_bundle(), &identity.secret, now)
+                .unwrap();
+        }
+        assert!(control_offender
+            .chat_moderate_at(
+                "remove_message",
+                "geral",
+                Some(offensive.id.clone()),
+                None,
+                "eu apago a minha",
+                None,
+                &offender.secret,
+                now,
+            )
+            .is_err());
+        control_b
+            .chat_moderate_at(
+                "remove_message",
+                "geral",
+                Some(offensive.id.clone()),
+                None,
+                "mensagem ofensiva",
+                None,
+                &adm_b.secret,
+                now,
+            )
+            .unwrap();
+        // Remoção propaga: some da tela do master e do próprio autor.
+        for (control, identity) in [(&control_master, &master), (&control_offender, &offender)] {
+            control
+                .chat_merge_bundle_at(control_b.chat_public_bundle(), &identity.secret, now)
+                .unwrap();
+            let view = control.chat_view_at(&identity.secret, now).unwrap();
+            assert_eq!(view["geral"][0]["removed"], true);
+            assert_eq!(view["geral"][0]["text"], "mensagem removida pela moderação");
+        }
+
+        // Silenciar 1h: não posta durante, volta depois do prazo.
+        control_b
+            .chat_moderate_at(
+                "mute",
+                "geral",
+                None,
+                Some(offender.public_key.clone()),
+                "acalma aí",
+                Some(3600),
+                &adm_b.secret,
+                now,
+            )
+            .unwrap();
+        control_offender
+            .chat_merge_bundle_at(control_b.chat_public_bundle(), &offender.secret, now)
+            .unwrap();
+        assert!(control_offender
+            .chat_post_at(
+                "geral",
+                "message",
+                None,
+                "ainda falo",
+                &offender.secret,
+                now + 10
+            )
+            .is_err());
+        control_offender
+            .chat_post_at(
+                "geral",
+                "message",
+                None,
+                "voltei",
+                &offender.secret,
+                now + 3601,
+            )
+            .unwrap();
+
+        // Banimento permanente por ADM sozinho espera o quórum.
+        let ban = control_b
+            .chat_moderate_at(
+                "ban_chat",
+                "geral",
+                None,
+                Some(offender.public_key.clone()),
+                "reincidente",
+                None,
+                &adm_b.secret,
+                now + 3700,
+            )
+            .unwrap();
+        control_c
+            .chat_merge_bundle_at(control_b.chat_public_bundle(), &adm_c.secret, now + 3700)
+            .unwrap();
+        control_offender
+            .chat_merge_bundle_at(control_b.chat_public_bundle(), &offender.secret, now + 3700)
+            .unwrap();
+        let view_c = control_c.chat_view_at(&adm_c.secret, now + 3700).unwrap();
+        let ban_view = view_c["moderation"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|record| record["id"] == ban.id)
+            .unwrap()
+            .clone();
+        assert_eq!(ban_view["effective"], false);
+        assert_eq!(ban_view["needs_approval"], true);
+        // Sem quórum ainda posta.
+        control_offender
+            .chat_post_at(
+                "geral",
+                "message",
+                None,
+                "ainda não",
+                &offender.secret,
+                now + 3710,
+            )
+            .unwrap();
+
+        // Segundo ADM aprova: quórum atingido, banido não posta…
+        control_c
+            .chat_approve_moderation(&ban.id, &adm_c.secret)
+            .unwrap();
+        control_offender
+            .chat_merge_bundle_at(control_c.chat_public_bundle(), &offender.secret, now + 3720)
+            .unwrap();
+        assert!(control_offender
+            .chat_post_at(
+                "geral",
+                "message",
+                None,
+                "posso?",
+                &offender.secret,
+                now + 3730
+            )
+            .is_err());
+        // …mas continua baixando/usando o DB normalmente.
+        assert!(control_offender
+            .download_plan(&manifest.content_hash)
+            .is_some());
+        assert_eq!(control_offender.catalog_items().len(), 1);
+
+        // Master desbane e ele volta a postar.
+        control_master
+            .chat_moderate_at(
+                "unban_chat",
+                "geral",
+                None,
+                Some(offender.public_key.clone()),
+                "segunda chance",
+                None,
+                &master.secret,
+                now + 3740,
+            )
+            .unwrap();
+        control_offender
+            .chat_merge_bundle_at(
+                control_master.chat_public_bundle(),
+                &offender.secret,
+                now + 3740,
+            )
+            .unwrap();
+        control_offender
+            .chat_post_at(
+                "geral",
+                "message",
+                None,
+                "obrigado",
+                &offender.secret,
+                now + 3750,
+            )
+            .unwrap();
         fs::remove_dir_all(root).unwrap();
     }
 }

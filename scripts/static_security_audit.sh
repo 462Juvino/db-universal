@@ -3,7 +3,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 # Estados locais e chaves nunca podem ser tratados como código de entrega.
-if find . -path './target' -prune -o -path './.git' -prune -o -type f \( -name 'node-identity.json' -o -name 'accounts.json' -o -name 'peers.json' -o -name 'peer-quarantine.json' -o -name '*.vault' -o -name 'local-settings.json' -o -name 'local-stats.json' -o -name 'admin-governance.json' -o -name '*.pem' -o -name '*.key' -o -name '*.secret' \) -print -quit | grep -q .; then
+if find . -path './target' -prune -o -path './.git' -prune -o -type f \( -name 'node-identity.json' -o -name 'accounts.json' -o -name 'peers.json' -o -name 'peer-quarantine.json' -o -name '*.vault' -o -name 'local-settings.json' -o -name 'local-stats.json' -o -name 'admin-governance.json' -o -name 'chat.json' -o -name '*.pem' -o -name '*.key' -o -name '*.secret' \) -print -quit | grep -q .; then
   echo 'estado privado encontrado na árvore de trabalho' >&2
   exit 1
 fi

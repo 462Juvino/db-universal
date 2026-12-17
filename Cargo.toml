@@ -11,6 +11,7 @@ path = "src/main.rs"
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 ed25519-dalek = { version = "2", features = ["rand_core"] }
+curve25519-dalek = "4"
 hex = "0.4"
 rand = "0.8"
 rpassword = "7"
