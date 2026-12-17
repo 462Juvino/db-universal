@@ -65,7 +65,7 @@ footer{text-align:center;color:var(--muted);padding:28px;border-top:1px solid #f
 <body>
 <header><div class="bar">
   <div class="logo"><span class="logo-mark">DB</span> DB Universal</div>
-  <nav aria-label="Áreas"><a href="#loja">Loja</a><a href="#biblioteca">Minha biblioteca</a><a href="#creditos">Meus créditos</a><a href="#adicionar">Adicionar arquivo ou pasta</a><a href="#administracao">Administração</a><a href="#apoiar">💛 Apoiar o criador</a></nav>
+  <nav aria-label="Áreas"><a href="#loja">Loja</a><a href="#biblioteca">Minha biblioteca</a><a href="#creditos">Meus créditos</a><a href="#adicionar">Adicionar arquivo ou pasta</a><a href="#encontro">Servidores de encontro</a><a href="#administracao">Administração</a><a href="#apoiar">💛 Apoiar o criador</a></nav>
   <div class="spacer"></div>
   <span class="status-pill"><span class="dot" id="statusDot"></span><span id="statusText">Procurando o programa…</span></span>
   <button class="ghost" id="openTutorial" type="button">Como funciona?</button>
@@ -148,6 +148,21 @@ footer{text-align:center;color:var(--muted);padding:28px;border-top:1px solid #f
     </div>
   </section>
 
+
+  <section id="encontro">
+    <div class="section-head"><div><h2>Servidores de encontro</h2><p>É assim que os computadores se acham pela internet.</p></div></div>
+    <div class="card" style="padding:20px">
+      <p style="margin-top:0">Um servidor de encontro <b>só apresenta os computadores</b> uns aos outros — ele <b>não guarda seus arquivos</b> e não decide nada. Depois da apresentação, seu PC conversa direto com o outro. Seu computador se registra em <b>todos os servidores da lista ao mesmo tempo</b>: se um cair, os outros continuam apresentando você. Se um servidor começar a cair, adicione outro aqui.</p>
+      <div id="superPeerArea"></div>
+      <div id="rendezvousList"><p>Procurando os servidores…</p></div>
+      <form id="rendezvousForm" style="display:flex;gap:8px;flex-wrap:wrap;margin-top:14px">
+        <input id="rendezvousAddress" placeholder="endereço:porta ou URL do Firebase (https://…firebaseio.com)" aria-label="Endereço do servidor de encontro" autocomplete="off" style="flex:1;min-width:260px">
+        <button type="button" id="rendezvousTest">Testar</button>
+        <button class="primary" type="submit">Adicionar servidor</button>
+      </form>
+      <p class="meta" id="rendezvousHint">Os endereços que já vêm na lista são exemplos reservados. Vale servidor host:porta, super peer de outro computador ou um Firebase gratuito (quadro de anúncios) — adicione quantos quiser: caiu um, os outros assumem.</p>
+    </div>
+  </section>
 
   <section id="administracao">
     <div class="section-head"><div><h2>Administração</h2><p>Quem cuida da rede, o que está em votação e o que já foi decidido. Todo mundo pode ver; só ADM vota.</p></div></div>
@@ -737,6 +752,7 @@ const tutorialSteps=[
  {icon:"📦",title:"Adicionar é arrastar",text:"Solte um arquivo ou uma pasta inteira na área “Adicionar” ou aperte Escolher arquivo/pasta. O DB prepara, confere e coloca na sua biblioteca automaticamente, com as subpastas nos lugares."},
  {icon:"🖥️",title:"Você manda no seu PC",text:"No topo, “Meu PC” mostra memória, espaço em disco e velocidade. Você escolhe quanto espaço o DB pode usar e pode pausar tudo com um clique."},
  {icon:"⭐",title:"Créditos: ajudar rende prioridade",text:"Quando seu computador entrega pedaços de arquivo para outras pessoas, você ganha créditos. Baixar gasta créditos; sem saldo o download vai pela fila lenta, nunca trava. Crédito não é dinheiro."},
+ {icon:"🤝",title:"Como os computadores se acham",text:"Servidores de encontro só apresentam os computadores uns aos outros pela internet — não guardam seus arquivos. Seu PC usa vários ao mesmo tempo: se um cair, os outros continuam. Dá pra adicionar mais na área “Servidores de encontro”."},
  {icon:"🗳️",title:"Administração é votação",text:"Na área Administração você vê quem são os ADMs, as propostas em votação e o histórico de decisões. Decisão importante só vale com votos suficientes dos ADMs — ninguém manda sozinho."},
  {icon:"💛",title:"Gratuito, com doação voluntária",text:"O DB é feito por uma pessoa só. Se ele te ajudar, você pode doar qualquer valor via Pix na área “Apoiar o criador” — coloque seu nick na doação. Doação é separada dos créditos da rede."},
  {icon:"🔑",title:"Sua senha é sua chave",text:"Na primeira abertura você criou uma senha master. Guarde bem: ela protege sua identidade e não fica salva em lugar nenhum. Pronto, pode usar!"}
@@ -803,6 +819,59 @@ function maybeShowDonate(){
  $("#donateModal").classList.add("show");
 }
 drawSupporters();
+
+// Servidores de encontro: lista reserva com estado, adicionar/remover/testar.
+async function loadRendezvous(){
+ const box=$("#rendezvousList");if(!box)return;
+ try{
+  const data=await getJson("/local/v1/rendezvous");
+  const servers=data.servers||[];
+  const sp=data.super_peer||{};
+  const area=$("#superPeerArea");
+  if(sp.ask){
+   area.innerHTML=`<div style="border:1px solid var(--line,#2a3550);border-radius:14px;padding:16px;margin-bottom:14px">
+    <b>🤝 Seu computador pode ajudar a ligar a rede</b>
+    <p>A rede está precisando de servidores de encontro (quem apresenta os computadores uns aos outros). Se você aceitar, seu PC vira um deles, <b>você ganha créditos</b> por ajudar, e dá pra sair quando quiser. Ele não guarda arquivo de ninguém — só apresenta.</p>
+    <div style="display:flex;gap:8px;flex-wrap:wrap"><button class="primary" id="superPeerAccept" type="button">Aceito ajudar e ganhar créditos</button><button class="ghost" id="superPeerDecline" type="button">Agora não</button></div></div>`;
+   $("#superPeerAccept").onclick=async()=>{try{await localPost("/local/v1/rendezvous",{action:"consent",accept:true});toast("Obrigado! Seu computador agora ajuda a ligar a rede 🤝");loadRendezvous()}catch(e){notice("Não consegui ligar: "+e.message,"bad")}};
+   $("#superPeerDecline").onclick=async()=>{try{await localPost("/local/v1/rendezvous",{action:"consent",accept:false});toast("Tudo bem — a rede continua pelos outros computadores.");loadRendezvous()}catch(e){notice(e.message,"bad")}};
+  }else if(sp.serving){
+   area.innerHTML=`<div style="border:1px solid var(--line,#2a3550);border-radius:14px;padding:16px;margin-bottom:14px">
+    <b>🟢 Seu computador é um servidor de encontro</b>
+    <p>${esc(sp.notice||"Ajudando a ligar a rede e ganhando créditos.")} Apresentações feitas: <b>${sp.served_requests||0}</b> (1 crédito a cada 10).</p>
+    <button class="ghost" id="superPeerStepDown" type="button">Sair do papel de servidor</button></div>`;
+   $("#superPeerStepDown").onclick=async()=>{try{await localPost("/local/v1/rendezvous",{action:"step-down"});toast("Você saiu do papel de servidor. A rede continua pelos outros.");loadRendezvous()}catch(e){notice(e.message,"bad")}};
+  }else{
+   area.innerHTML=sp.notice?`<p class="meta">${esc(sp.notice)}</p>`:"";
+  }
+  box.innerHTML=servers.length?servers.map(s=>`<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:10px 0;border-top:1px solid var(--line,#2a3550)">
+    <span aria-hidden="true">${s.online?"🟢":"🔴"}</span>
+    <b style="flex:1;min-width:200px">${esc(s.address)}</b>
+    <span class="meta">${s.online?"online · "+s.known_peers+" computador(es) conhecido(s)"+(s.latency_ms!=null?" · resposta em "+s.latency_ms+" ms":""):"sem resposta (caiu ou ainda não existe)"}</span>
+    <button type="button" data-rendezvous-remove="${esc(s.address)}">Remover</button>
+  </div>`).join(""):"<p>Nenhum servidor na lista. Adicione um abaixo para seu PC ser encontrado pela internet.</p>";
+  box.querySelectorAll("[data-rendezvous-remove]").forEach(b=>b.onclick=async()=>{
+   try{await localPost("/local/v1/rendezvous",{action:"remove",address:b.dataset.rendezvousRemove});toast("Servidor removido da lista.");loadRendezvous()}
+   catch(e){notice("Não consegui remover: "+e.message,"bad")}
+  });
+ }catch(e){box.innerHTML="<p>Não consegui falar com o programa neste computador.</p>"}
+}
+$("#rendezvousTest").onclick=async()=>{
+ const address=$("#rendezvousAddress").value.trim();
+ if(!address){toast("Escreva o endereço do servidor primeiro (ex.: encontro.exemplo.com:7002).");return}
+ try{const r=await localPost("/local/v1/rendezvous",{action:"test",address});
+  toast(r.online?"Servidor respondeu ✓ "+r.known_peers+" computador(es) conhecido(s).":"Esse servidor não respondeu — confira o endereço ou tente outro.")}
+ catch(e){notice("Teste falhou: "+e.message,"bad")}
+};
+$("#rendezvousForm").onsubmit=async e=>{
+ e.preventDefault();
+ const address=$("#rendezvousAddress").value.trim();
+ if(!address){toast("Escreva o endereço do servidor primeiro.");return}
+ try{await localPost("/local/v1/rendezvous",{action:"add",address});
+  $("#rendezvousAddress").value="";toast("Servidor adicionado ✓ Seu PC já vai se registrar nele também.");loadRendezvous()}
+ catch(err){notice("Não consegui adicionar: "+err.message,"bad")}
+};
+loadRendezvous();
 
 refresh(true);
 maybeShowDonate();

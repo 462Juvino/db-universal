@@ -23,6 +23,26 @@ O núcleo Rust inclui protocolo P2P autenticado, persistência, retomada, failov
 
 O catálogo atual representa o nó conectado. A agregação automática de catálogos de vários peers é uma evolução futura.
 
+## Como os computadores se encontram
+
+Na mesma rede (casa/escritório), os computadores se acham sozinhos. Pela internet é diferente: seu PC fica atrás do roteador e outro PC, em outra casa, não sabe seu endereço. Quem resolve isso é o **servidor de encontro**: um ponto de apresentação onde cada computador se registra (anúncio assinado, válido por poucos minutos) e quem quer baixar pergunta "quem tem esse arquivo?". Depois da apresentação, os dois PCs conversam direto — o servidor de encontro **não guarda arquivos**, não decide nada e não consegue forjar anúncio de ninguém.
+
+**Os próprios computadores são os servidores.** Numa rede mundial sempre tem alguém ligado: quem tem computador alcançável pode virar servidor de encontro (super peer) e apresentar os outros, ganhando **créditos** por ajudar. O sistema mede a latência (tempo de resposta) e a região de cada servidor, escolhe os melhores conforme a necessidade da rede e, quando falta servidor, **pergunta na tela** se você quer ajudar — nunca liga sem seu aceite, respeita a pausa do "Meu PC" e, se um dia houver servidores de sobra, seu PC sai do papel graciosamente (transfere os registros e avisa). Servidor fixo continua existindo só como **porta de entrada** (bootstrap): é quem apresenta os primeiros computadores quando ninguém está online. Como qualquer servidor pode cair, cada PC conhece vários ao mesmo tempo (lista reserva na área "Servidores de encontro" da tela, onde dá pra adicionar, remover e testar endereços).
+
+### Subir o primeiro servidor fixo (bootstrap)
+
+Ainda **não existe servidor público** do DB Universal: os endereços que vêm na lista são exemplos reservados (`.exemplo`) e não resolvem. Qualquer pessoa pode rodar um servidor de encontro com o próprio programa — ele é leve, não guarda nada em disco e não precisa de identidade:
+
+```bash
+db-fase0 rendezvous --bind 0.0.0.0:7002
+```
+
+Para ele ser alcançável pela internet, rode num PC com a porta **7002/TCP aberta** no roteador ou numa VPS (há opções gratuitas/baratas). Depois, adicione o endereço (`seu-dominio-ou-ip:7002`) na área "Servidores de encontro" da tela de cada computador — ou troque a lista padrão (`DEFAULT_RENDEZVOUS_SERVERS` em `src/main.rs`) numa versão nova. Rode mais de um, em lugares diferentes: se um cair, os outros assumem e os super peers mantêm a rede de pé.
+
+**Atalho grátis: Firebase.** O plano Spark (grátis, sem cartão) do Firebase pode ser o quadro de anúncios inicial: cada PC publica seu anúncio assinado no Realtime Database e lê os dos outros. Regras fechadas prontas pra colar, passo a passo no console, App Check/alertas e limites honestos do Spark estão em [`firebase/LEIA-ME.md`](firebase/LEIA-ME.md). Vários projetos de voluntários = vários bootstraps reserva — é só adicionar as URLs na tela.
+
+Limite honesto: alguns provedores usam NAT simétrico/CGNAT, onde nem furando o roteador dois PCs se alcançam direto; esses casos precisam de um relay (servidor no meio repassando pedaços), que ainda não existe nesta versão.
+
 ## Uso em celular
 
 A vitrine tem layout responsivo e pode ser consultada pelo navegador do celular quando o nó estiver acessível na mesma rede. Esta release ainda não inclui aplicativo Android/iPhone nem executa o nó completo no celular; o computador continua sendo o host do armazenamento e do protocolo P2P.

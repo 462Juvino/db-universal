@@ -457,6 +457,18 @@ enum Command {
         #[arg(long)]
         identity: Option<PathBuf>,
     },
+    /// Roda um servidor de encontro (só apresenta computadores; não guarda arquivos).
+    Rendezvous {
+        #[arg(long, default_value = "0.0.0.0:7002")]
+        bind: String,
+    },
+    /// Pergunta aos servidores de encontro quem está na rede (ou quem tem um arquivo).
+    RendezvousPeers {
+        #[arg(long = "server")]
+        servers: Vec<String>,
+        #[arg(long)]
+        content_hash: Option<String>,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Clone)]
@@ -587,6 +599,47 @@ const UPLOAD_PART_BYTES: u64 = 8 * 1024 * 1024;
 #[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
 struct LocalSettings {
     disk_limit_bytes: Option<u64>,
+    // Servidores de encontro escolhidos na tela. None = lista reserva
+    // padrão embutida (placeholders até existir servidor público).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rendezvous_servers: Option<Vec<String>>,
+    // Consentimento pra ser servidor de encontro (super peer):
+    // None = ainda não perguntamos; nunca liga sem o usuário aceitar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rendezvous_consent: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rendezvous_region: Option<String>,
+}
+
+/// Lista de servidores de encontro vigente fora da tela (CLI/download):
+/// variável de ambiente, depois o arquivo de ajustes, depois o padrão.
+fn configured_rendezvous_servers() -> Vec<String> {
+    if let Ok(value) = std::env::var("DB_RENDEZVOUS_SERVERS") {
+        let servers: Vec<String> = value
+            .split(',')
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .map(str::to_string)
+            .collect();
+        if !servers.is_empty() {
+            return servers;
+        }
+    }
+    for path in ["data/local-settings.json", "local-settings.json"] {
+        if let Ok(settings) = fs::read(path).and_then(|bytes| {
+            serde_json::from_slice::<LocalSettings>(&bytes).map_err(std::io::Error::other)
+        }) {
+            if let Some(servers) = settings.rendezvous_servers {
+                if !servers.is_empty() {
+                    return servers;
+                }
+            }
+        }
+    }
+    DEFAULT_RENDEZVOUS_SERVERS
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
@@ -729,6 +782,15 @@ struct LocalControl {
         Mutex<std::collections::HashMap<(String, String), std::collections::HashSet<usize>>>,
     admin_path: PathBuf,
     admin: Mutex<Option<AdminState>>,
+    rendezvous_servers: Mutex<Vec<String>>,
+    rendezvous_consent: Mutex<Option<bool>>,
+    rendezvous_region: String,
+    super_peer_serving: AtomicBool,
+    super_peer_stop: Mutex<Option<Arc<AtomicBool>>>,
+    super_peer_state: Mutex<Option<Arc<Mutex<RendezvousState>>>>,
+    super_peer_served: Arc<AtomicU64>,
+    super_peer_notice: Mutex<String>,
+    serve_port: AtomicU64,
 }
 
 impl LocalControl {
@@ -750,10 +812,29 @@ impl LocalControl {
             package.to_path_buf()
         };
         let settings_path = parent.join(LOCAL_SETTINGS_FILE);
-        let saved_limit = fs::read(&settings_path)
+        let saved_settings: Option<LocalSettings> = fs::read(&settings_path)
             .ok()
-            .and_then(|bytes| serde_json::from_slice::<LocalSettings>(&bytes).ok())
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+        let saved_limit = saved_settings
+            .as_ref()
             .and_then(|settings| settings.disk_limit_bytes);
+        let rendezvous_consent = saved_settings
+            .as_ref()
+            .and_then(|settings| settings.rendezvous_consent);
+        let rendezvous_region = saved_settings
+            .as_ref()
+            .and_then(|settings| settings.rendezvous_region.clone())
+            .or_else(|| std::env::var("DB_REGION").ok())
+            .unwrap_or_default();
+        let rendezvous_servers = saved_settings
+            .and_then(|settings| settings.rendezvous_servers)
+            .filter(|servers| !servers.is_empty())
+            .unwrap_or_else(|| {
+                DEFAULT_RENDEZVOUS_SERVERS
+                    .iter()
+                    .map(|server| server.to_string())
+                    .collect()
+            });
         let mut packages = vec![SharedPackage {
             directory: package.to_path_buf(),
             manifest,
@@ -829,6 +910,15 @@ impl LocalControl {
             served_tracking: Mutex::new(std::collections::HashMap::new()),
             admin_path,
             admin: Mutex::new(admin),
+            rendezvous_servers: Mutex::new(rendezvous_servers),
+            rendezvous_consent: Mutex::new(rendezvous_consent),
+            rendezvous_region,
+            super_peer_serving: AtomicBool::new(false),
+            super_peer_stop: Mutex::new(None),
+            super_peer_state: Mutex::new(None),
+            super_peer_served: Arc::new(AtomicU64::new(0)),
+            super_peer_notice: Mutex::new(String::new()),
+            serve_port: AtomicU64::new(7000),
         })
     }
 
@@ -851,12 +941,166 @@ impl LocalControl {
         write_json_atomic(
             &LocalSettings {
                 disk_limit_bytes: limit,
+                rendezvous_servers: Some(self.rendezvous_servers_list()),
+                rendezvous_consent: self.rendezvous_consent(),
+                rendezvous_region: Some(self.rendezvous_region.clone()),
             },
             &self.settings_path,
         )?;
         self.disk_limit_bytes
             .store(limit.unwrap_or(0), Ordering::Relaxed);
         Ok(())
+    }
+
+    fn rendezvous_servers_list(&self) -> Vec<String> {
+        self.rendezvous_servers
+            .lock()
+            .map(|servers| servers.clone())
+            .unwrap_or_default()
+    }
+
+    fn set_rendezvous_servers(&self, servers: Vec<String>) -> Result<Vec<String>> {
+        let mut clean: Vec<String> = Vec::new();
+        for server in servers {
+            let server = server.trim().to_string();
+            if server.is_empty() {
+                continue;
+            }
+            if !valid_rendezvous_server_address(&server) {
+                bail!("endereço de servidor de encontro inválido: use host:porta ou a URL do Firebase (https://...firebaseio.com)");
+            }
+            if !clean.contains(&server) {
+                clean.push(server);
+            }
+        }
+        if clean.is_empty() {
+            bail!("a lista precisa de pelo menos um servidor de encontro");
+        }
+        if clean.len() > 16 {
+            bail!("no máximo 16 servidores de encontro");
+        }
+        if let Some(parent) = self.settings_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        write_json_atomic(
+            &LocalSettings {
+                disk_limit_bytes: self.disk_limit(),
+                rendezvous_servers: Some(clean.clone()),
+                rendezvous_consent: self.rendezvous_consent(),
+                rendezvous_region: Some(self.rendezvous_region.clone()),
+            },
+            &self.settings_path,
+        )?;
+        if let Ok(mut current) = self.rendezvous_servers.lock() {
+            *current = clean.clone();
+        }
+        Ok(clean)
+    }
+
+    fn rendezvous_consent(&self) -> Option<bool> {
+        self.rendezvous_consent.lock().ok().and_then(|value| *value)
+    }
+
+    fn super_peer_port(&self) -> u16 {
+        (self.serve_port.load(Ordering::Relaxed) as u16).saturating_add(2)
+    }
+
+    /// Liga o papel de servidor de encontro NESTE computador. Só é chamado
+    /// com consentimento do usuário (ou consentimento já salvo).
+    fn start_super_peer(&self) -> Result<()> {
+        if self.super_peer_serving.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let port = self.super_peer_port();
+        // Confere se a porta abre antes de prometer o papel.
+        TcpListener::bind(("0.0.0.0", port))
+            .with_context(|| format!("porta {port} ocupada; não deu pra ser servidor"))?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let state = Arc::new(Mutex::new(RendezvousState::new()));
+        if let Ok(mut current) = self.super_peer_stop.lock() {
+            *current = Some(Arc::clone(&stop));
+        }
+        if let Ok(mut current) = self.super_peer_state.lock() {
+            *current = Some(Arc::clone(&state));
+        }
+        let served = Arc::clone(&self.super_peer_served);
+        thread::spawn(move || {
+            let _ = run_rendezvous_server_counted(&format!("0.0.0.0:{port}"), served, stop, state);
+        });
+        self.super_peer_serving.store(true, Ordering::Relaxed);
+        if let Ok(mut notice) = self.super_peer_notice.lock() {
+            *notice = "Seu computador está ajudando a ligar a rede e ganhando créditos.".into();
+        }
+        Ok(())
+    }
+
+    /// Sai do papel graciosamente: transfere os registros conhecidos pros
+    /// outros servidores da lista, avisa na tela e para de anunciar como
+    /// servidor. A rede continua pelos reservas/super peers restantes.
+    fn step_down_super_peer(&self, reason: &str) {
+        if !self.super_peer_serving.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Ok(guard) = self.super_peer_state.lock() {
+            if let Some(state) = guard.as_ref() {
+                if let Ok(state) = state.lock() {
+                    let servers = self.rendezvous_servers_list();
+                    for peer in state.peers.values() {
+                        let _ = rendezvous_announce_all(&servers, &peer.announcement);
+                    }
+                }
+            }
+        }
+        if let Ok(guard) = self.super_peer_stop.lock() {
+            if let Some(stop) = guard.as_ref() {
+                stop.store(true, Ordering::Relaxed);
+            }
+        }
+        self.super_peer_serving.store(false, Ordering::Relaxed);
+        if let Ok(mut notice) = self.super_peer_notice.lock() {
+            *notice = reason.to_string();
+        }
+    }
+
+    fn set_rendezvous_consent(&self, accept: bool) -> Result<()> {
+        if let Ok(mut consent) = self.rendezvous_consent.lock() {
+            *consent = Some(accept);
+        }
+        if let Some(parent) = self.settings_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        write_json_atomic(
+            &LocalSettings {
+                disk_limit_bytes: self.disk_limit(),
+                rendezvous_servers: Some(self.rendezvous_servers_list()),
+                rendezvous_consent: Some(accept),
+                rendezvous_region: Some(self.rendezvous_region.clone()),
+            },
+            &self.settings_path,
+        )?;
+        if accept {
+            self.start_super_peer()?;
+        } else {
+            self.step_down_super_peer(
+                "Você desligou o papel de servidor. A rede continua pelos outros computadores.",
+            );
+        }
+        Ok(())
+    }
+
+    /// Crédito por ser servidor de encontro: 1 a cada 10 apresentações,
+    /// lançamento assinado e idempotente por faixa (replay não duplica).
+    fn earn_rendezvous_credits(&self, served_total: u64, secret: &str) {
+        let buckets = served_total / 10;
+        for bucket in 0..buckets {
+            self.earn_credit(
+                format!("earn:rendezvous:{}:{bucket}", now_secs() / 3600),
+                1,
+                "servidor de encontro: apresentou computadores",
+                &"0".repeat(64),
+                secret,
+            );
+        }
     }
 
     fn status(&self) -> LocalStatus {
@@ -1840,6 +2084,1050 @@ struct DiscoveryAnnouncement {
     node_id: String,
     public_key: String,
     signature: String,
+}
+
+// ---------------------------------------------------------------------------
+// Servidores de encontro (rendezvous): apresentam computadores pela internet.
+//
+// Dois PCs em casas diferentes, atrás do roteador (NAT), não se acham
+// sozinhos. O servidor de encontro é só um ponto de apresentação: o nó se
+// registra com um anúncio ASSINADO (quem é, chave pública, endereços
+// candidatos, arquivos que guarda, validade curta) e quem quer baixar
+// consulta quem tem o conteúdo. O servidor NÃO guarda arquivos, NÃO decide
+// nada e não pode forjar anúncio (assinatura Ed25519 conferida por quem
+// recebe). Depois da apresentação, a conversa é direta entre os PCs
+// (tentativa de furar o NAT + conexão TCP); o servidor sai do caminho.
+//
+// Como qualquer servidor pode cair, o nó conhece VÁRIOS (lista reserva
+// configurável na tela) e se registra em todos ao mesmo tempo: caiu um,
+// os outros continuam apresentando. Qualquer pessoa pode rodar um servidor
+// de encontro com o próprio binário: `db-universal rendezvous --bind 0.0.0.0:7002`.
+// ---------------------------------------------------------------------------
+
+const RENDEZVOUS_PORT: u16 = 7002;
+const RENDEZVOUS_MAX_DATAGRAM: usize = 16 * 1024;
+const RENDEZVOUS_MAX_PEERS: usize = 10_000;
+const RENDEZVOUS_MAX_CANDIDATES: usize = 8;
+const RENDEZVOUS_MAX_CONTENTS: usize = 128;
+const RENDEZVOUS_MAX_TTL_SECS: u64 = 600;
+const RENDEZVOUS_RATE_PER_MIN: usize = 120;
+// Lista reserva padrão. PLACEHOLDERS claros: ainda NÃO existe servidor
+// público do DB Universal — estes nomes não resolvem de propósito. Quando
+// o primeiro servidor real subir, troque aqui (nova versão) ou adicione o
+// endereço na tela "Servidores de encontro". Ver README.
+const DEFAULT_RENDEZVOUS_SERVERS: &[&str] = &[
+    "encontro1.db-universal.exemplo:7002",
+    "encontro2.db-universal.exemplo:7002",
+    "encontro3.db-universal.exemplo:7002",
+];
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+struct RendezvousAnnouncement {
+    version: String,
+    node_id: String,
+    public_key: String,
+    candidates: Vec<String>,
+    contents: Vec<String>,
+    // Super peer: este computador também apresenta outros (endereço do
+    // servidor de encontro dele). Vazio = só cliente. Assinado junto.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    rendezvous_address: String,
+    // Região declarada (grosseira, ex.: "BR-SUL"); vazia = não informada.
+    // Serve pra cobertura: servidor perto de cada região.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    region: String,
+    issued_at: u64,
+    expires_at: u64,
+    // Nonce aleatório + prova de trabalho leve: replay e flood custam
+    // caro pra quem abusa e quase nada pra PC fraco (milhares de hashes).
+    #[serde(default)]
+    nonce: String,
+    signature: String,
+}
+
+const RENDEZVOUS_POW_BITS: u32 = 12;
+
+fn rendezvous_pow_ok(announcement: &RendezvousAnnouncement) -> bool {
+    let digest = hash(&rendezvous_payload(announcement));
+    let value = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]);
+    value >> (32 - RENDEZVOUS_POW_BITS) == 0
+}
+
+fn rendezvous_payload(announcement: &RendezvousAnnouncement) -> Vec<u8> {
+    format!(
+        "DB-RENDEZVOUS/1\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+        announcement.node_id,
+        announcement.public_key,
+        announcement.candidates.join(","),
+        announcement.contents.join(","),
+        announcement.rendezvous_address,
+        announcement.region,
+        announcement.issued_at,
+        announcement.expires_at,
+        announcement.nonce
+    )
+    .into_bytes()
+}
+
+fn sign_rendezvous_announcement(
+    mut announcement: RendezvousAnnouncement,
+    secret: &str,
+) -> Result<RendezvousAnnouncement> {
+    let secret = decode_hash(secret, "secret")?;
+    let signing_key = SigningKey::from_bytes(&secret);
+    announcement.signature = hex::encode(
+        signing_key
+            .sign(&rendezvous_payload(&announcement))
+            .to_bytes(),
+    );
+    Ok(announcement)
+}
+
+fn validate_rendezvous_announcement(announcement: &RendezvousAnnouncement, now: u64) -> Result<()> {
+    if announcement.version != "db-rendezvous/1" {
+        bail!("anúncio de encontro fora do formato");
+    }
+    if announcement.candidates.is_empty()
+        || announcement.candidates.len() > RENDEZVOUS_MAX_CANDIDATES
+        || announcement.contents.len() > RENDEZVOUS_MAX_CONTENTS
+    {
+        bail!("anúncio de encontro fora dos limites");
+    }
+    for candidate in &announcement.candidates {
+        parse_peer(candidate).context("endereço candidato inválido")?;
+    }
+    for content in &announcement.contents {
+        decode_hash(content, "content_hash")?;
+    }
+    if !announcement.rendezvous_address.is_empty() {
+        parse_peer(&announcement.rendezvous_address).context("endereço de super peer inválido")?;
+    }
+    if announcement.region.len() > 32 {
+        bail!("região do anúncio fora do limite");
+    }
+    if announcement.expires_at <= now {
+        bail!("anúncio de encontro expirado");
+    }
+    if announcement.issued_at > now.saturating_add(60)
+        || announcement.expires_at
+            > announcement
+                .issued_at
+                .saturating_add(RENDEZVOUS_MAX_TTL_SECS)
+    {
+        bail!("validade do anúncio fora do limite");
+    }
+    if announcement.nonce.len() < 16 || announcement.nonce.len() > 64 {
+        bail!("nonce do anúncio fora do limite");
+    }
+    if !rendezvous_pow_ok(announcement) {
+        bail!("prova de trabalho do anúncio não confere");
+    }
+    let public_key = decode_hash(&announcement.public_key, "public_key")?;
+    if hex_hash(hash(&public_key)) != announcement.node_id {
+        bail!("node_id não corresponde à chave pública");
+    }
+    let signature = Signature::from_slice(&hex::decode(&announcement.signature)?)
+        .map_err(|_| anyhow::anyhow!("assinatura do anúncio inválida"))?;
+    VerifyingKey::from_bytes(&public_key)?
+        .verify(&rendezvous_payload(announcement), &signature)
+        .map_err(|_| anyhow::anyhow!("assinatura do anúncio não confere"))?;
+    Ok(())
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+struct RendezvousPeer {
+    announcement: RendezvousAnnouncement,
+    // Endereço que o servidor viu chegando (IP público + porta do NAT).
+    // Não é assinado: é só uma dica de caminho; a identidade de verdade é
+    // conferida no handshake P2P com a chave do anúncio.
+    observed: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct RendezvousRequest {
+    kind: String, // "announce" | "query" | "ping"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    announcement: Option<RendezvousAnnouncement>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    content_hash: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct RendezvousResponse {
+    kind: String, // "ok" | "peers" | "pong" | "error"
+    #[serde(default)]
+    peers: Vec<RendezvousPeer>,
+    #[serde(default)]
+    known_peers: usize,
+    #[serde(default)]
+    server_time: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    error: String,
+}
+
+/// Estado do servidor de encontro: só anúncios vivos em memória, nada
+/// sensível, nada em disco. Caiu, reiniciou vazio e os nós se registram de
+/// novo no próximo ciclo.
+struct RendezvousState {
+    peers: std::collections::HashMap<String, RendezvousPeer>,
+    rate: std::collections::HashMap<std::net::IpAddr, (u64, usize)>,
+}
+
+impl RendezvousState {
+    fn new() -> Self {
+        Self {
+            peers: std::collections::HashMap::new(),
+            rate: std::collections::HashMap::new(),
+        }
+    }
+
+    fn handle(
+        &mut self,
+        request: &RendezvousRequest,
+        source: std::net::SocketAddr,
+        now: u64,
+    ) -> RendezvousResponse {
+        // Anti-abuso simples: teto de pedidos por IP por minuto.
+        let entry = self.rate.entry(source.ip()).or_insert((now / 60, 0));
+        if entry.0 != now / 60 {
+            *entry = (now / 60, 0);
+        }
+        entry.1 += 1;
+        if entry.1 > RENDEZVOUS_RATE_PER_MIN {
+            return RendezvousResponse {
+                kind: "error".into(),
+                peers: vec![],
+                known_peers: self.peers.len(),
+                server_time: now,
+                error: "muitos pedidos; tente de novo em instantes".into(),
+            };
+        }
+        self.peers
+            .retain(|_, peer| peer.announcement.expires_at > now);
+        match request.kind.as_str() {
+            "ping" => RendezvousResponse {
+                kind: "pong".into(),
+                peers: vec![],
+                known_peers: self.peers.len(),
+                server_time: now,
+                error: String::new(),
+            },
+            "announce" => {
+                let Some(announcement) = &request.announcement else {
+                    return RendezvousResponse {
+                        kind: "error".into(),
+                        peers: vec![],
+                        known_peers: self.peers.len(),
+                        server_time: now,
+                        error: "anúncio ausente".into(),
+                    };
+                };
+                if let Err(error) = validate_rendezvous_announcement(announcement, now) {
+                    return RendezvousResponse {
+                        kind: "error".into(),
+                        peers: vec![],
+                        known_peers: self.peers.len(),
+                        server_time: now,
+                        error: error.to_string(),
+                    };
+                }
+                if self.peers.len() >= RENDEZVOUS_MAX_PEERS
+                    && !self.peers.contains_key(&announcement.node_id)
+                {
+                    return RendezvousResponse {
+                        kind: "error".into(),
+                        peers: vec![],
+                        known_peers: self.peers.len(),
+                        server_time: now,
+                        error: "servidor de encontro cheio".into(),
+                    };
+                }
+                self.peers.insert(
+                    announcement.node_id.clone(),
+                    RendezvousPeer {
+                        announcement: announcement.clone(),
+                        observed: source.to_string(),
+                    },
+                );
+                RendezvousResponse {
+                    kind: "ok".into(),
+                    peers: vec![],
+                    known_peers: self.peers.len(),
+                    server_time: now,
+                    error: String::new(),
+                }
+            }
+            "query" => {
+                let peers = self
+                    .peers
+                    .values()
+                    .filter(|peer| match &request.content_hash {
+                        Some(content) => peer.announcement.contents.iter().any(|c| c == content),
+                        None => true,
+                    })
+                    .take(64)
+                    .cloned()
+                    .collect();
+                RendezvousResponse {
+                    kind: "peers".into(),
+                    peers,
+                    known_peers: self.peers.len(),
+                    server_time: now,
+                    error: String::new(),
+                }
+            }
+            _ => RendezvousResponse {
+                kind: "error".into(),
+                peers: vec![],
+                known_peers: self.peers.len(),
+                server_time: now,
+                error: "pedido desconhecido".into(),
+            },
+        }
+    }
+}
+
+/// Roda um servidor de encontro. Leve de propósito: TCP, memória, sem
+/// arquivos, sem identidade própria — ele só apresenta os computadores.
+/// (TCP e não UDP: atravessa melhor roteadores e provedores; a tentativa
+/// de furar o NAT entre os PCs continua sendo UDP, ver `udp_punch`.)
+fn run_rendezvous_server(bind: &str) -> Result<()> {
+    run_rendezvous_server_counted(
+        bind,
+        Arc::new(AtomicU64::new(0)),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(Mutex::new(RendezvousState::new())),
+    )
+}
+
+/// Servidor de encontro parável e contado (super peer): `stop` derruba
+/// graciosamente, `served` conta apresentações pra crédito, `state`
+/// permite transferir os registros conhecidos antes de sair.
+fn run_rendezvous_server_counted(
+    bind: &str,
+    served: Arc<AtomicU64>,
+    stop: Arc<AtomicBool>,
+    state: Arc<Mutex<RendezvousState>>,
+) -> Result<()> {
+    let listener = TcpListener::bind(bind)
+        .with_context(|| format!("não foi possível abrir o servidor de encontro em {bind}"))?;
+    listener.set_nonblocking(true)?;
+    eprintln!("INFO rendezvous_started bind={bind}");
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            eprintln!("INFO rendezvous_stopped bind={bind}");
+            return Ok(());
+        }
+        let mut stream = match listener.accept() {
+            Ok((stream, _)) => stream,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(std::time::Duration::from_millis(100));
+                continue;
+            }
+            Err(_) => continue,
+        };
+        let served = Arc::clone(&served);
+        let state = Arc::clone(&state);
+        thread::spawn(move || {
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+            let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(10)));
+            let source = match stream.peer_addr() {
+                Ok(addr) => addr,
+                Err(_) => return,
+            };
+            let mut raw = Vec::new();
+            let mut buffer = [0u8; 4096];
+            loop {
+                match stream.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(read) => {
+                        raw.extend_from_slice(&buffer[..read]);
+                        if raw.contains(&b'\n') || raw.len() > RENDEZVOUS_MAX_DATAGRAM {
+                            break;
+                        }
+                    }
+                    Err(_) => return,
+                }
+            }
+            let response = match serde_json::from_slice::<RendezvousRequest>(&raw) {
+                Ok(request) => match state.lock() {
+                    Ok(mut state) => state.handle(&request, source, now_secs()),
+                    Err(_) => return,
+                },
+                Err(_) => RendezvousResponse {
+                    kind: "error".into(),
+                    peers: vec![],
+                    known_peers: 0,
+                    server_time: now_secs(),
+                    error: "pedido ilegível".into(),
+                },
+            };
+            if response.kind != "error" {
+                served.fetch_add(1, Ordering::Relaxed);
+            }
+            if let Ok(mut bytes) = serde_json::to_vec(&response) {
+                bytes.push(b'\n');
+                let _ = stream.write_all(&bytes);
+            }
+        });
+    }
+}
+
+fn rendezvous_roundtrip(
+    server: &str,
+    request: &RendezvousRequest,
+    timeout: std::time::Duration,
+) -> Result<RendezvousResponse> {
+    rendezvous_roundtrip_from(server, request, timeout, None)
+}
+
+fn rendezvous_roundtrip_from(
+    server: &str,
+    request: &RendezvousRequest,
+    timeout: std::time::Duration,
+    local_port: Option<u16>,
+) -> Result<RendezvousResponse> {
+    use std::net::ToSocketAddrs;
+    let (host, port) = parse_peer(server)?;
+    let address = (host.as_str(), port)
+        .to_socket_addrs()?
+        .next()
+        .context("servidor de encontro não encontrado")?;
+    // Anunciar a partir da MESMA porta do servidor do nó faz o endereço
+    // observado pelo encontro apontar pra porta certa atrás do NAT.
+    let mut stream = match local_port {
+        Some(local) => {
+            let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
+            socket.set_reuse_address(true)?;
+            let _ = socket.bind(&std::net::SocketAddr::from(([0, 0, 0, 0], local)).into());
+            match socket.connect_timeout(&address.into(), timeout) {
+                Ok(()) => socket.into(),
+                Err(_) => TcpStream::connect_timeout(&address, timeout)?,
+            }
+        }
+        None => TcpStream::connect_timeout(&address, timeout)?,
+    };
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    let mut bytes = serde_json::to_vec(request)?;
+    if bytes.len() > RENDEZVOUS_MAX_DATAGRAM {
+        bail!("pedido de encontro grande demais");
+    }
+    bytes.push(b'\n');
+    stream.write_all(&bytes)?;
+    let mut raw = Vec::new();
+    let mut buffer = [0u8; 4096];
+    loop {
+        let read = stream.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        raw.extend_from_slice(&buffer[..read]);
+        if raw.contains(&b'\n') || raw.len() > RENDEZVOUS_MAX_DATAGRAM {
+            break;
+        }
+    }
+    let response: RendezvousResponse = serde_json::from_slice(&raw)?;
+    if response.kind == "error" {
+        bail!("servidor de encontro recusou: {}", response.error);
+    }
+    Ok(response)
+}
+
+fn rendezvous_ping(server: &str) -> Result<RendezvousResponse> {
+    if is_firebase_server(server) {
+        return firebase_ping(server);
+    }
+    rendezvous_roundtrip(
+        server,
+        &RendezvousRequest {
+            kind: "ping".into(),
+            announcement: None,
+            content_hash: None,
+        },
+        std::time::Duration::from_millis(1500),
+    )
+}
+
+/// Registra o anúncio em TODOS os servidores da lista (reserva de verdade:
+/// caiu um, os outros já têm o anúncio). Devolve quantos aceitaram.
+fn rendezvous_announce_all(
+    servers: &[String],
+    announcement: &RendezvousAnnouncement,
+) -> Vec<(String, Result<usize>)> {
+    rendezvous_announce_all_from(servers, announcement, None)
+}
+
+fn rendezvous_announce_all_from(
+    servers: &[String],
+    announcement: &RendezvousAnnouncement,
+    local_port: Option<u16>,
+) -> Vec<(String, Result<usize>)> {
+    servers
+        .iter()
+        .map(|server| {
+            if is_firebase_server(server) {
+                return (server.clone(), firebase_announce(server, announcement));
+            }
+            let result = rendezvous_roundtrip_from(
+                server,
+                &RendezvousRequest {
+                    kind: "announce".into(),
+                    announcement: Some(announcement.clone()),
+                    content_hash: None,
+                },
+                std::time::Duration::from_millis(2000),
+                local_port,
+            )
+            .map(|response| response.known_peers);
+            (server.clone(), result)
+        })
+        .collect()
+}
+
+/// Consulta todos os servidores e junta os candidatos (sem duplicar),
+/// conferindo a assinatura e a validade de cada anúncio recebido — o
+/// servidor apresenta, mas quem confia é o nó.
+fn rendezvous_query_all(
+    servers: &[String],
+    content_hash: Option<&str>,
+    own_node_id: &str,
+) -> Vec<KnownPeer> {
+    let now = now_secs();
+    let mut peers: Vec<KnownPeer> = Vec::new();
+    // Eleição: pergunta primeiro aos servidores mais rápidos/perto;
+    // os demais continuam como reserva se um cair no meio.
+    let candidates: Vec<RendezvousCandidate> = servers
+        .iter()
+        .map(|server| {
+            let measured = measure_rendezvous_latency(server);
+            RendezvousCandidate {
+                address: server.clone(),
+                latency_ms: measured.map(|(latency, _)| latency),
+                region: String::new(),
+                known_peers: measured.map(|(_, known)| known).unwrap_or(0),
+                bootstrap: DEFAULT_RENDEZVOUS_SERVERS.contains(&server.as_str()),
+            }
+        })
+        .collect();
+    let mut ordered: Vec<String> = choose_rendezvous_servers(candidates.clone(), servers.len())
+        .iter()
+        .map(|candidate| candidate.address.clone())
+        .collect();
+    for server in servers {
+        if !ordered.contains(server) {
+            ordered.push(server.clone());
+        }
+    }
+    for server in &ordered {
+        if is_firebase_server(server) {
+            if let Ok(found) = firebase_query(server, content_hash, own_node_id) {
+                for peer in found {
+                    if !peers.iter().any(|known: &KnownPeer| {
+                        known.address == peer.address && known.node_id == peer.node_id
+                    }) {
+                        peers.push(peer);
+                    }
+                }
+            }
+            continue;
+        }
+        let Ok(response) = rendezvous_roundtrip(
+            server,
+            &RendezvousRequest {
+                kind: "query".into(),
+                announcement: None,
+                content_hash: content_hash.map(str::to_string),
+            },
+            std::time::Duration::from_millis(2000),
+        ) else {
+            continue; // servidor caiu: o próximo da lista assume
+        };
+        for peer in response.peers {
+            if peer.announcement.node_id == own_node_id
+                || validate_rendezvous_announcement(&peer.announcement, now).is_err()
+            {
+                continue;
+            }
+            // Endereço observado pelo servidor primeiro (é o que o NAT
+            // mostrou), depois os candidatos que o próprio nó declarou.
+            let mut addresses = vec![peer.observed.clone()];
+            addresses.extend(peer.announcement.candidates.iter().cloned());
+            for address in addresses {
+                if parse_peer(&address).is_err()
+                    || address.starts_with("0.0.0.0:")
+                    || peers.iter().any(|known: &KnownPeer| {
+                        known.address == address && known.node_id == peer.announcement.node_id
+                    })
+                {
+                    continue;
+                }
+                peers.push(KnownPeer {
+                    address,
+                    node_id: peer.announcement.node_id.clone(),
+                    public_key: peer.announcement.public_key.clone(),
+                    last_seen: now,
+                });
+            }
+        }
+    }
+    peers
+}
+
+/// Tentativa de furar o NAT: manda pacotes UDP pro endereço do outro PC
+/// para o roteador dele (e o nosso) abrirem caminho, antes da conexão TCP.
+/// Funciona em muitos roteadores domésticos; NAT simétrico/CGNAT pode
+/// continuar exigindo relay (fora desta entrega, documentado).
+fn udp_punch(address: &str) {
+    if let Ok((host, port)) = parse_peer(address) {
+        if let Ok(socket) = UdpSocket::bind("0.0.0.0:0") {
+            for _ in 0..3 {
+                let _ = socket.send_to(b"DB-RENDEZVOUS PUNCH", (host.as_str(), port));
+            }
+        }
+    }
+}
+
+// --- Super peers: os próprios computadores são os servidores de encontro ---
+// Rede mundial sempre tem alguém ligado; servidor fixo é só a porta de
+// entrada (bootstrap) quando ninguém está online. Quem é alcançável e
+// aceita (consentimento na tela, nunca sem perguntar) vira servidor de
+// encontro, ganha créditos por apresentar computadores e sai do papel
+// graciosamente quando a rede não precisa mais dele.
+
+/// Quantos servidores de encontro a rede quer online, conforme o tamanho.
+/// Pouca gente: poucos bastam. Muita gente: mais, pra dividir a carga e
+/// cobrir regiões — mas sem todo mundo virar servidor à toa.
+fn desired_rendezvous_servers(online_peers: usize) -> usize {
+    match online_peers {
+        0..=9 => 2,
+        10..=99 => 3,
+        100..=999 => 5,
+        1000..=9999 => 8,
+        _ => 12,
+    }
+}
+
+/// Perguntar ao usuário se ele quer ser servidor? Só quando ainda não
+/// respondeu e a rede está abaixo do necessário.
+fn should_ask_rendezvous_consent(
+    consent: Option<bool>,
+    online_servers: usize,
+    online_peers: usize,
+) -> bool {
+    consent.is_none() && online_servers < desired_rendezvous_servers(online_peers)
+}
+
+/// Derrubar o papel graciosamente? Quando há servidores demais (o dobro
+/// do necessário) este PC pode sair sem a rede sentir.
+fn should_step_down_rendezvous(online_servers: usize, online_peers: usize) -> bool {
+    online_servers > desired_rendezvous_servers(online_peers) * 2
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct RendezvousCandidate {
+    address: String,
+    latency_ms: Option<u64>,
+    region: String,
+    known_peers: usize,
+    bootstrap: bool,
+}
+
+/// Escolhe os melhores servidores: menor latência primeiro, garantindo
+/// cobertura de regiões diferentes e preferindo os menos carregados.
+/// Bootstrap (fixo) fica como reserva: entra se faltar super peer.
+fn choose_rendezvous_servers(
+    mut candidates: Vec<RendezvousCandidate>,
+    needed: usize,
+) -> Vec<RendezvousCandidate> {
+    candidates.sort_by_key(|candidate| {
+        (
+            candidate.latency_ms.unwrap_or(u64::MAX),
+            candidate.known_peers,
+        )
+    });
+    let mut chosen: Vec<RendezvousCandidate> = Vec::new();
+    // 1ª passada: um por região (cobertura), super peers antes do bootstrap.
+    for candidate in candidates.iter().filter(|c| !c.bootstrap) {
+        if chosen.len() >= needed {
+            break;
+        }
+        if !candidate.region.is_empty() && chosen.iter().any(|c| c.region == candidate.region) {
+            continue;
+        }
+        chosen.push(candidate.clone());
+    }
+    // 2ª passada: completa com os mais rápidos que sobraram.
+    for candidate in candidates.iter().filter(|c| !c.bootstrap) {
+        if chosen.len() >= needed {
+            break;
+        }
+        if !chosen.iter().any(|c| c.address == candidate.address) {
+            chosen.push(candidate.clone());
+        }
+    }
+    // Reserva: bootstrap só entra se ainda faltar servidor.
+    for candidate in candidates.iter().filter(|c| c.bootstrap) {
+        if chosen.len() >= needed {
+            break;
+        }
+        chosen.push(candidate.clone());
+    }
+    chosen
+}
+
+fn measure_rendezvous_latency(server: &str) -> Option<(u64, usize)> {
+    let started = std::time::Instant::now();
+    let response = rendezvous_ping(server).ok()?;
+    Some((started.elapsed().as_millis() as u64, response.known_peers))
+}
+
+/// Descobre super peers anunciados nos servidores conhecidos: é assim que
+/// a rede cresce sem servidor fixo — PC apresenta PC.
+fn rendezvous_discover_super_peers(servers: &[String]) -> Vec<String> {
+    let now = now_secs();
+    let mut found: Vec<String> = Vec::new();
+    for server in servers {
+        if is_firebase_server(server) {
+            if let Ok(body) = ureq::get(&format!("{}/rendezvous.json", firebase_base(server)))
+                .timeout(std::time::Duration::from_secs(15))
+                .call()
+                .and_then(|response| response.into_string().map_err(ureq::Error::from))
+            {
+                if let Ok(board) = serde_json::from_str::<
+                    std::collections::HashMap<String, serde_json::Value>,
+                >(&body)
+                {
+                    for value in board.into_values().take(1000) {
+                        if let Ok(announcement) =
+                            serde_json::from_value::<RendezvousAnnouncement>(value)
+                        {
+                            let address = announcement.rendezvous_address.clone();
+                            if !address.is_empty()
+                                && validate_rendezvous_announcement(&announcement, now).is_ok()
+                                && parse_peer(&address).is_ok()
+                                && !found.contains(&address)
+                                && !servers.contains(&address)
+                            {
+                                found.push(address);
+                            }
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        let Ok(response) = rendezvous_roundtrip(
+            server,
+            &RendezvousRequest {
+                kind: "query".into(),
+                announcement: None,
+                content_hash: None,
+            },
+            std::time::Duration::from_millis(2000),
+        ) else {
+            continue;
+        };
+        for peer in response.peers {
+            let address = peer.announcement.rendezvous_address.clone();
+            if !address.is_empty()
+                && validate_rendezvous_announcement(&peer.announcement, now).is_ok()
+                && parse_peer(&address).is_ok()
+                && !found.contains(&address)
+                && !servers.contains(&address)
+            {
+                found.push(address);
+            }
+        }
+    }
+    found
+}
+
+// --- Firebase (Spark, grátis) como quadro de anúncios de encontro ---
+// O Realtime Database vira só um quadro de avisos: cada nó publica seu
+// anúncio assinado em /rendezvous/<node_id> e lê os anúncios dos outros
+// pra se encontrar; depois a conversa é direta PC-PC. O Firebase não
+// guarda arquivos nem decide nada. Vários projetos de voluntários =
+// vários bootstraps reserva (é só adicionar as URLs na lista).
+// Defesas: regras do RTDB fechadas (ver firebase/database.rules.json),
+// assinatura Ed25519 + nonce + expiração curta + prova de trabalho leve
+// conferidos por quem lê, quarentena local de abusivo e lista de
+// banidos assinada pela governança. Anúncio forjado é ignorado.
+
+fn is_firebase_server(address: &str) -> bool {
+    address.starts_with("https://") || address.starts_with("http://127.0.0.1")
+}
+
+fn valid_rendezvous_server_address(address: &str) -> bool {
+    if let Some(rest) = address.strip_prefix("https://") {
+        let host = rest.split('/').next().unwrap_or("");
+        return (host.ends_with(".firebaseio.com") || host.ends_with(".firebasedatabase.app"))
+            && !host.contains('@')
+            && !address.contains('?');
+    }
+    if address.starts_with("http://127.0.0.1") {
+        return true; // desenvolvimento/teste local
+    }
+    parse_peer(address).is_ok()
+}
+
+fn firebase_base(address: &str) -> String {
+    address.trim_end_matches('/').to_string()
+}
+
+fn firebase_announce(base: &str, announcement: &RendezvousAnnouncement) -> Result<usize> {
+    let url = format!(
+        "{}/rendezvous/{}.json",
+        firebase_base(base),
+        announcement.node_id
+    );
+    let response = ureq::put(&url)
+        .timeout(std::time::Duration::from_secs(10))
+        .send_json(serde_json::to_value(announcement)?)
+        .map_err(|error| anyhow::anyhow!("Firebase recusou o anúncio: {error}"))?;
+    if response.status() >= 300 {
+        bail!("Firebase recusou o anúncio (HTTP {})", response.status());
+    }
+    Ok(0)
+}
+
+/// Lê o quadro inteiro (leitura sob demanda, sem conexão permanente:
+/// respeita o limite de conexões simultâneas do Spark). Cada anúncio é
+/// conferido (assinatura, prova de trabalho, expiração, banidos,
+/// quarentena) — o que não confere é ignorado, não derruba a leitura.
+fn firebase_query(
+    base: &str,
+    content_hash: Option<&str>,
+    own_node_id: &str,
+) -> Result<Vec<KnownPeer>> {
+    let url = format!("{}/rendezvous.json", firebase_base(base));
+    let response = ureq::get(&url)
+        .timeout(std::time::Duration::from_secs(15))
+        .call()
+        .map_err(|error| anyhow::anyhow!("Firebase não respondeu: {error}"))?;
+    let body = response.into_string()?;
+    if body.len() > 8 * 1024 * 1024 {
+        bail!("quadro de anúncios grande demais");
+    }
+    Ok(parse_firebase_board(&body, content_hash, own_node_id))
+}
+
+fn parse_firebase_board(
+    body: &str,
+    content_hash: Option<&str>,
+    own_node_id: &str,
+) -> Vec<KnownPeer> {
+    let now = now_secs();
+    let Ok(board) =
+        serde_json::from_str::<std::collections::HashMap<String, serde_json::Value>>(body)
+    else {
+        return Vec::new();
+    };
+    let banned = load_banlist_node_ids();
+    let mut peers = Vec::new();
+    for (path_node_id, value) in board.into_iter().take(1000) {
+        let Ok(announcement) = serde_json::from_value::<RendezvousAnnouncement>(value) else {
+            note_abusive_node(&path_node_id);
+            continue;
+        };
+        // Anúncio só vale no caminho do próprio node_id.
+        if announcement.node_id != path_node_id
+            || announcement.node_id == own_node_id
+            || banned.contains(&announcement.node_id)
+            || node_is_quarantined(&announcement.node_id, now)
+        {
+            continue;
+        }
+        if validate_rendezvous_announcement(&announcement, now).is_err() {
+            note_abusive_node(&announcement.node_id);
+            continue;
+        }
+        if let Some(content) = content_hash {
+            if !announcement.contents.iter().any(|item| item == content) {
+                continue;
+            }
+        }
+        for address in &announcement.candidates {
+            if address.starts_with("0.0.0.0:")
+                || peers.iter().any(|known: &KnownPeer| {
+                    known.address == *address && known.node_id == announcement.node_id
+                })
+            {
+                continue;
+            }
+            peers.push(KnownPeer {
+                address: address.clone(),
+                node_id: announcement.node_id.clone(),
+                public_key: announcement.public_key.clone(),
+                last_seen: now,
+            });
+        }
+    }
+    peers
+}
+
+fn firebase_ping(base: &str) -> Result<RendezvousResponse> {
+    let url = format!("{}/rendezvous.json?shallow=true", firebase_base(base));
+    let response = ureq::get(&url)
+        .timeout(std::time::Duration::from_secs(10))
+        .call()
+        .map_err(|error| anyhow::anyhow!("Firebase não respondeu: {error}"))?;
+    let body = response.into_string()?;
+    let known = serde_json::from_str::<std::collections::HashMap<String, serde_json::Value>>(&body)
+        .map(|board| board.len())
+        .unwrap_or(0);
+    Ok(RendezvousResponse {
+        kind: "pong".into(),
+        peers: vec![],
+        known_peers: known,
+        server_time: now_secs(),
+        error: String::new(),
+    })
+}
+
+// Quarentena local de node_id abusivo (anúncio forjado/adulterado
+// repetido): depois de 3 abusos, ignora o nó por 5 minutos.
+static ABUSIVE_NODES: Mutex<Option<std::collections::HashMap<String, (usize, u64)>>> =
+    Mutex::new(None);
+
+fn note_abusive_node(node_id: &str) {
+    if let Ok(mut guard) = ABUSIVE_NODES.lock() {
+        let map = guard.get_or_insert_with(std::collections::HashMap::new);
+        let entry = map.entry(node_id.to_string()).or_insert((0, 0));
+        entry.0 += 1;
+        if entry.0 >= 3 {
+            entry.1 = now_secs() + 300;
+        }
+        if map.len() > 4096 {
+            map.clear();
+        }
+    }
+}
+
+fn node_is_quarantined(node_id: &str, now: u64) -> bool {
+    ABUSIVE_NODES
+        .lock()
+        .ok()
+        .and_then(|guard| {
+            guard
+                .as_ref()
+                .and_then(|map| map.get(node_id).map(|(_, until)| *until > now))
+        })
+        .unwrap_or(false)
+}
+
+// Lista de banidos assinada pela governança/ADM: quem está nela é
+// ignorado por todos os nós que a tiverem (arquivo data/banlist.json,
+// servido também em /api/v1/banlist pra propagar entre nós).
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+struct BanList {
+    version: String,
+    banned: Vec<String>,
+    issued_at: u64,
+    expires_at: u64,
+    signer: String,
+    signature: String,
+}
+
+fn banlist_payload(list: &BanList) -> Vec<u8> {
+    format!(
+        "DB-BANLIST/1\n{}\n{}\n{}\n{}",
+        list.banned.join(","),
+        list.issued_at,
+        list.expires_at,
+        list.signer
+    )
+    .into_bytes()
+}
+
+fn sign_banlist(mut list: BanList, secret: &str) -> Result<BanList> {
+    let secret = decode_hash(secret, "secret")?;
+    list.signature = hex::encode(
+        SigningKey::from_bytes(&secret)
+            .sign(&banlist_payload(&list))
+            .to_bytes(),
+    );
+    Ok(list)
+}
+
+fn validate_banlist(list: &BanList, now: u64) -> Result<()> {
+    if list.version != "db-banlist/1" || list.expires_at <= now || list.banned.len() > 10_000 {
+        bail!("lista de banidos inválida ou expirada");
+    }
+    for node_id in &list.banned {
+        decode_hash(node_id, "node_id")?;
+    }
+    let signer = decode_hash(&list.signer, "signer")?;
+    let signature = Signature::from_slice(&hex::decode(&list.signature)?)
+        .map_err(|_| anyhow::anyhow!("assinatura da lista de banidos inválida"))?;
+    VerifyingKey::from_bytes(&signer)?
+        .verify(&banlist_payload(list), &signature)
+        .map_err(|_| anyhow::anyhow!("assinatura da lista de banidos não confere"))?;
+    Ok(())
+}
+
+fn load_banlist_node_ids() -> std::collections::HashSet<String> {
+    for path in ["data/banlist.json", "banlist.json"] {
+        if let Ok(list) = fs::read(path).and_then(|bytes| {
+            serde_json::from_slice::<BanList>(&bytes).map_err(std::io::Error::other)
+        }) {
+            if validate_banlist(&list, now_secs()).is_ok() {
+                return list.banned.into_iter().collect();
+            }
+        }
+    }
+    std::collections::HashSet::new()
+}
+
+fn make_rendezvous_announcement(
+    identity: &NodeIdentity,
+    candidates: Vec<String>,
+    contents: Vec<String>,
+) -> Result<RendezvousAnnouncement> {
+    make_rendezvous_announcement_full(identity, candidates, contents, String::new(), String::new())
+}
+
+fn make_rendezvous_announcement_full(
+    identity: &NodeIdentity,
+    candidates: Vec<String>,
+    contents: Vec<String>,
+    rendezvous_address: String,
+    region: String,
+) -> Result<RendezvousAnnouncement> {
+    let now = now_secs();
+    sign_rendezvous_announcement(
+        RendezvousAnnouncement {
+            version: "db-rendezvous/1".into(),
+            node_id: identity.node_id.clone(),
+            public_key: identity.public_key.clone(),
+            candidates: candidates
+                .into_iter()
+                .take(RENDEZVOUS_MAX_CANDIDATES)
+                .collect(),
+            contents: contents.into_iter().take(RENDEZVOUS_MAX_CONTENTS).collect(),
+            rendezvous_address,
+            region,
+            issued_at: now,
+            expires_at: now + RENDEZVOUS_MAX_TTL_SECS,
+            nonce: String::new(),
+            signature: String::new(),
+        },
+        &identity.secret,
+    )
+    .and_then(|mut announcement| {
+        // Minera o nonce até a prova de trabalho fechar (~4 mil tentativas).
+        let mut counter = 0_u64;
+        loop {
+            let mut random = [0u8; 8];
+            rand::thread_rng().fill_bytes(&mut random);
+            announcement.nonce = format!("{}{counter}", hex::encode(random));
+            if rendezvous_pow_ok(&announcement) {
+                break;
+            }
+            counter += 1;
+        }
+        sign_rendezvous_announcement(announcement, &identity.secret)
+    })
 }
 
 fn hash(bytes: &[u8]) -> [u8; 32] {
@@ -7682,6 +8970,125 @@ fn serve_connection(
                     ),
                 }
             }
+            ("GET", "/local/v1/rendezvous") => {
+                let mut online_servers = 0_usize;
+                let mut online_peers = 0_usize;
+                let servers: Vec<serde_json::Value> = control
+                    .rendezvous_servers_list()
+                    .iter()
+                    .map(|server| {
+                        let (online, known, latency) = match measure_rendezvous_latency(server) {
+                            Some((latency, known)) => (true, known, Some(latency)),
+                            None => (false, 0, None),
+                        };
+                        if online {
+                            online_servers += 1;
+                            online_peers = online_peers.max(known);
+                        }
+                        serde_json::json!({"address": server, "online": online, "known_peers": known, "latency_ms": latency})
+                    })
+                    .collect();
+                let consent = control.rendezvous_consent();
+                let super_peer = serde_json::json!({
+                    "consent": consent,
+                    "serving": control.super_peer_serving.load(Ordering::Relaxed),
+                    "ask": should_ask_rendezvous_consent(consent, online_servers, online_peers),
+                    "desired_servers": desired_rendezvous_servers(online_peers),
+                    "online_servers": online_servers,
+                    "online_peers": online_peers,
+                    "served_requests": control.super_peer_served.load(Ordering::Relaxed),
+                    "notice": control.super_peer_notice.lock().map(|n| n.clone()).unwrap_or_default(),
+                });
+                local_json(
+                    &mut stream,
+                    serde_json::json!({"servers": servers, "super_peer": super_peer}),
+                    origin,
+                )
+            }
+            ("POST", "/local/v1/rendezvous") => {
+                let length = content_length.unwrap_or(0) as usize;
+                let body = read_exact_body(&mut stream, &initial_body, length, 16 * 1024)?;
+                #[derive(Deserialize)]
+                struct RendezvousEdit {
+                    action: String,
+                    #[serde(default)]
+                    address: String,
+                    #[serde(default)]
+                    accept: bool,
+                }
+                match serde_json::from_slice::<RendezvousEdit>(&body) {
+                    Ok(edit) => {
+                        let mut servers = control.rendezvous_servers_list();
+                        match edit.action.as_str() {
+                            "consent" => {
+                                return match control.set_rendezvous_consent(edit.accept) {
+                                    Ok(()) => local_json(
+                                        &mut stream,
+                                        serde_json::json!({"ok": true, "consent": edit.accept, "serving": control.super_peer_serving.load(Ordering::Relaxed)}),
+                                        origin,
+                                    ),
+                                    Err(error) => local_error(
+                                        &mut stream,
+                                        "400 Bad Request",
+                                        &error.to_string(),
+                                        origin,
+                                    ),
+                                };
+                            }
+                            "step-down" => {
+                                control.step_down_super_peer(
+                                    "Você saiu do papel de servidor. A rede continua pelos outros computadores.",
+                                );
+                                return local_json(
+                                    &mut stream,
+                                    serde_json::json!({"ok": true, "serving": false}),
+                                    origin,
+                                );
+                            }
+                            "add" => servers.push(edit.address.clone()),
+                            "remove" => servers.retain(|server| server != &edit.address),
+                            "test" => {
+                                return match rendezvous_ping(&edit.address) {
+                                    Ok(response) => local_json(
+                                        &mut stream,
+                                        serde_json::json!({"ok": true, "online": true, "known_peers": response.known_peers}),
+                                        origin,
+                                    ),
+                                    Err(error) => local_json(
+                                        &mut stream,
+                                        serde_json::json!({"ok": true, "online": false, "error": error.to_string()}),
+                                        origin,
+                                    ),
+                                };
+                            }
+                            _ => {
+                                return local_error(
+                                    &mut stream,
+                                    "400 Bad Request",
+                                    "ação desconhecida",
+                                    origin,
+                                )
+                            }
+                        }
+                        match control.set_rendezvous_servers(servers) {
+                            Ok(servers) => local_json(
+                                &mut stream,
+                                serde_json::json!({"ok": true, "servers": servers}),
+                                origin,
+                            ),
+                            Err(error) => local_error(
+                                &mut stream,
+                                "400 Bad Request",
+                                &error.to_string(),
+                                origin,
+                            ),
+                        }
+                    }
+                    Err(_) => {
+                        local_error(&mut stream, "400 Bad Request", "pedido inválido", origin)
+                    }
+                }
+            }
             ("GET", "/local/v1/admin") => match control.admin_view(secret) {
                 Ok(view) => local_json(&mut stream, view, origin),
                 Err(error) => local_error(
@@ -7839,6 +9246,7 @@ fn serve_connection(
         "/api/v1/storage-proof" => Some("/storage-proof"),
         "/api/v1/metrics" => Some("/metrics"),
         "/api/v1/diagnostics" => Some("/diagnostics"),
+        "/api/v1/banlist" => Some("/banlist"),
         _ => None,
     };
     let route_path = api_path.unwrap_or(path);
@@ -7851,6 +9259,22 @@ fn serve_connection(
             node_id: node_id.to_string(),
             public_key: public_key.to_string(),
         })?
+    } else if route_path == "/banlist" {
+        // Lista de banidos assinada pela governança, pra propagar entre
+        // nós. Sem lista válida neste PC, responde lista vazia assinada
+        // pela resposta (nunca inventa banimento).
+        let mut body = br#"{"version":"db-banlist/1","banned":[]}"#.to_vec();
+        for path in ["data/banlist.json", "banlist.json"] {
+            if let Ok(bytes) = fs::read(path) {
+                if let Ok(list) = serde_json::from_slice::<BanList>(&bytes) {
+                    if validate_banlist(&list, now_secs()).is_ok() {
+                        body = bytes;
+                        break;
+                    }
+                }
+            }
+        }
+        body
     } else if route_path == "/catalog" {
         serde_json::to_vec(&CatalogResponse {
             scope: "connected-node".to_string(),
@@ -8131,6 +9555,122 @@ fn serve(
             }
         }
     });
+    // Registro nos servidores de encontro (todos ao mesmo tempo, reserva):
+    // anúncio assinado renovado a cada minuto; pausado não anuncia.
+    // Se o usuário já aceitou ser servidor (super peer), liga o papel;
+    // nunca liga sem consentimento.
+    control.serve_port.store(
+        parse_peer(bind)
+            .map(|(_, port)| port as u64)
+            .unwrap_or(7000),
+        Ordering::Relaxed,
+    );
+    if control.rendezvous_consent() == Some(true) {
+        let _ = control.start_super_peer();
+    }
+    {
+        let control = Arc::clone(&control);
+        let identity = identity.clone();
+        let bind = bind.to_string();
+        thread::spawn(move || {
+            let mut credited_served = 0_u64;
+            loop {
+                if control.paused.load(Ordering::Relaxed) {
+                    // Pausa do "Meu PC" vale também pro papel de servidor.
+                    control.step_down_super_peer(
+                        "Compartilhamento pausado: seu computador saiu do papel de servidor por enquanto.",
+                    );
+                } else {
+                    if control.rendezvous_consent() == Some(true)
+                        && !control.super_peer_serving.load(Ordering::Relaxed)
+                    {
+                        let _ = control.start_super_peer();
+                    }
+                    let port = parse_peer(&bind).map(|(_, port)| port).unwrap_or(7000);
+                    let host = bind
+                        .rsplit_once(':')
+                        .map(|(host, _)| host.to_string())
+                        .unwrap_or_else(|| "127.0.0.1".into());
+                    let mut candidates = Vec::new();
+                    if !bind.starts_with("0.0.0.0:") {
+                        candidates.push(bind.clone());
+                    }
+                    candidates.push(format!("127.0.0.1:{port}"));
+                    let rendezvous_address = if control.super_peer_serving.load(Ordering::Relaxed) {
+                        let host = if host == "0.0.0.0" {
+                            "127.0.0.1".to_string()
+                        } else {
+                            host.clone()
+                        };
+                        format!("{host}:{}", control.super_peer_port())
+                    } else {
+                        String::new()
+                    };
+                    let contents: Vec<String> = control
+                        .catalog_items()
+                        .iter()
+                        .map(|item| item.content_hash.clone())
+                        .collect();
+                    if let Ok(announcement) = make_rendezvous_announcement_full(
+                        &identity,
+                        candidates,
+                        contents,
+                        rendezvous_address,
+                        control.rendezvous_region.clone(),
+                    ) {
+                        let _ = rendezvous_announce_all_from(
+                            &control.rendezvous_servers_list(),
+                            &announcement,
+                            Some(port),
+                        );
+                    }
+                    // PC apresenta PC: super peers descobertos entram na
+                    // lista (bootstrap continua como reserva inicial).
+                    let discovered =
+                        rendezvous_discover_super_peers(&control.rendezvous_servers_list());
+                    if !discovered.is_empty() {
+                        let mut servers = control.rendezvous_servers_list();
+                        for address in discovered {
+                            if !servers.contains(&address) && servers.len() < 16 {
+                                servers.push(address);
+                            }
+                        }
+                        let _ = control.set_rendezvous_servers(servers);
+                    }
+                    // Crédito por apresentar computadores sendo servidor.
+                    let served = control.super_peer_served.load(Ordering::Relaxed);
+                    if served > credited_served {
+                        control.earn_rendezvous_credits(served, &identity.secret);
+                        credited_served = served;
+                    }
+                    // Gente demais servindo: sai graciosamente (mas só se
+                    // houver reserva de sobra; consentimento continua).
+                    let servers = control.rendezvous_servers_list();
+                    let mut online_servers = 0_usize;
+                    let mut online_peers = 0_usize;
+                    for server in &servers {
+                        if let Some((_, known)) = measure_rendezvous_latency(server) {
+                            online_servers += 1;
+                            online_peers = online_peers.max(known);
+                        }
+                    }
+                    if control.super_peer_serving.load(Ordering::Relaxed)
+                        && should_step_down_rendezvous(online_servers, online_peers)
+                    {
+                        control.step_down_super_peer(
+                            "A rede já tem servidores de sobra, então seu computador saiu do papel por enquanto. Obrigado por ajudar!",
+                        );
+                        // Não religa sozinho neste ciclo: consentimento
+                        // continua, mas só volta se a rede precisar.
+                        if let Ok(mut consent) = control.rendezvous_consent.lock() {
+                            *consent = None;
+                        }
+                    }
+                }
+                thread::sleep(std::time::Duration::from_secs(60));
+            }
+        });
+    }
     eprintln!(
         "INFO server_started bind={bind} chunks={} content_hash={} discovery=udp",
         manifest.chunks, manifest.content_hash
@@ -8728,6 +10268,16 @@ fn p2p_remote_status(peer: &KnownPeer) -> Result<PackageStatus> {
 fn download(peer: &str, output: &Path) -> Result<()> {
     let p2p_candidates = if peer == "discover" {
         discover_peers().unwrap_or_else(|_| load_peer_catalog())
+    } else if peer == "rendezvous" {
+        // Apresentação pela internet: pergunta a todos os servidores de
+        // encontro da lista (caiu um, o próximo responde) e tenta furar
+        // o NAT antes de conectar direto no outro computador.
+        let servers = configured_rendezvous_servers();
+        let found = rendezvous_query_all(&servers, None, "");
+        for candidate in &found {
+            udp_punch(&candidate.address);
+        }
+        found
     } else {
         peer.split(',')
             .map(str::trim)
@@ -8749,7 +10299,7 @@ fn download(peer: &str, output: &Path) -> Result<()> {
             return Ok(());
         }
     }
-    let discovered = if peer == "discover" {
+    let discovered = if peer == "discover" || peer == "rendezvous" {
         let found = p2p_candidates;
         if found.is_empty() {
             bail!("nenhum peer encontrado na rede ou no catálogo local");
@@ -9803,6 +11353,24 @@ fn main() -> Result<()> {
         } => council_apply(&governance, &proposal, &identity, &output)?,
         Command::IdentityBackup { input, output } => backup_identity(&input, &output)?,
         Command::IdentityRestore { backup, output } => restore_identity(&backup, &output)?,
+        Command::Rendezvous { bind } => run_rendezvous_server(&bind)?,
+        Command::RendezvousPeers {
+            servers,
+            content_hash,
+        } => {
+            let servers = if servers.is_empty() {
+                configured_rendezvous_servers()
+            } else {
+                servers
+            };
+            let peers = rendezvous_query_all(&servers, content_hash.as_deref(), "");
+            if peers.is_empty() {
+                println!("nenhum computador encontrado pelos servidores de encontro");
+            }
+            for peer in peers {
+                println!("{} node_id={}", peer.address, peer.node_id);
+            }
+        }
         Command::Download { peer, output } => download(&peer, &output)?,
         Command::Replicate { peer, output } => replicate(&peer, &output)?,
         Command::Verify { package } => verify_package(&package)?,
@@ -9931,6 +11499,431 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rendezvous_test_identity(byte: u8) -> NodeIdentity {
+        let signing_key = SigningKey::from_bytes(&[byte; 32]);
+        NodeIdentity {
+            node_id: hex_hash(hash(&signing_key.verifying_key().to_bytes())),
+            secret: hex::encode([byte; 32]),
+            public_key: hex::encode(signing_key.verifying_key().to_bytes()),
+        }
+    }
+
+    #[test]
+    fn rendezvous_announce_query_expiry_and_forgery() {
+        let identity = rendezvous_test_identity(0x11);
+        let content = hex_hash(hash(b"arquivo"));
+        let announcement = make_rendezvous_announcement(
+            &identity,
+            vec!["203.0.113.7:7000".into()],
+            vec![content.clone()],
+        )
+        .unwrap();
+        let now = now_secs();
+        validate_rendezvous_announcement(&announcement, now).unwrap();
+
+        let mut state = RendezvousState::new();
+        let source: std::net::SocketAddr = "198.51.100.9:7000".parse().unwrap();
+        let response = state.handle(
+            &RendezvousRequest {
+                kind: "announce".into(),
+                announcement: Some(announcement.clone()),
+                content_hash: None,
+            },
+            source,
+            now,
+        );
+        assert_eq!(response.kind, "ok");
+        let response = state.handle(
+            &RendezvousRequest {
+                kind: "query".into(),
+                announcement: None,
+                content_hash: Some(content.clone()),
+            },
+            source,
+            now,
+        );
+        assert_eq!(response.peers.len(), 1);
+        assert_eq!(response.peers[0].observed, "198.51.100.9:7000");
+        // Conteúdo que ninguém tem: lista vazia, sem inventar peer.
+        let response = state.handle(
+            &RendezvousRequest {
+                kind: "query".into(),
+                announcement: None,
+                content_hash: Some(hex_hash(hash(b"outro"))),
+            },
+            source,
+            now,
+        );
+        assert!(response.peers.is_empty());
+
+        // Anúncio adulterado (candidato trocado sem reassinar) é recusado.
+        let mut forged = announcement.clone();
+        forged.candidates = vec!["203.0.113.99:7000".into()];
+        assert!(validate_rendezvous_announcement(&forged, now).is_err());
+        let response = state.handle(
+            &RendezvousRequest {
+                kind: "announce".into(),
+                announcement: Some(forged),
+                content_hash: None,
+            },
+            source,
+            now,
+        );
+        assert_eq!(response.kind, "error");
+
+        // Expirado sai da lista sozinho.
+        let later = announcement.expires_at + 1;
+        assert!(validate_rendezvous_announcement(&announcement, later).is_err());
+        let response = state.handle(
+            &RendezvousRequest {
+                kind: "query".into(),
+                announcement: None,
+                content_hash: None,
+            },
+            source,
+            later,
+        );
+        assert!(response.peers.is_empty());
+    }
+
+    #[test]
+    fn rendezvous_failover_between_servers() {
+        // Dois servidores de encontro de verdade (UDP local); o primeiro
+        // "cai" (endereço morto) e o segundo assume registro e consulta.
+        let identity = rendezvous_test_identity(0x22);
+        let content = hex_hash(hash(b"jogo"));
+        let announcement = make_rendezvous_announcement(
+            &identity,
+            vec!["127.0.0.1:17000".into()],
+            vec![content.clone()],
+        )
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server_addr = listener.local_addr().unwrap().to_string();
+        thread::spawn(move || {
+            let state = Arc::new(Mutex::new(RendezvousState::new()));
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let state = Arc::clone(&state);
+                thread::spawn(move || {
+                    let source = stream.peer_addr().unwrap();
+                    let mut raw = Vec::new();
+                    let mut buffer = [0u8; 4096];
+                    loop {
+                        match stream.read(&mut buffer) {
+                            Ok(0) => break,
+                            Ok(read) => {
+                                raw.extend_from_slice(&buffer[..read]);
+                                if raw.contains(&b'\n') {
+                                    break;
+                                }
+                            }
+                            Err(_) => return,
+                        }
+                    }
+                    if let Ok(request) = serde_json::from_slice::<RendezvousRequest>(&raw) {
+                        let response = state.lock().unwrap().handle(&request, source, now_secs());
+                        if let Ok(mut bytes) = serde_json::to_vec(&response) {
+                            bytes.push(b'\n');
+                            let _ = stream.write_all(&bytes);
+                        }
+                    }
+                });
+            }
+        });
+
+        let servers = vec!["127.0.0.1:9".to_string(), server_addr];
+        let results = rendezvous_announce_all(&servers, &announcement);
+        assert!(results[0].1.is_err(), "servidor caído deve falhar");
+        assert!(
+            results[1].1.is_ok(),
+            "reserva deve aceitar o anúncio: {:?}",
+            results[1].1
+        );
+
+        let peers = rendezvous_query_all(&servers, Some(&content), "outro-no");
+        assert!(
+            peers.iter().any(|peer| peer.node_id == identity.node_id),
+            "consulta deve achar o nó pelo servidor reserva"
+        );
+        // O próprio nó não entra na própria lista de candidatos.
+        let peers = rendezvous_query_all(&servers, Some(&content), &identity.node_id);
+        assert!(peers.is_empty());
+    }
+
+    #[test]
+    fn rendezvous_election_by_latency_region_and_need() {
+        assert_eq!(desired_rendezvous_servers(0), 2);
+        assert_eq!(desired_rendezvous_servers(50), 3);
+        assert_eq!(desired_rendezvous_servers(5000), 8);
+        // Pergunta só sem resposta e com rede precisando.
+        assert!(should_ask_rendezvous_consent(None, 0, 5));
+        assert!(!should_ask_rendezvous_consent(Some(false), 0, 5));
+        assert!(!should_ask_rendezvous_consent(None, 2, 5));
+        // Derruba só com o dobro do necessário.
+        assert!(!should_step_down_rendezvous(4, 5));
+        assert!(should_step_down_rendezvous(5, 5));
+
+        let candidate =
+            |address: &str, latency: u64, region: &str, bootstrap: bool| RendezvousCandidate {
+                address: address.into(),
+                latency_ms: Some(latency),
+                region: region.into(),
+                known_peers: 10,
+                bootstrap,
+            };
+        let chosen = choose_rendezvous_servers(
+            vec![
+                candidate("fixo:7002", 5, "BR-SUL", true),
+                candidate("pc-a:7002", 20, "BR-SUL", false),
+                candidate("pc-b:7002", 25, "BR-SUL", false),
+                candidate("pc-c:7002", 40, "BR-NORTE", false),
+            ],
+            2,
+        );
+        // Cobertura de região vence latência pura; bootstrap é reserva.
+        let addresses: Vec<&str> = chosen.iter().map(|c| c.address.as_str()).collect();
+        assert_eq!(addresses, vec!["pc-a:7002", "pc-c:7002"]);
+        // Sem super peer, bootstrap assume.
+        let chosen = choose_rendezvous_servers(vec![candidate("fixo:7002", 5, "", true)], 2);
+        assert_eq!(chosen.len(), 1);
+        assert!(chosen[0].bootstrap);
+    }
+
+    #[test]
+    fn super_peer_consent_credit_and_graceful_step_down() {
+        let root = std::env::temp_dir().join(format!(
+            "db-super-peer-test-{}",
+            REQUEST_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let package = root.join("data").join("package");
+        fs::create_dir_all(&package).unwrap();
+        let manifest = Manifest {
+            name: "x.txt".into(),
+            kind: String::new(),
+            size: 1,
+            chunk_size: CHUNK_SIZE,
+            chunks: 1,
+            content_hash: hex_hash(hash(b"x")),
+            chunk_hashes: vec![hex_hash(hash(b"x"))],
+            merkle_root: hex_hash(hash(b"x")),
+        };
+        let identity = rendezvous_test_identity(0x33);
+        let control = LocalControl::new(
+            &package,
+            manifest.clone(),
+            availability_from_manifest(&manifest),
+            None,
+            &identity.node_id,
+            &identity.public_key,
+        );
+        // Porta livre de verdade pra não colidir com outros testes.
+        let free = TcpListener::bind("127.0.0.1:0").unwrap();
+        let serve_port = free.local_addr().unwrap().port().saturating_sub(2);
+        drop(free);
+        control
+            .serve_port
+            .store(serve_port as u64, Ordering::Relaxed);
+
+        // Sem consentimento, não serve.
+        assert!(!control.super_peer_serving.load(Ordering::Relaxed));
+        control.set_rendezvous_consent(true).unwrap();
+        assert!(control.super_peer_serving.load(Ordering::Relaxed));
+        assert_eq!(control.rendezvous_consent(), Some(true));
+        // O servidor deste PC responde apresentação de verdade.
+        let address = format!("127.0.0.1:{}", control.super_peer_port());
+        let mut online = false;
+        for _ in 0..50 {
+            if rendezvous_ping(&address).is_ok() {
+                online = true;
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(online, "super peer deveria responder ping");
+
+        // Crédito por apresentar: 25 apresentações = 2 créditos, sem duplicar.
+        control.earn_rendezvous_credits(25, &identity.secret);
+        assert_eq!(control.credit_balance(), 2);
+        control.earn_rendezvous_credits(25, &identity.secret);
+        assert_eq!(control.credit_balance(), 2);
+
+        // Derrubada graciosa: para de servir e avisa.
+        control.step_down_super_peer("teste de saída");
+        assert!(!control.super_peer_serving.load(Ordering::Relaxed));
+        assert_eq!(
+            control.super_peer_notice.lock().unwrap().as_str(),
+            "teste de saída"
+        );
+        // Recusar consentimento também desliga e persiste.
+        control.set_rendezvous_consent(false).unwrap();
+        assert_eq!(control.rendezvous_consent(), Some(false));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn firebase_board_ignores_forged_expired_foreign_and_banned() {
+        let good = rendezvous_test_identity(0x44);
+        let content = hex_hash(hash(b"jogo"));
+        let announcement = make_rendezvous_announcement(
+            &good,
+            vec!["203.0.113.7:7000".into()],
+            vec![content.clone()],
+        )
+        .unwrap();
+        let mut forged = announcement.clone();
+        forged.candidates = vec!["203.0.113.99:7000".into()];
+        let mut expired = announcement.clone();
+        expired.issued_at -= 3600;
+        expired.expires_at -= 3600;
+        expired = sign_rendezvous_announcement(expired, &good.secret).unwrap();
+        let other = rendezvous_test_identity(0x55);
+        let foreign = make_rendezvous_announcement(
+            &other,
+            vec!["203.0.113.8:7000".into()],
+            vec![content.clone()],
+        )
+        .unwrap();
+
+        // Quadro como o RTDB devolve: mapa node_id -> anúncio.
+        let board = serde_json::json!({
+            good.node_id.clone(): announcement,
+            // Caminho alheio: anúncio válido no caminho de outro node_id.
+            hex_hash(hash(b"alheio")): foreign,
+        });
+        let peers = parse_firebase_board(&board.to_string(), Some(&content), "eu");
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].address, "203.0.113.7:7000");
+
+        // Forjado e expirado são ignorados (flood de inválidos não entra).
+        let board = serde_json::json!({
+            good.node_id.clone(): forged,
+        });
+        assert!(parse_firebase_board(&board.to_string(), None, "eu").is_empty());
+        let board = serde_json::json!({
+            good.node_id.clone(): expired,
+        });
+        assert!(parse_firebase_board(&board.to_string(), None, "eu").is_empty());
+
+        // Banido assinado pela governança é ignorado; lista forjada não vale.
+        let admin = rendezvous_test_identity(0x66);
+        let list = sign_banlist(
+            BanList {
+                version: "db-banlist/1".into(),
+                banned: vec![good.node_id.clone()],
+                issued_at: now_secs(),
+                expires_at: now_secs() + 3600,
+                signer: admin.public_key.clone(),
+                signature: String::new(),
+            },
+            &admin.secret,
+        )
+        .unwrap();
+        validate_banlist(&list, now_secs()).unwrap();
+        let mut tampered = list.clone();
+        tampered.banned.push(other.node_id.clone());
+        assert!(validate_banlist(&tampered, now_secs()).is_err());
+    }
+
+    #[test]
+    fn firebase_mock_roundtrip_and_abuse_quarantine() {
+        // Mock local do RTDB: PUT/GET em /rendezvous/<id>.json e /rendezvous.json
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let store: Arc<Mutex<std::collections::HashMap<String, serde_json::Value>>> =
+            Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let store_thread = Arc::clone(&store);
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let store = Arc::clone(&store_thread);
+                thread::spawn(move || {
+                    let mut raw = Vec::new();
+                    let mut buffer = [0u8; 4096];
+                    let header_end = loop {
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                        match stream.read(&mut buffer) {
+                            Ok(0) | Err(_) => return,
+                            Ok(read) => raw.extend_from_slice(&buffer[..read]),
+                        }
+                    };
+                    let header = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+                    let length: usize = header
+                        .lines()
+                        .find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .and_then(|v| v.trim().parse().ok())
+                        })
+                        .unwrap_or(0);
+                    while raw.len() < header_end + length {
+                        match stream.read(&mut buffer) {
+                            Ok(0) | Err(_) => break,
+                            Ok(read) => raw.extend_from_slice(&buffer[..read]),
+                        }
+                    }
+                    let body = &raw[header_end..];
+                    let first = header.lines().next().unwrap_or("");
+                    let mut parts = first.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("");
+                    let response_body = if method == "PUT" {
+                        let node_id = path
+                            .trim_start_matches("/rendezvous/")
+                            .trim_end_matches(".json")
+                            .to_string();
+                        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) {
+                            store.lock().unwrap().insert(node_id, value);
+                        }
+                        "null".to_string()
+                    } else if path.starts_with("/rendezvous.json") {
+                        serde_json::to_string(&*store.lock().unwrap()).unwrap()
+                    } else {
+                        "null".to_string()
+                    };
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        response_body.len(),
+                        response_body
+                    );
+                });
+            }
+        });
+
+        let identity = rendezvous_test_identity(0x77);
+        let content = hex_hash(hash(b"filme"));
+        let announcement = make_rendezvous_announcement(
+            &identity,
+            vec!["203.0.113.10:7000".into()],
+            vec![content.clone()],
+        )
+        .unwrap();
+        firebase_announce(&base, &announcement).unwrap();
+        let peers = firebase_query(&base, Some(&content), "eu").unwrap();
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].node_id, identity.node_id);
+        assert!(firebase_ping(&base).is_ok());
+
+        // Flood de anúncio forjado do mesmo nó: quarentena local ignora.
+        let abusive = rendezvous_test_identity(0x78);
+        for _ in 0..3 {
+            note_abusive_node(&abusive.node_id);
+        }
+        assert!(node_is_quarantined(&abusive.node_id, now_secs()));
+        let announcement = make_rendezvous_announcement(
+            &abusive,
+            vec!["203.0.113.11:7000".into()],
+            vec![content.clone()],
+        )
+        .unwrap();
+        let board = serde_json::json!({ abusive.node_id.clone(): announcement });
+        assert!(parse_firebase_board(&board.to_string(), None, "eu").is_empty());
+    }
 
     #[test]
     fn p2p_frame_round_trip_preserves_payload() {
