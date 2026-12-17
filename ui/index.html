@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' blob: data: http://127.0.0.1:* http://localhost:*; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self' http://127.0.0.1:* http://localhost:*; object-src 'none'; base-uri 'none'">
 <title>DB Universal — sua biblioteca</title>
 <style>
 :root{--bg:#0b0f17;--panel:#141b29;--panel2:#1a2438;--line:#26334d;--text:#f2f6ff;--muted:#9fb0c9;--accent:#35d0a5;--accent2:#4f8cff;--warn:#ffc46b;--bad:#ff8296;--radius:18px}
@@ -27,8 +28,15 @@ main{max-width:1240px;margin:auto;padding:24px 20px 70px}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(255px,1fr));gap:18px}
 .card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);overflow:hidden;display:flex;flex-direction:column;transition:transform .18s,border-color .18s}.card:hover{transform:translateY(-3px);border-color:#3b587f}
 .cover{height:150px;position:relative;display:flex;align-items:flex-end;padding:16px;overflow:hidden}.cover:before{content:"";position:absolute;width:220px;height:220px;border-radius:50%;background:#ffffff22;right:-70px;top:-90px}.cover:after{content:"";position:absolute;width:130px;height:130px;border-radius:50%;background:#00000022;left:-45px;bottom:-75px}
+.cover img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
 .cover .kind{position:relative;z-index:1;background:#00000055;backdrop-filter:blur(5px);padding:6px 10px;border-radius:999px;font-size:12px;font-weight:900;letter-spacing:.05em;text-transform:uppercase}.cover .big{position:absolute;right:18px;bottom:8px;font-size:64px;z-index:1;filter:drop-shadow(0 10px 18px #0008)}
 .card-body{padding:17px;display:flex;flex-direction:column;gap:9px;flex:1}.card h3{margin:0;font-size:19px;line-height:1.25;overflow-wrap:anywhere}.meta{color:var(--muted);font-size:14px}.ready{color:var(--accent);font-weight:800}.missing{color:var(--warn);font-weight:800}.card .grow{flex:1}.card button{width:100%;padding:13px}
+.desc{color:var(--muted);font-size:14px;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+.cover-panel{display:grid;grid-template-columns:220px 1fr;gap:18px;text-align:left;margin-top:18px;background:#0d1422;border:1px solid var(--line);border-radius:16px;padding:16px}
+.cover-preview{height:130px;border-radius:12px;background:linear-gradient(135deg,#173756,#2563eb);display:grid;place-items:center;color:var(--muted);overflow:hidden;font-weight:700;text-align:center;padding:10px}
+.cover-preview img{width:100%;height:100%;object-fit:cover}
+.cover-panel textarea{width:100%;background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:12px;padding:11px 14px;font:inherit;margin-top:10px}
+@media(max-width:640px){.cover-panel{grid-template-columns:1fr}}
 .stars{color:#ffc46b;font-size:17px;letter-spacing:2px}.stars .off{color:#47597a}
 .rate{display:flex;align-items:center;gap:2px}.rate span{color:var(--muted);font-size:13px;margin-right:6px}
 .rate button{width:auto;padding:2px 4px;background:none;border:0;font-size:21px;color:#47597a;line-height:1}
@@ -136,6 +144,17 @@ footer{text-align:center;color:var(--muted);padding:28px;border-top:1px solid #f
       <input id="folderInput" type="file" webkitdirectory hidden>
       <button class="primary" id="chooseFile" type="button">Escolher arquivo</button>
       <button id="chooseFolder" type="button">📁 Escolher pasta</button>
+      <div class="cover-panel">
+        <div class="cover-preview" id="coverPreview">Sem capa<br><small>fundo colorido da loja</small></div>
+        <div>
+          <b>🖼️ Capa e descrição (opcional)</b>
+          <p style="margin:6px 0">Escolha uma imagem JPG, PNG ou WebP pra aparecer no cartão da loja, igual Steam/Epic. A gente reduz pra ~800px aqui no navegador. Vale pro próximo arquivo/pasta que você adicionar; sem capa, fica o fundo colorido.</p>
+          <input id="coverInput" type="file" accept="image/jpeg,image/png,image/webp" hidden>
+          <button id="chooseCover" type="button">Escolher capa</button>
+          <button id="clearCover" class="ghost" type="button" hidden>Remover capa</button>
+          <textarea id="itemDescription" rows="2" maxlength="500" placeholder="Descrição curta (opcional) — ex.: jogo de corrida pra jogar com amigos" aria-label="Descrição curta do item"></textarea>
+        </div>
+      </div>
       <div class="progress" id="uploadProgress" style="max-width:520px;margin:18px auto 0;text-align:left">
         <small id="uploadLabel">Enviando…</small><div class="track"><div class="fill" id="uploadFill"></div></div>
         <div style="display:flex;gap:8px;margin-top:10px"><button id="uploadPause" type="button">Pausar envio</button><button id="uploadCancel" class="ghost" type="button">Cancelar</button></div>
@@ -235,6 +254,24 @@ footer{text-align:center;color:var(--muted);padding:28px;border-top:1px solid #f
     </div>
   </div>
 </div>
+<div class="modal" id="editMetaModal" role="dialog" aria-modal="true" aria-labelledby="editMetaTitle">
+  <div class="dialog">
+    <div class="icon" aria-hidden="true">🖼️</div>
+    <h2 id="editMetaTitle">Editar capa e descrição</h2>
+    <p id="editMetaName"></p>
+    <div class="cover-preview" id="editCoverPreview" style="height:170px;margin-bottom:14px">Sem capa</div>
+    <input id="editCoverInput" type="file" accept="image/jpeg,image/png,image/webp" hidden>
+    <div style="display:flex;gap:8px;flex-wrap:wrap">
+      <button id="editChooseCover" type="button">Escolher nova capa</button>
+      <button id="editRemoveCover" class="ghost" type="button">Remover capa</button>
+    </div>
+    <textarea id="editDescription" rows="3" maxlength="500" placeholder="Descrição curta (opcional)" aria-label="Descrição curta" style="width:100%;background:#0d1422;color:var(--text);border:1px solid var(--line);border-radius:12px;padding:11px 14px;font:inherit;margin-top:14px"></textarea>
+    <div class="dialog-actions" style="margin-top:18px">
+      <button class="ghost" id="editMetaCancel" type="button">Cancelar</button>
+      <button class="primary" id="editMetaSave" type="button">Salvar capa e descrição</button>
+    </div>
+  </div>
+</div>
 <div class="toast" id="toast" role="status"></div>
 
 <script>
@@ -281,9 +318,10 @@ function cardHtml(item,library=false){
  else if(d)action=`<button data-pause-download="${item.content_hash}">Pausar download</button>`;
  else action=`<button class="primary" data-download="${item.content_hash}">⬇ Baixar</button>`;
  return `<article class="card">
-  <div class="cover" style="background:${k.bg}"><span class="kind">${k.label}</span><span class="big" aria-hidden="true">${k.icon}</span></div>
+  <div class="cover" style="background:${k.bg}">${item.cover_url?`<img src="${esc(endpoint+item.cover_url)}" alt="Capa de ${esc(item.title)}" loading="lazy" onerror="this.remove()">`:`<span class="big" aria-hidden="true">${k.icon}</span>`}<span class="kind">${k.label}</span></div>
   <div class="card-body">
    <h3>${esc(prettyName(item.title))}</h3>
+   ${item.description?`<div class="desc">${esc(item.description)}</div>`:""}
    <div class="meta">${esc(item.title)} · ${bytes(item.size)}</div>
    <div>${starsHtml(item)} <span class="meta">${item.rating_count?item.rating_average.toFixed(1).replace(".",",")+" · "+item.rating_count+(item.rating_count===1?" avaliação":" avaliações"):"Sem avaliações ainda"}</span></div>
    <div class="meta" title="Contagem deste computador: ${item.downloads_local||0} baixado(s) nesta tela e ${item.downloads_served||0} entregue(s) por completo a outras pessoas">⬇ ${item.downloads||0} download(s) neste computador</div>
@@ -291,11 +329,11 @@ function cardHtml(item,library=false){
    <div class="${ready?"ready":"missing"}">${ready?"✓ Pronto para baixar":"⚠ Faltando pedaços ("+Math.round(item.availability_percent)+"%)"}</div>
    <div class="meta">${library?"Guardado neste computador":"Disponível na sua biblioteca"}</div>
    <div class="progress ${d?"show":""}"><small>${d?(d.done?"Download concluído ✓":(d.paused?"Pausado em ":"Baixando… ")+pct+"%"):""}</small><div class="track"><div class="fill" style="width:${d&&d.done?100:pct}%"></div></div></div>
-   <div class="grow"></div>${action}
+   <div class="grow"></div>${item.can_edit_meta?`<button data-edit-meta="${item.content_hash}" type="button">🖼️ Editar capa e descrição</button>`:""}${action}
   </div></article>`;
 }
 function draw(){
- const q=$("#search").value.trim().toLowerCase();let list=items.filter(x=>x.title.toLowerCase().includes(q));
+ const q=$("#search").value.trim().toLowerCase();let list=items.filter(x=>x.title.toLowerCase().includes(q)||(x.description||"").toLowerCase().includes(q));
  const sort=$("#sort").value;list.sort((a,b)=>sort==="size"?b.size-a.size:sort==="ready"?b.availability_percent-a.availability_percent:sort==="rating"?((b.rating_average||0)-(a.rating_average||0)||(b.rating_count||0)-(a.rating_count||0)):sort==="downloads"?(b.downloads||0)-(a.downloads||0):a.title.localeCompare(b.title,"pt-BR"));
  $("#catalog").innerHTML=list.length?list.map(x=>cardHtml(x)).join(""):`<div class="empty"><strong>${items.length?"Nada com esse nome":"Nenhum arquivo ainda"}</strong>${items.length?"Tente outra busca.":"Adicione o primeiro arquivo aqui embaixo — leva menos de um minuto."}</div>`;
  $("#library").innerHTML=items.length?items.map(x=>cardHtml(x,true)).join(""):`<div class="empty"><strong>Nada por aqui ainda</strong>Quando um arquivo estiver guardado neste PC, ele aparece aqui.</div>`;
@@ -303,6 +341,7 @@ function draw(){
  document.querySelectorAll("[data-download]").forEach(b=>b.onclick=()=>startDownload(b.dataset.download));
  document.querySelectorAll("[data-pause-download]").forEach(b=>b.onclick=()=>{const d=downloads.get(b.dataset.pauseDownload);if(d){d.paused=true;draw()}});
  document.querySelectorAll("[data-resume]").forEach(b=>b.onclick=()=>{const d=downloads.get(b.dataset.resume);if(d){d.paused=false;runDownload(b.dataset.resume)}});
+ document.querySelectorAll("[data-edit-meta]").forEach(b=>b.onclick=()=>openEditMeta(b.dataset.editMeta));
  document.querySelectorAll("[data-rate]").forEach(b=>b.onclick=async()=>{
   try{await localPost("/local/v1/rate",{content_hash:b.dataset.rate,stars:Number(b.dataset.stars)});
    toast("Nota salva: "+b.dataset.stars+" estrela(s) ★ Obrigado!");refresh();}
@@ -575,6 +614,101 @@ $("#clearLimit").onclick=async()=>{
 };
 $("#saveEndpoint").onclick=()=>{endpoint=$("#endpoint").value.trim().replace(/\/$/,"");localStorage.setItem("db-universal-endpoint",endpoint);refresh(true)};
 
+// Capa de loja: reduz/comprime no navegador pra ~800px de largura antes
+// de enviar (o núcleo confere tipo real, tamanho e assina os metadados).
+let pendingCoverBlob=null,pendingCoverUrl=null;
+async function processCoverFile(file){
+ if(!/^image\/(jpeg|png|webp)$/.test(file.type))throw new Error("a capa precisa ser JPG, PNG ou WebP");
+ const bitmap=await createImageBitmap(file).catch(()=>null);
+ if(!bitmap)throw new Error("não consegui ler esta imagem; escolha outra capa");
+ const scale=Math.min(1,800/bitmap.width);
+ const canvas=document.createElement("canvas");
+ canvas.width=Math.max(1,Math.round(bitmap.width*scale));
+ canvas.height=Math.max(1,Math.round(bitmap.height*scale));
+ canvas.getContext("2d").drawImage(bitmap,0,0,canvas.width,canvas.height);
+ const toBlob=(type,quality)=>new Promise(res=>canvas.toBlob(res,type,quality));
+ let blob=await toBlob(file.type==="image/png"?"image/png":"image/jpeg",0.85);
+ if(!blob||blob.size>2*1024*1024)blob=await toBlob("image/jpeg",0.7);
+ if(!blob||blob.size>2*1024*1024)throw new Error("a capa ficou grande demais mesmo reduzida; escolha uma imagem menor");
+ return blob;
+}
+function blobToBase64(blob){
+ return new Promise((res,rej)=>{
+  const reader=new FileReader();
+  reader.onload=()=>res(String(reader.result).split(",")[1]||"");
+  reader.onerror=rej;reader.readAsDataURL(blob);
+ });
+}
+function showCoverPreview(el,url,label){
+ el.innerHTML=url?`<img src="${esc(url)}" alt="Prévia da capa">`:esc(label||"Sem capa");
+}
+$("#chooseCover").onclick=()=>$("#coverInput").click();
+$("#coverInput").onchange=async()=>{
+ const file=$("#coverInput").files[0];$("#coverInput").value="";if(!file)return;
+ try{
+  pendingCoverBlob=await processCoverFile(file);
+  if(pendingCoverUrl)URL.revokeObjectURL(pendingCoverUrl);
+  pendingCoverUrl=URL.createObjectURL(pendingCoverBlob);
+  showCoverPreview($("#coverPreview"),pendingCoverUrl);
+  $("#clearCover").hidden=false;
+  toast("Capa pronta ✓ Ela entra junto do próximo arquivo/pasta que você adicionar.");
+ }catch(e){notice(e.message,"bad")}
+};
+$("#clearCover").onclick=()=>{
+ pendingCoverBlob=null;
+ if(pendingCoverUrl)URL.revokeObjectURL(pendingCoverUrl);
+ pendingCoverUrl=null;
+ showCoverPreview($("#coverPreview"),null,"Sem capa — fundo colorido da loja");
+ $("#clearCover").hidden=true;
+};
+async function applyPendingMeta(contentHash){
+ const description=$("#itemDescription").value.trim();
+ if(!pendingCoverBlob&&!description)return;
+ const body={content_hash:contentHash,description};
+ if(pendingCoverBlob)body.cover_base64=await blobToBase64(pendingCoverBlob);
+ await localPost("/local/v1/item-meta",body);
+ $("#clearCover").click();$("#itemDescription").value="";
+ toast("Capa e descrição publicadas na loja 🖼️");
+}
+
+// Editar capa/descrição de item já publicado (só quem publicou).
+let editingHash=null,editingCoverBlob=null,editingRemoveCover=false,editingPreviewUrl=null;
+function openEditMeta(hash){
+ const item=items.find(x=>x.content_hash===hash);if(!item)return;
+ editingHash=hash;editingCoverBlob=null;editingRemoveCover=false;
+ if(editingPreviewUrl)URL.revokeObjectURL(editingPreviewUrl);editingPreviewUrl=null;
+ $("#editMetaName").textContent=item.title;
+ $("#editDescription").value=item.description||"";
+ showCoverPreview($("#editCoverPreview"),item.cover_url?endpoint+item.cover_url:null,"Sem capa — fundo colorido da loja");
+ $("#editMetaModal").classList.add("show");
+}
+$("#editChooseCover").onclick=()=>$("#editCoverInput").click();
+$("#editCoverInput").onchange=async()=>{
+ const file=$("#editCoverInput").files[0];$("#editCoverInput").value="";if(!file)return;
+ try{
+  editingCoverBlob=await processCoverFile(file);editingRemoveCover=false;
+  if(editingPreviewUrl)URL.revokeObjectURL(editingPreviewUrl);
+  editingPreviewUrl=URL.createObjectURL(editingCoverBlob);
+  showCoverPreview($("#editCoverPreview"),editingPreviewUrl);
+ }catch(e){notice(e.message,"bad")}
+};
+$("#editRemoveCover").onclick=()=>{
+ editingCoverBlob=null;editingRemoveCover=true;
+ showCoverPreview($("#editCoverPreview"),null,"Sem capa — fundo colorido da loja");
+};
+$("#editMetaCancel").onclick=()=>$("#editMetaModal").classList.remove("show");
+$("#editMetaModal").addEventListener("click",e=>{if(e.target.id==="editMetaModal")$("#editMetaModal").classList.remove("show")});
+$("#editMetaSave").onclick=async()=>{
+ if(!editingHash)return;
+ try{
+  const body={content_hash:editingHash,description:$("#editDescription").value.trim(),remove_cover:editingRemoveCover};
+  if(editingCoverBlob)body.cover_base64=await blobToBase64(editingCoverBlob);
+  await localPost("/local/v1/item-meta",body);
+  $("#editMetaModal").classList.remove("show");
+  toast("Capa e descrição atualizadas 🖼️");refresh();
+ }catch(e){notice("Não consegui salvar: "+e.message,"bad")}
+};
+
 // Adicionar arquivo (arrastar ou escolher), um de cada vez, com progresso real.
 const drop=$("#dropZone"),input=$("#fileInput");
 $("#chooseFile").onclick=()=>input.click();
@@ -605,7 +739,7 @@ async function uploadFiles(files){
   const free=localStatus?.disk_free_bytes,limit=localStatus?.disk_limit_bytes,used=localStatus?.disk_used_bytes||0;
   if(limit&&used+file.size>limit){notice("“"+file.name+"” tem "+bytes(file.size)+" e não cabe no limite de "+bytes(limit)+" que você escolheu em “Meu PC”. Aumente o limite ou libere espaço.","bad");continue}
   if(free!=null&&file.size>free){notice("“"+file.name+"” tem "+bytes(file.size)+", mas só há "+bytes(free)+" livres neste disco. Libere espaço e tente de novo.","bad");continue}
-  try{const r=await uploadOne(file);if(r)toast("“"+file.name+"” entrou na sua biblioteca ✓")}
+  try{const r=await uploadOne(file);if(r){toast("“"+file.name+"” entrou na sua biblioteca ✓");if(r.content_hash)await applyPendingMeta(r.content_hash).catch(e=>notice("O arquivo entrou, mas a capa não: "+e.message,"bad"))}}
   catch(e){notice("Não consegui adicionar “"+file.name+"”: "+e.message,"bad")}
  }
  currentUpload=null;
@@ -695,7 +829,7 @@ async function uploadFolder(name,entries){
  };
  try{
   const r=await uploadSource({name,kind:"folder",size:total,slice});
-  if(r)toast("Pasta “"+name+"” entrou na sua biblioteca ✓");
+  if(r){toast("Pasta “"+name+"” entrou na sua biblioteca ✓");if(r.content_hash)await applyPendingMeta(r.content_hash).catch(e=>notice("A pasta entrou, mas a capa não: "+e.message,"bad"))}
  }catch(e){notice("Não consegui adicionar a pasta “"+name+"”: "+e.message,"bad")}
  currentUpload=null;$("#uploadProgress").classList.remove("show");refresh();
 }
@@ -750,6 +884,7 @@ const tutorialSteps=[
  {icon:"👋",title:"Bem-vindo ao DB Universal!",text:"Pense nele como uma loja dos seus próprios arquivos: tudo guardado, fácil de achar e de baixar de novo, sem comandos e sem palavras difíceis."},
  {icon:"🛍️",title:"Na Loja você baixa",text:"Cada cartão é um arquivo guardado. Aperte o botão verde Baixar e ele vem para o seu computador, conferido pedaço por pedaço. Dá para pausar e continuar depois."},
  {icon:"📦",title:"Adicionar é arrastar",text:"Solte um arquivo ou uma pasta inteira na área “Adicionar” ou aperte Escolher arquivo/pasta. O DB prepara, confere e coloca na sua biblioteca automaticamente, com as subpastas nos lugares."},
+ {icon:"🖼️",title:"Capa igual loja de jogos",text:"Ao adicionar um arquivo ou pasta, você pode escolher uma imagem de capa e uma descrição curta. Elas aparecem no cartão da Loja pra todo mundo — e dá pra trocar depois no botão “Editar capa e descrição”."},
  {icon:"🖥️",title:"Você manda no seu PC",text:"No topo, “Meu PC” mostra memória, espaço em disco e velocidade. Você escolhe quanto espaço o DB pode usar e pode pausar tudo com um clique."},
  {icon:"⭐",title:"Créditos: ajudar rende prioridade",text:"Quando seu computador entrega pedaços de arquivo para outras pessoas, você ganha créditos. Baixar gasta créditos; sem saldo o download vai pela fila lenta, nunca trava. Crédito não é dinheiro."},
  {icon:"🤝",title:"Como os computadores se acham",text:"Servidores de encontro só apresentam os computadores uns aos outros pela internet — não guardam seus arquivos. Seu PC usa vários ao mesmo tempo: se um cair, os outros continuam. Dá pra adicionar mais na área “Servidores de encontro”."},

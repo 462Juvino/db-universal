@@ -529,6 +529,21 @@ struct CatalogItem {
     downloads: u64,
     downloads_local: u64,
     downloads_served: u64,
+    // Capa e descrição estilo loja, vindas dos metadados assinados por
+    // quem publicou (db-item-meta/1). Sem capa, a tela mantém o fundo
+    // colorido com ícone do tipo de arquivo.
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    cover_hash: Option<String>,
+    #[serde(default)]
+    cover_media_type: Option<String>,
+    #[serde(default)]
+    cover_url: Option<String>,
+    #[serde(default)]
+    can_edit_meta: bool,
+    #[serde(default)]
+    meta_revision: u64,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
@@ -589,6 +604,10 @@ struct NodeMetricsCounters {
 }
 
 const LOCAL_SETTINGS_FILE: &str = "local-settings.json";
+const ITEM_META_FILE: &str = "item-meta.json";
+// Capa de loja: imagem pequena (a tela reduz pra ~800px antes de enviar).
+const COVER_MAX_BYTES: usize = 2 * 1024 * 1024;
+const DESCRIPTION_MAX_CHARS: usize = 500;
 const LOCAL_STATS_FILE: &str = "local-stats.json";
 const ADMIN_FILE: &str = "admin-governance.json";
 // Upload pela tela vai em partes deste tamanho: nem o navegador nem o
@@ -698,6 +717,174 @@ fn verify_rating(record: &RatingRecord) -> Result<()> {
     Ok(())
 }
 
+/// Capa + descrição de um item da loja, assinadas por quem publicou.
+/// A capa em si é conteúdo endereçado por hash (pacote próprio na
+/// biblioteca, fora da vitrine): o registro só aponta o hash, e quem
+/// recebe confere os bytes contra ele antes de mostrar.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+struct ItemMeta {
+    version: String,
+    content_hash: String,
+    publisher: String,
+    node_id: String,
+    description: String,
+    cover_hash: Option<String>,
+    cover_media_type: Option<String>,
+    cover_size: Option<u64>,
+    revision: u64,
+    updated_at: u64,
+    signature: String,
+}
+
+fn item_meta_payload(record: &ItemMeta) -> Vec<u8> {
+    let mut unsigned = record.clone();
+    unsigned.signature.clear();
+    let mut payload = b"db-item-meta/1\n".to_vec();
+    payload.extend_from_slice(&serde_json::to_vec(&unsigned).expect("metadados serializáveis"));
+    payload
+}
+
+fn sign_item_meta(record: &mut ItemMeta, secret: &str) -> Result<()> {
+    let secret_bytes = decode_hash(secret, "secret")?;
+    record.signature = hex::encode(
+        SigningKey::from_bytes(&secret_bytes)
+            .sign(&item_meta_payload(record))
+            .to_bytes(),
+    );
+    verify_item_meta(record)
+}
+
+fn verify_item_meta(record: &ItemMeta) -> Result<()> {
+    if record.version != "db-item-meta/1" || record.revision == 0 {
+        bail!("metadados fora do formato");
+    }
+    decode_hash(&record.content_hash, "content_hash")?;
+    let public_key = decode_hash(&record.publisher, "publisher")?;
+    if record.description.chars().count() > DESCRIPTION_MAX_CHARS
+        || record
+            .description
+            .chars()
+            .any(|c| c.is_control() && c != '\n')
+    {
+        bail!("descrição fora do formato");
+    }
+    match (
+        &record.cover_hash,
+        &record.cover_media_type,
+        record.cover_size,
+    ) {
+        (None, None, None) => {}
+        (Some(cover_hash), Some(media_type), Some(size)) => {
+            decode_hash(cover_hash, "cover_hash")?;
+            if !matches!(
+                media_type.as_str(),
+                "image/jpeg" | "image/png" | "image/webp"
+            ) || size == 0
+                || size > COVER_MAX_BYTES as u64
+            {
+                bail!("capa fora do formato");
+            }
+        }
+        _ => bail!("capa incompleta nos metadados"),
+    }
+    let signature = Signature::from_slice(&hex::decode(&record.signature)?)
+        .map_err(|_| anyhow::anyhow!("assinatura dos metadados inválida"))?;
+    VerifyingKey::from_bytes(&public_key)?
+        .verify(&item_meta_payload(record), &signature)
+        .map_err(|_| anyhow::anyhow!("assinatura dos metadados não confere"))?;
+    Ok(())
+}
+
+fn sanitize_description(value: &str) -> Result<String> {
+    let cleaned: String = value
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control() || *c == '\n')
+        .collect();
+    if cleaned.chars().count() > DESCRIPTION_MAX_CHARS {
+        bail!("a descrição pode ter no máximo {DESCRIPTION_MAX_CHARS} caracteres");
+    }
+    Ok(cleaned)
+}
+
+/// Confere a imagem de verdade (magic bytes + fim do arquivo), não a
+/// extensão nem o tipo declarado: arquivo disfarçado e imagem com script
+/// embutido são recusados. Devolve o tipo real.
+fn validate_cover_image(bytes: &[u8]) -> Result<&'static str> {
+    if bytes.is_empty() || bytes.len() > COVER_MAX_BYTES {
+        bail!("a capa precisa ter no máximo 2 MB");
+    }
+    let lower: Vec<u8> = bytes.iter().map(|b| b.to_ascii_lowercase()).collect();
+    for needle in [&b"<script"[..], b"<?php", b"<html", b"javascript:", b"<svg"] {
+        if lower.windows(needle.len()).any(|window| window == needle) {
+            bail!("esta imagem tem código embutido e foi recusada por segurança");
+        }
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) && bytes.ends_with(&[0xFF, 0xD9]) {
+        return Ok("image/jpeg");
+    }
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        && bytes.windows(4).any(|window| window == b"IHDR")
+        && bytes.ends_with(b"IEND\xaeB`\x82")
+    {
+        // Dimensões do IHDR: capa gigante em pixels também é abuso.
+        if bytes.len() >= 24 {
+            let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+            let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+            if width == 0 || height == 0 || width > 4096 || height > 4096 {
+                bail!("a capa é grande demais em pixels (máximo 4096x4096)");
+            }
+        }
+        return Ok("image/png");
+    }
+    if bytes.len() >= 16
+        && bytes.starts_with(b"RIFF")
+        && &bytes[8..12] == b"WEBP"
+        && matches!(&bytes[12..16], b"VP8 " | b"VP8L" | b"VP8X")
+    {
+        return Ok("image/webp");
+    }
+    bail!("isto não é uma imagem JPG, PNG ou WebP de verdade; escolha outra capa")
+}
+
+/// Base64 padrão (o que o navegador manda da capa já reduzida).
+fn base64_decode(value: &str) -> Result<Vec<u8>> {
+    fn value_of(byte: u8) -> Result<u32> {
+        match byte {
+            b'A'..=b'Z' => Ok(u32::from(byte - b'A')),
+            b'a'..=b'z' => Ok(u32::from(byte - b'a') + 26),
+            b'0'..=b'9' => Ok(u32::from(byte - b'0') + 52),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => bail!("capa em formato inválido"),
+        }
+    }
+    let clean: Vec<u8> = value.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if clean.is_empty() || clean.len() % 4 != 0 {
+        bail!("capa em formato inválido");
+    }
+    let mut output = Vec::with_capacity(clean.len() / 4 * 3);
+    for group in clean.chunks(4) {
+        let padding = group.iter().filter(|b| **b == b'=').count();
+        if padding > 2 || (padding > 0 && group[4 - padding..].iter().any(|b| *b != b'=')) {
+            bail!("capa em formato inválido");
+        }
+        let mut acc = 0_u32;
+        for (index, byte) in group.iter().enumerate() {
+            acc = (acc << 6) | if *byte == b'=' { 0 } else { value_of(*byte)? };
+            let _ = index;
+        }
+        output.push((acc >> 16) as u8);
+        if padding < 2 {
+            output.push((acc >> 8) as u8);
+        }
+        if padding < 1 {
+            output.push(acc as u8);
+        }
+    }
+    Ok(output)
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, Default, PartialEq, Eq)]
 struct DownloadCounts {
     local: u64,
@@ -782,6 +969,7 @@ struct LocalControl {
         Mutex<std::collections::HashMap<(String, String), std::collections::HashSet<usize>>>,
     admin_path: PathBuf,
     admin: Mutex<Option<AdminState>>,
+    metas: Mutex<std::collections::HashMap<String, ItemMeta>>,
     rendezvous_servers: Mutex<Vec<String>>,
     rendezvous_consent: Mutex<Option<bool>>,
     rendezvous_region: String,
@@ -890,6 +1078,14 @@ impl LocalControl {
         let admin_path = data_directory.join(ADMIN_FILE);
         // Estado de administração assinado; arquivo adulterado é ignorado
         // (não vira decisão) em vez de derrubar o programa.
+        // Capa/descrição assinadas de cada item; registro adulterado é
+        // ignorado na leitura (item volta ao fundo colorido).
+        let mut metas = std::collections::HashMap::new();
+        for package in &packages {
+            if let Some(meta) = load_item_meta(&package.directory, &package.manifest.content_hash) {
+                metas.insert(package.manifest.content_hash.clone(), meta);
+            }
+        }
         let admin = fs::read(&admin_path)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<AdminState>(&bytes).ok())
@@ -910,6 +1106,7 @@ impl LocalControl {
             served_tracking: Mutex::new(std::collections::HashMap::new()),
             admin_path,
             admin: Mutex::new(admin),
+            metas: Mutex::new(metas),
             rendezvous_servers: Mutex::new(rendezvous_servers),
             rendezvous_consent: Mutex::new(rendezvous_consent),
             rendezvous_region,
@@ -1129,13 +1326,27 @@ impl LocalControl {
             .map(|stats| stats.clone())
             .unwrap_or_default();
         let hidden = self.tombstoned_hashes();
+        let metas = self
+            .metas
+            .lock()
+            .map(|metas| metas.clone())
+            .unwrap_or_default();
         self.packages
             .lock()
             .map(|packages| {
                 packages
                     .iter()
+                    // Pacote de capa é conteúdo endereçado, não item da loja.
+                    .filter(|package| package.manifest.kind != "cover")
                     .filter(|package| !hidden.contains(&package.manifest.content_hash))
-                    .map(|package| catalog_item(package, &stats, &self.public_key))
+                    .map(|package| {
+                        catalog_item(
+                            package,
+                            &stats,
+                            &self.public_key,
+                            metas.get(&package.manifest.content_hash),
+                        )
+                    })
                     .collect()
             })
             .unwrap_or_default()
@@ -1380,6 +1591,13 @@ impl LocalControl {
     }
 
     fn add_package(&self, package: SharedPackage) -> bool {
+        if let Some(meta) = load_item_meta(&package.directory, &package.manifest.content_hash) {
+            if let Ok(mut metas) = self.metas.lock() {
+                metas
+                    .entry(package.manifest.content_hash.clone())
+                    .or_insert(meta);
+            }
+        }
         if let Ok(mut packages) = self.packages.lock() {
             if packages
                 .iter()
@@ -1394,7 +1612,205 @@ impl LocalControl {
     }
 }
 
-fn catalog_item(package: &SharedPackage, stats: &LocalStats, my_public_key: &str) -> CatalogItem {
+impl LocalControl {
+    fn item_meta(&self, content_hash: &str) -> Option<ItemMeta> {
+        if self.tombstoned_hashes().contains(content_hash) {
+            return None;
+        }
+        self.metas.lock().ok()?.get(content_hash).cloned()
+    }
+
+    /// Guarda os bytes da capa como pacote endereçado por hash (fora da
+    /// vitrine) e devolve o hash. Mesmo conteúdo = mesmo pacote (dedup).
+    fn store_cover(&self, bytes: &[u8]) -> Result<String> {
+        let cover_hash = hex_hash(hash(bytes));
+        let library = self.data_directory.join("library");
+        fs::create_dir_all(&library)?;
+        let final_package = library.join(&cover_hash);
+        if !final_package.exists() {
+            let temporary = library.join(format!(
+                ".tmp-cover-{}-{}",
+                std::process::id(),
+                REQUEST_COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            let result = pack_reader("capa".into(), "cover", bytes, &temporary);
+            match result {
+                Ok(()) => {
+                    if final_package.exists() {
+                        let _ = fs::remove_dir_all(&temporary);
+                    } else {
+                        fs::rename(&temporary, &final_package)?;
+                    }
+                }
+                Err(error) => {
+                    let _ = fs::remove_dir_all(&temporary);
+                    return Err(error);
+                }
+            }
+        }
+        if let Ok(manifest) = fs::read(final_package.join("manifest.json"))
+            .and_then(|raw| serde_json::from_slice::<Manifest>(&raw).map_err(std::io::Error::other))
+        {
+            let availability = load_or_create_availability(&final_package, &manifest)
+                .unwrap_or_else(|_| availability_from_manifest(&manifest));
+            self.add_package(SharedPackage {
+                directory: final_package,
+                manifest,
+                availability,
+            });
+        }
+        Ok(cover_hash)
+    }
+
+    /// Define/troca capa e descrição. Só quem publicou (dono dos
+    /// metadados atuais) edita; cada edição é uma versão assinada nova.
+    /// cover: None mantém, Some(None) remove, Some(Some(bytes)) troca.
+    fn set_item_meta(
+        &self,
+        content_hash: &str,
+        description: &str,
+        cover: Option<Option<Vec<u8>>>,
+        secret: &str,
+    ) -> Result<ItemMeta> {
+        let package = self
+            .package_for_hash(Some(content_hash))
+            .context("arquivo não encontrado neste computador")?;
+        if package.manifest.kind == "cover" {
+            bail!("capa não tem capa");
+        }
+        let existing = self
+            .metas
+            .lock()
+            .ok()
+            .and_then(|metas| metas.get(content_hash).cloned());
+        if let Some(existing) = &existing {
+            if existing.publisher != self.public_key {
+                bail!("só quem publicou este item pode trocar a capa e a descrição");
+            }
+        }
+        let (cover_hash, cover_media_type, cover_size) = match cover {
+            None => (
+                existing.as_ref().and_then(|m| m.cover_hash.clone()),
+                existing.as_ref().and_then(|m| m.cover_media_type.clone()),
+                existing.as_ref().and_then(|m| m.cover_size),
+            ),
+            Some(None) => (None, None, None),
+            Some(Some(bytes)) => {
+                let media_type = validate_cover_image(&bytes)?;
+                let size = bytes.len() as u64;
+                let cover_hash = self.store_cover(&bytes)?;
+                (Some(cover_hash), Some(media_type.to_string()), Some(size))
+            }
+        };
+        let mut record = ItemMeta {
+            version: "db-item-meta/1".into(),
+            content_hash: content_hash.to_string(),
+            publisher: self.public_key.clone(),
+            node_id: self.node_id.clone(),
+            description: sanitize_description(description)?,
+            cover_hash,
+            cover_media_type,
+            cover_size,
+            revision: existing.as_ref().map(|m| m.revision + 1).unwrap_or(1),
+            updated_at: now_secs(),
+            signature: String::new(),
+        };
+        sign_item_meta(&mut record, secret)?;
+        write_json_atomic(&record, &package.directory.join(ITEM_META_FILE))?;
+        if let Ok(mut metas) = self.metas.lock() {
+            metas.insert(content_hash.to_string(), record.clone());
+        }
+        Ok(record)
+    }
+
+    /// Recebe capa/descrição assinadas de outro nó: assinatura, hash da
+    /// capa e tipo real conferidos antes de guardar. Versão antiga ou de
+    /// outro publicador não substitui a atual.
+    fn import_item_meta(&self, record: ItemMeta, cover_bytes: Option<Vec<u8>>) -> Result<ItemMeta> {
+        verify_item_meta(&record)?;
+        let package = self
+            .package_for_hash(Some(&record.content_hash))
+            .context("este item não está neste computador")?;
+        if let Some(existing) = self
+            .metas
+            .lock()
+            .ok()
+            .and_then(|metas| metas.get(&record.content_hash).cloned())
+        {
+            if existing.publisher != record.publisher {
+                bail!("já existe capa/descrição de outro publicador para este item");
+            }
+            if record.revision <= existing.revision {
+                bail!("esta versão da capa/descrição é antiga e foi ignorada");
+            }
+        }
+        if let Some(cover_hash) = &record.cover_hash {
+            let bytes = cover_bytes.context("faltaram os bytes da capa")?;
+            if hex_hash(hash(&bytes)) != *cover_hash {
+                bail!("a capa veio diferente do hash assinado e foi recusada");
+            }
+            let media_type = validate_cover_image(&bytes)?;
+            if record.cover_media_type.as_deref() != Some(media_type)
+                || record.cover_size != Some(bytes.len() as u64)
+            {
+                bail!("a capa não combina com os metadados assinados");
+            }
+            self.store_cover(&bytes)?;
+        }
+        write_json_atomic(&record, &package.directory.join(ITEM_META_FILE))?;
+        if let Ok(mut metas) = self.metas.lock() {
+            metas.insert(record.content_hash.clone(), record.clone());
+        }
+        Ok(record)
+    }
+
+    /// Bytes da capa conferidos por hash + tipo real. Item despublicado
+    /// (tombstone) ou capa adulterada no disco: nada é servido.
+    fn cover_bytes(&self, content_hash: &str) -> Option<(Vec<u8>, String)> {
+        let record = self.item_meta(content_hash)?;
+        let cover_hash = record.cover_hash.clone()?;
+        let media_type = record.cover_media_type.clone()?;
+        self.package_for_hash(Some(content_hash))?;
+        let cover_package = self.package_for_hash(Some(&cover_hash))?;
+        let mut bytes = Vec::new();
+        for index in 0..cover_package.manifest.chunks {
+            bytes.extend_from_slice(
+                &fs::read(
+                    cover_package
+                        .directory
+                        .join("chunks")
+                        .join(format!("{index:08}.chunk")),
+                )
+                .ok()?,
+            );
+            if bytes.len() > COVER_MAX_BYTES {
+                return None;
+            }
+        }
+        if hex_hash(hash(&bytes)) != cover_hash
+            || validate_cover_image(&bytes).ok() != Some(media_type.as_str())
+        {
+            return None;
+        }
+        Some((bytes, media_type))
+    }
+}
+
+fn load_item_meta(directory: &Path, content_hash: &str) -> Option<ItemMeta> {
+    let record: ItemMeta =
+        serde_json::from_slice(&fs::read(directory.join(ITEM_META_FILE)).ok()?).ok()?;
+    if record.content_hash != content_hash || verify_item_meta(&record).is_err() {
+        return None;
+    }
+    Some(record)
+}
+
+fn catalog_item(
+    package: &SharedPackage,
+    stats: &LocalStats,
+    my_public_key: &str,
+    meta: Option<&ItemMeta>,
+) -> CatalogItem {
     let proof = storage_proof(&package.manifest, &package.availability);
     let availability_percent = if package.manifest.chunks == 0 {
         100.0
@@ -1444,6 +1860,19 @@ fn catalog_item(package: &SharedPackage, stats: &LocalStats, my_public_key: &str
         downloads: downloads.local.saturating_add(downloads.served),
         downloads_local: downloads.local,
         downloads_served: downloads.served,
+        description: meta.map(|m| m.description.clone()).unwrap_or_default(),
+        cover_hash: meta.and_then(|m| m.cover_hash.clone()),
+        cover_media_type: meta.and_then(|m| m.cover_media_type.clone()),
+        cover_url: meta.and_then(|m| {
+            m.cover_hash.as_ref().map(|_| {
+                format!(
+                    "/api/v1/cover?content_hash={}",
+                    package.manifest.content_hash
+                )
+            })
+        }),
+        can_edit_meta: meta.is_none_or(|m| m.publisher == my_public_key),
+        meta_revision: meta.map(|m| m.revision).unwrap_or(0),
     }
 }
 
@@ -7866,7 +8295,14 @@ fn http_response(
     max_upload_bytes_per_sec: Option<u64>,
 ) -> Result<()> {
     let signature = response_signature(path, request_id, body, secret)?;
-    write!(stream, "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, OPTIONS\r\nAccess-Control-Allow-Headers: X-DB-Request-ID\r\nAllow: GET, OPTIONS\r\nX-DB-Protocol: {PROTOCOL_VERSION}\r\nX-DB-Node-ID: {node_id}\r\nX-DB-Public-Key: {public_key}\r\nX-DB-Request-ID: {request_id}\r\nX-DB-Signature: {signature}\r\nConnection: close\r\n\r\n", body.len())?;
+    // Capa é imagem vinda da rede: tipo conferido no núcleo, nosniff e
+    // CSP sandbox pra ela nunca virar página/script no navegador.
+    let image_headers = if content_type.starts_with("image/") {
+        "Content-Security-Policy: sandbox\r\nContent-Disposition: inline; filename=\"capa\"\r\n"
+    } else {
+        ""
+    };
+    write!(stream, "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, OPTIONS\r\nAccess-Control-Allow-Headers: X-DB-Request-ID\r\nAllow: GET, OPTIONS\r\nX-Content-Type-Options: nosniff\r\n{image_headers}X-DB-Protocol: {PROTOCOL_VERSION}\r\nX-DB-Node-ID: {node_id}\r\nX-DB-Public-Key: {public_key}\r\nX-DB-Request-ID: {request_id}\r\nX-DB-Signature: {signature}\r\nConnection: close\r\n\r\n", body.len())?;
     if let Some(rate) = max_upload_bytes_per_sec.filter(|rate| *rate > 0) {
         let started = std::time::Instant::now();
         for chunk in body.chunks(16 * 1024) {
@@ -8970,6 +9406,96 @@ fn serve_connection(
                     ),
                 }
             }
+            ("POST", "/local/v1/item-meta") => {
+                let length = content_length.unwrap_or(0) as usize;
+                let body = read_exact_body(&mut stream, &initial_body, length, 4 * 1024 * 1024)?;
+                #[derive(Deserialize)]
+                struct ItemMetaRequest {
+                    content_hash: String,
+                    #[serde(default)]
+                    description: String,
+                    #[serde(default)]
+                    cover_base64: Option<String>,
+                    #[serde(default)]
+                    remove_cover: bool,
+                }
+                match serde_json::from_slice::<ItemMetaRequest>(&body) {
+                    Ok(request) => {
+                        let cover = if request.remove_cover {
+                            Ok(Some(None))
+                        } else if let Some(encoded) = &request.cover_base64 {
+                            base64_decode(encoded).map(|bytes| Some(Some(bytes)))
+                        } else {
+                            Ok(None)
+                        };
+                        match cover.and_then(|cover| {
+                            control.set_item_meta(
+                                &request.content_hash,
+                                &request.description,
+                                cover,
+                                secret,
+                            )
+                        }) {
+                            Ok(record) => local_json(
+                                &mut stream,
+                                serde_json::json!({"ok": true, "revision": record.revision, "cover_hash": record.cover_hash, "description": record.description}),
+                                origin,
+                            ),
+                            Err(error) => local_error(
+                                &mut stream,
+                                "400 Bad Request",
+                                &error.to_string(),
+                                origin,
+                            ),
+                        }
+                    }
+                    Err(_) => local_error(
+                        &mut stream,
+                        "400 Bad Request",
+                        "capa/descrição inválidas",
+                        origin,
+                    ),
+                }
+            }
+            ("POST", "/local/v1/item-meta/import") => {
+                let length = content_length.unwrap_or(0) as usize;
+                let body = read_exact_body(&mut stream, &initial_body, length, 4 * 1024 * 1024)?;
+                #[derive(Deserialize)]
+                struct ItemMetaImport {
+                    record: ItemMeta,
+                    #[serde(default)]
+                    cover_base64: Option<String>,
+                }
+                match serde_json::from_slice::<ItemMetaImport>(&body) {
+                    Ok(request) => {
+                        let cover = match &request.cover_base64 {
+                            Some(encoded) => base64_decode(encoded).map(Some),
+                            None => Ok(None),
+                        };
+                        match cover
+                            .and_then(|bytes| control.import_item_meta(request.record, bytes))
+                        {
+                            Ok(record) => local_json(
+                                &mut stream,
+                                serde_json::json!({"ok": true, "revision": record.revision, "cover_hash": record.cover_hash}),
+                                origin,
+                            ),
+                            Err(error) => local_error(
+                                &mut stream,
+                                "400 Bad Request",
+                                &error.to_string(),
+                                origin,
+                            ),
+                        }
+                    }
+                    Err(_) => local_error(
+                        &mut stream,
+                        "400 Bad Request",
+                        "metadados importados inválidos",
+                        origin,
+                    ),
+                }
+            }
             ("GET", "/local/v1/rendezvous") => {
                 let mut online_servers = 0_usize;
                 let mut online_peers = 0_usize;
@@ -9247,10 +9773,13 @@ fn serve_connection(
         "/api/v1/metrics" => Some("/metrics"),
         "/api/v1/diagnostics" => Some("/diagnostics"),
         "/api/v1/banlist" => Some("/banlist"),
+        "/api/v1/item-meta" => Some("/item-meta"),
+        "/api/v1/cover" => Some("/cover"),
         _ => None,
     };
     let route_path = api_path.unwrap_or(path);
     let requested_hash = query_value(query, "content_hash");
+    let mut cover_content_type: Option<String> = None;
     let body = if route_path == "/health" {
         b"ok".to_vec()
     } else if route_path == "/handshake" {
@@ -9280,6 +9809,67 @@ fn serve_connection(
             scope: "connected-node".to_string(),
             items: control.catalog_items(),
         })?
+    } else if route_path == "/item-meta" {
+        // Registro assinado de capa/descrição, pra outro nó importar e
+        // conferir. Item despublicado não entrega nem os metadados.
+        match requested_hash
+            .as_deref()
+            .and_then(|hash| control.item_meta(hash))
+        {
+            Some(record) => serde_json::to_vec(&record)?,
+            None => {
+                return http_response(
+                    &mut stream,
+                    "404 Not Found",
+                    "text/plain",
+                    "sem capa/descrição para este item".as_bytes(),
+                    node_id,
+                    request_id,
+                    path,
+                    secret,
+                    public_key,
+                    max_upload_bytes_per_sec,
+                );
+            }
+        }
+    } else if route_path == "/cover" {
+        if control.paused.load(Ordering::Relaxed) && !peer_is_loopback {
+            return http_response(
+                &mut stream,
+                "503 Service Unavailable",
+                "text/plain",
+                b"compartilhamento pausado neste computador",
+                node_id,
+                request_id,
+                path,
+                secret,
+                public_key,
+                max_upload_bytes_per_sec,
+            );
+        }
+        match requested_hash
+            .as_deref()
+            .and_then(|hash| control.cover_bytes(hash))
+        {
+            Some((bytes, media_type)) => {
+                cover_content_type = Some(media_type);
+                bytes
+            }
+            None => {
+                return http_response(
+                    &mut stream,
+                    "404 Not Found",
+                    "text/plain",
+                    b"capa nao encontrada",
+                    node_id,
+                    request_id,
+                    path,
+                    secret,
+                    public_key,
+                    max_upload_bytes_per_sec,
+                );
+            }
+        }
     } else if route_path == "/manifest" {
         match control.package_for_hash(requested_hash.as_deref()) {
             Some(selected) => serde_json::to_vec(&selected.manifest)?,
@@ -9429,7 +10019,9 @@ fn serve_connection(
     if (path.starts_with("/chunk/") || path.starts_with("/api/v1/chunks/")) && delay_ms > 0 {
         thread::sleep(std::time::Duration::from_millis(delay_ms));
     }
-    let content_type = if route_path == "/health"
+    let content_type = if let Some(media_type) = cover_content_type.as_deref() {
+        media_type
+    } else if route_path == "/health"
         || route_path == "/handshake"
         || route_path == "/catalog"
         || route_path == "/manifest"
@@ -9438,6 +10030,7 @@ fn serve_connection(
         || route_path == "/status"
         || route_path == "/metrics"
         || route_path == "/diagnostics"
+        || route_path == "/item-meta"
     {
         "application/json"
     } else {
@@ -14536,6 +15129,178 @@ mod tests {
             &master.public_key,
         );
         assert!(reloaded.admin.lock().unwrap().is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn test_png() -> Vec<u8> {
+        // PNG 1x1 válido.
+        base64_decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=",
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn cover_image_validation_rejects_disguised_and_script() {
+        assert_eq!(validate_cover_image(&test_png()).unwrap(), "image/png");
+        let jpeg = [
+            0xFF, 0xD8, 0xFF, 0xE0, 0, 16, b'J', b'F', b'I', b'F', 0, 0xFF, 0xD9,
+        ];
+        assert_eq!(validate_cover_image(&jpeg).unwrap(), "image/jpeg");
+        let mut webp = b"RIFF".to_vec();
+        webp.extend_from_slice(&[16, 0, 0, 0]);
+        webp.extend_from_slice(b"WEBPVP8L");
+        webp.extend_from_slice(&[0; 8]);
+        assert_eq!(validate_cover_image(&webp).unwrap(), "image/webp");
+        // Arquivo disfarçado de imagem e imagem com script embutido.
+        assert!(validate_cover_image(b"<html><script>alert(1)</script></html>").is_err());
+        assert!(validate_cover_image(b"MZ executavel disfarcado de capa").is_err());
+        let mut scripted = test_png();
+        scripted.extend_from_slice(b"<script>alert(1)</script>");
+        assert!(validate_cover_image(&scripted).is_err());
+        let mut oversized = vec![0xFF, 0xD8, 0xFF];
+        oversized.resize(COVER_MAX_BYTES + 1, 0);
+        assert!(validate_cover_image(&oversized).is_err());
+        assert!(base64_decode("aGVsbG8=").unwrap() == b"hello");
+        assert!(base64_decode("!!!").is_err());
+    }
+
+    #[test]
+    fn item_meta_cover_publish_edit_import_and_tamper() {
+        let root = std::env::temp_dir().join(format!(
+            "db-cover-test-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let package = root.join("data").join("package");
+        fs::create_dir_all(package.join("chunks")).unwrap();
+        let manifest = manifest_from_bytes("jogo.zip".into(), b"conteudo do jogo");
+        let publisher = load_identity(&root.join("publisher.json")).unwrap();
+        let control = LocalControl::new(
+            &package,
+            manifest.clone(),
+            availability_from_manifest(&manifest),
+            None,
+            &publisher.node_id,
+            &publisher.public_key,
+        );
+        // Sem capa: catálogo mantém o visual atual (sem cover_url).
+        let items = control.catalog_items();
+        assert_eq!(items.len(), 1);
+        assert!(items[0].cover_url.is_none() && items[0].description.is_empty());
+
+        // Publicar com capa + descrição assinadas.
+        let png = test_png();
+        let record = control
+            .set_item_meta(
+                &manifest.content_hash,
+                "Um jogo muito legal",
+                Some(Some(png.clone())),
+                &publisher.secret,
+            )
+            .unwrap();
+        assert_eq!(record.revision, 1);
+        assert_eq!(
+            record.cover_hash.as_deref(),
+            Some(hex_hash(hash(&png)).as_str())
+        );
+        verify_item_meta(&record).unwrap();
+        let items = control.catalog_items();
+        // A capa é pacote endereçado, mas não vira item da vitrine.
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].description, "Um jogo muito legal");
+        assert!(items[0].cover_url.is_some() && items[0].can_edit_meta);
+        let (bytes, media) = control.cover_bytes(&manifest.content_hash).unwrap();
+        assert_eq!(bytes, png);
+        assert_eq!(media, "image/png");
+
+        // Disfarçado é recusado e nada muda.
+        assert!(control
+            .set_item_meta(
+                &manifest.content_hash,
+                "troca",
+                Some(Some(b"<script>alert(1)</script>".to_vec())),
+                &publisher.secret,
+            )
+            .is_err());
+        assert_eq!(
+            control.item_meta(&manifest.content_hash).unwrap().revision,
+            1
+        );
+
+        // Editar: nova versão assinada, capa trocada.
+        let jpeg = vec![
+            0xFF, 0xD8, 0xFF, 0xE0, 0, 16, b'J', b'F', b'I', b'F', 0, 0xFF, 0xD9,
+        ];
+        let edited = control
+            .set_item_meta(
+                &manifest.content_hash,
+                "Descrição nova",
+                Some(Some(jpeg.clone())),
+                &publisher.secret,
+            )
+            .unwrap();
+        assert_eq!(edited.revision, 2);
+        assert_eq!(control.cover_bytes(&manifest.content_hash).unwrap().0, jpeg);
+
+        // Outro nó importa metadados + capa conferidos por hash.
+        let root_b = root.join("node-b");
+        let package_b = root_b.join("data").join("package");
+        fs::create_dir_all(package_b.join("chunks")).unwrap();
+        let other = load_identity(&root_b.join("other.json")).unwrap();
+        let control_b = LocalControl::new(
+            &package_b,
+            manifest.clone(),
+            availability_from_manifest(&manifest),
+            None,
+            &other.node_id,
+            &other.public_key,
+        );
+        // Registro adulterado não entra.
+        let mut forged = edited.clone();
+        forged.description = "capa trocada por outro".into();
+        assert!(control_b
+            .import_item_meta(forged, Some(jpeg.clone()))
+            .is_err());
+        // Capa com bytes diferentes do hash assinado não entra.
+        assert!(control_b
+            .import_item_meta(edited.clone(), Some(png.clone()))
+            .is_err());
+        control_b
+            .import_item_meta(edited.clone(), Some(jpeg.clone()))
+            .unwrap();
+        let items_b = control_b.catalog_items();
+        assert_eq!(items_b.len(), 1);
+        assert_eq!(items_b[0].description, "Descrição nova");
+        assert!(items_b[0].cover_url.is_some() && !items_b[0].can_edit_meta);
+        assert_eq!(
+            control_b.cover_bytes(&manifest.content_hash).unwrap().0,
+            jpeg
+        );
+        // Versão antiga e edição por quem não publicou são recusadas.
+        assert!(control_b
+            .import_item_meta(record.clone(), Some(png.clone()))
+            .is_err());
+        assert!(control_b
+            .set_item_meta(
+                &manifest.content_hash,
+                "eu troco",
+                Some(Some(png.clone())),
+                &other.secret,
+            )
+            .is_err());
+
+        // Capa adulterada no disco não é servida.
+        let cover_dir = root_b
+            .join("data")
+            .join("library")
+            .join(edited.cover_hash.clone().unwrap());
+        fs::write(
+            cover_dir.join("chunks").join("00000000.chunk"),
+            b"adulterado",
+        )
+        .unwrap();
+        assert!(control_b.cover_bytes(&manifest.content_hash).is_none());
         fs::remove_dir_all(root).unwrap();
     }
 }
