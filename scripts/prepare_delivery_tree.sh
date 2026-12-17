@@ -22,7 +22,7 @@ tar -C "$SOURCE" \
   --exclude='./accounts.json' \
   --exclude='./peers.json' \
   --exclude='./peer-quarantine.json' \
-  --exclude='./data' --exclude='*.vault' --exclude='local-settings.json' --exclude='local-stats.json' --exclude='admin-governance.json' --exclude='chat.json' --exclude='catalog-records.json' --exclude='item-metas.json' --exclude='banlist.json' --exclude='credit-receipts.json' \
+  --exclude='./data' --exclude='*.vault' --exclude='local-settings.json' --exclude='local-stats.json' --exclude='admin-governance.json' --exclude='chat.json' --exclude='catalog-records.json' --exclude='item-metas.json' --exclude='banlist.json' --exclude='credit-receipts.json' --exclude='auto-replicas.json' --exclude='db-universal-minha-conta*.json' \
   --exclude='*.pem' --exclude='*.key' --exclude='*.secret' \
   -cf - . | tar -C "$STAGING" -xf -
 

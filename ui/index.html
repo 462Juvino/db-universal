@@ -88,7 +88,7 @@ footer{text-align:center;color:var(--muted);padding:28px;border-top:1px solid #f
 <body>
 <header><div class="bar">
   <div class="logo"><span class="logo-mark">DB</span> DB Universal</div>
-  <nav aria-label="Áreas"><a href="#loja">Loja</a><a href="#biblioteca">Minha biblioteca</a><a href="#creditos">Meus créditos</a><a href="#adicionar">Adicionar arquivo ou pasta</a><a href="#encontro">Servidores de encontro</a><a href="#chat">💬 Chat</a><a href="#administracao">Administração</a><a href="#apoiar">💛 Apoiar o criador</a></nav>
+  <nav aria-label="Áreas"><a href="#loja">Loja</a><a href="#biblioteca">Minha biblioteca</a><a href="#creditos">Meus créditos</a><a href="#copias">Cópias na rede</a><a href="#conta">Minha conta</a><a href="#adicionar">Adicionar arquivo ou pasta</a><a href="#encontro">Servidores de encontro</a><a href="#chat">💬 Chat</a><a href="#administracao">Administração</a><a href="#apoiar">💛 Apoiar o criador</a></nav>
   <div class="spacer"></div>
   <span class="status-pill"><span class="dot" id="statusDot"></span><span id="statusText">Procurando o programa…</span></span>
   <button class="ghost" id="openTutorial" type="button">Como funciona?</button>
@@ -149,6 +149,43 @@ footer{text-align:center;color:var(--muted);padding:28px;border-top:1px solid #f
       <h3 style="margin:0">Saldo: <span id="creditBalance">—</span> crédito(s)</h3>
       <p id="creditHow" style="margin:10px 0">Você ganha 1 crédito por pedaço (1 MiB) que seu computador entrega a outra pessoa. Baixar custa 1 crédito por pedaço. Sem crédito o download entra na fila lenta, nunca é bloqueado — e você ganha créditos de novo ajudando.</p>
       <div id="creditEntries"><p>Nenhum movimento ainda. Deixe o programa aberto compartilhando para começar a ganhar.</p></div>
+    </div>
+  </section>
+
+
+  <section id="copias">
+    <div class="section-head"><div><h2>Cópias na rede</h2><p>Itens raros ou muito pedidos ganham cópias em outros computadores, pra baixar rápido e não sumir quando alguém desliga o PC.</p></div></div>
+    <div class="card" style="padding:20px">
+      <p style="margin-top:0" id="replicaHow">Se você aceitar, seu computador guarda cópias automáticas até o limite que você escolher — e <b>ganha créditos</b> por guardar e por entregar. Item despublicado libera a cópia. Sem aceite, nenhuma cópia automática entra.</p>
+      <p id="replicaState">Carregando…</p>
+      <div class="limit">
+        <label for="replicaLimit">Guardar cópias usando no máximo</label>
+        <input id="replicaLimit" type="range" min="1" max="100" step="1" value="10" aria-label="Limite de espaço pras cópias automáticas em gigabytes">
+        <output id="replicaLimitValue">10 GB</output>
+        <button class="primary" id="replicaAccept" type="button">Ajudar a rede guardando cópias</button>
+        <button class="ghost" id="replicaDecline" type="button">Não guardar cópias</button>
+        <button id="replicaRun" type="button">Procurar itens precisando de cópia agora</button>
+      </div>
+      <div id="replicaItems"></div>
+    </div>
+  </section>
+
+  <section id="conta">
+    <div class="section-head"><div><h2>Minha conta</h2><p>Sua conta mora neste computador, protegida pela sua senha master. Não há servidor com cadastro.</p></div></div>
+    <div class="card" style="padding:20px">
+      <h3 style="margin-top:0">Guardar cópia da minha conta</h3>
+      <p>Baixe um arquivo cifrado com sua conta, nick e ajustes. Guarde ele e a senha master em lugares seguros: <b>esqueceu a senha e perdeu o arquivo = perdeu a conta</b> — ninguém consegue recuperar, nem o criador do DB.</p>
+      <form id="backupForm" style="display:flex;gap:8px;flex-wrap:wrap">
+        <input id="backupPassword" type="password" placeholder="Senha master (mínimo 12 caracteres)" aria-label="Senha master do backup" autocomplete="new-password" style="flex:1;min-width:240px">
+        <button class="primary" type="submit">Baixar cópia da minha conta</button>
+      </form>
+      <h3>Restaurar minha conta neste computador</h3>
+      <p>Escolha o arquivo de backup e digite a senha master dele. Se já houver uma conta aqui, a gente pergunta antes de substituir. Depois é só fechar e abrir o DB de novo.</p>
+      <form id="restoreForm" style="display:flex;gap:8px;flex-wrap:wrap">
+        <input id="restoreFile" type="file" accept=".json,application/json" aria-label="Arquivo de backup da conta">
+        <input id="restorePassword" type="password" placeholder="Senha master do backup" aria-label="Senha master do backup" autocomplete="current-password" style="flex:1;min-width:200px">
+        <button type="submit">Restaurar conta</button>
+      </form>
     </div>
   </section>
 
@@ -366,6 +403,7 @@ function cardHtml(item,library=false){
    <div class="meta">${esc(item.title)} · ${bytes(item.size)}</div>
    <div>${starsHtml(item)} <span class="meta">${item.rating_count?item.rating_average.toFixed(1).replace(".",",")+" · "+item.rating_count+(item.rating_count===1?" avaliação":" avaliações"):"Sem avaliações ainda"}</span></div>
    <div class="meta" title="Contagem deste computador: ${item.downloads_local||0} baixado(s) nesta tela e ${item.downloads_served||0} entregue(s) por completo a outras pessoas">⬇ ${item.downloads||0} download(s) neste computador</div>
+   <div class="meta">🗂️ Cópias na rede: ${item.copies_on_network||0} computador(es) guardam este item (meta ${item.replica_target||3})${item.auto_replica?" · cópia automática neste PC ✓":""}</div>
    <div class="rate" aria-label="Avaliar ${esc(item.title)}"><span>Sua nota:</span>${[1,2,3,4,5].map(n=>`<button type="button" data-rate="${item.content_hash}" data-stars="${n}" class="${item.my_rating&&n<=item.my_rating?"on":""}" title="${n} estrela(s)">${item.my_rating&&n<=item.my_rating?"★":"☆"}</button>`).join("")}</div>
    <div class="${ready||item.remote?"ready":"missing"}">${item.remote?"🌐 Na rede, pronto para baixar":ready?"✓ Pronto para baixar":"⚠ Faltando pedaços ("+Math.round(item.availability_percent)+"%)"}</div>
    <div class="meta">${item.remote?"Guardado em outro computador da rede":library?"Guardado neste computador":"Disponível na sua biblioteca"}</div>
@@ -619,11 +657,85 @@ function drawAdmin(){
  };
 }
 
+
+// Distribuição automática de cópias + backup da conta.
+let replicaData=null;
+function drawReplication(){
+ const box=$("#replicaState");if(!box)return;
+ if(!replicaData){box.textContent="Cópias indisponíveis agora.";return}
+ const r=replicaData;
+ if(r.how)$("#replicaHow").textContent=r.how;
+ box.innerHTML=r.consent===true?`✅ Seu computador ajuda guardando cópias: <b>${r.auto_replicas}</b> item(ns), usando <b>${bytes(r.used_bytes)}</b> de até <b>${bytes(r.limit_bytes)}</b>.${r.paused?" (pausado agora)":""}`
+  :r.consent===false?"Você escolheu não guardar cópias automáticas. Pode mudar de ideia quando quiser."
+  :"Você ainda não escolheu. Aceitar ajuda a rede e rende créditos — você define o limite de espaço.";
+ if(r.limit_bytes&&document.activeElement!==$("#replicaLimit")){
+  const gb=Math.max(1,Math.min(100,Math.round(r.limit_bytes/(1024**3))));
+  $("#replicaLimit").value=gb;$("#replicaLimitValue").textContent=gb+" GB";
+ }
+ $("#replicaItems").innerHTML=(r.items||[]).length?r.items.map(i=>`<p style="margin:6px 0">🗂️ <b>${esc(i.title)}</b> — ${i.copies_on_network} cópia(s) na rede, meta ${i.replica_target}${i.auto_replica?" · guardado aqui ✓":i.remote?" · guardado em outro PC":""}</p>`).join(""):"<p>Nenhum item conhecido ainda.</p>";
+}
+async function loadReplication(){
+ try{replicaData=await getJson("/local/v1/replication");drawReplication()}catch{replicaData=null;drawReplication()}
+}
+$("#replicaLimit").oninput=e=>$("#replicaLimitValue").textContent=e.target.value+" GB";
+$("#replicaAccept").onclick=async()=>{
+ try{replicaData=await localPost("/local/v1/replication",{action:"settings",consent:true,limit_bytes:Number($("#replicaLimit").value)*1024**3});
+  drawReplication();toast("Obrigado! Seu computador vai guardar cópias e ganhar créditos 🗂️")}
+ catch(e){notice("Não consegui salvar: "+e.message,"bad")}
+};
+$("#replicaDecline").onclick=async()=>{
+ try{replicaData=await localPost("/local/v1/replication",{action:"settings",consent:false,limit_bytes:Number($("#replicaLimit").value)*1024**3});
+  drawReplication();toast("Tudo bem — nenhuma cópia automática nova vai entrar.")}
+ catch(e){notice("Não consegui salvar: "+e.message,"bad")}
+};
+$("#replicaRun").onclick=async()=>{
+ try{toast("Procurando itens precisando de cópia…");
+  const r=await localPost("/local/v1/replication",{action:"run"});
+  replicaData=r.view;drawReplication();refresh();
+  toast(r.report.copied?("Guardei "+r.report.copied+" cópia(s) nova(s) e ganhei "+r.report.credits+" crédito(s) ✓"):"Nada precisando de cópia agora, ou sem espaço/consentimento.")}
+ catch(e){notice("Não consegui procurar cópias: "+e.message,"bad")}
+};
+$("#backupForm").onsubmit=async e=>{
+ e.preventDefault();
+ const password=$("#backupPassword").value;
+ if(password.length<12){notice("A senha master precisa de pelo menos 12 caracteres.","bad");return}
+ try{
+  const r=await localPost("/local/v1/identity-backup",{password});
+  $("#backupPassword").value="";
+  const blob=new Blob([JSON.stringify(r.backup,null,2)],{type:"application/json"});
+  const url=URL.createObjectURL(blob);const a=document.createElement("a");
+  a.href=url;a.download=r.filename||"db-universal-minha-conta.json";
+  document.body.appendChild(a);a.click();a.remove();
+  setTimeout(()=>URL.revokeObjectURL(url),60000);
+  notice(r.warning,"");
+ }catch(err){notice("Não consegui gerar a cópia da conta: "+err.message,"bad")}
+};
+$("#restoreForm").onsubmit=async e=>{
+ e.preventDefault();
+ const file=$("#restoreFile").files[0];
+ if(!file){notice("Escolha o arquivo de backup da conta.","bad");return}
+ let backup;
+ try{backup=JSON.parse(await file.text())}catch{notice("Este arquivo não é um backup válido do DB Universal.","bad");return}
+ const password=$("#restorePassword").value;
+ const attempt=confirmReplace=>localPost("/local/v1/identity-restore",{backup,password,confirm_replace:confirmReplace});
+ try{
+  const r=await attempt(false);
+  $("#restorePassword").value="";notice(r.note,"");toast("Conta restaurada ✓ Feche e abra o DB de novo.");
+ }catch(err){
+  if(String(err.message).includes("confirme explicitamente")){
+   if(confirm("Já existe uma conta neste computador. Substituir pela conta do backup? A conta atual sai deste PC.")){
+    try{const r=await attempt(true);$("#restorePassword").value="";notice(r.note,"");toast("Conta restaurada ✓ Feche e abra o DB de novo.")}
+    catch(err2){notice("Não consegui restaurar: "+err2.message,"bad")}
+   }
+  }else notice("Não consegui restaurar: "+err.message,"bad");
+ }
+};
+
 async function refresh(showError=false){
  try{
   const [catalog,status,credits,admin,chat]=await Promise.all([getJson("/api/v1/catalog"),getJson("/local/v1/status"),getJson("/local/v1/credits").catch(()=>null),getJson("/local/v1/admin").catch(()=>null),getJson("/local/v1/chat").catch(()=>null)]);
   if(chat){chatData=chat;drawChat()}
-  adminData=admin;drawAdmin();
+  adminData=admin;drawAdmin();loadReplication();
   items=Array.isArray(catalog.items)?catalog.items:[];localStatus=status;
   draw();drawStatus();hideNotice();
   if(credits){
@@ -1038,7 +1150,8 @@ const tutorialSteps=[
  {icon:"🗳️",title:"Administração é votação",text:"Na área Administração você vê quem são os ADMs, as propostas em votação e o histórico de decisões. Decisão importante só vale com votos suficientes dos ADMs — ninguém manda sozinho."},
  {icon:"💬",title:"Chat da comunidade",text:"Na área Chat você conversa com todo mundo, sem servidor central: as mensagens viajam entre os computadores e são assinadas pelo seu nick. ADMs têm uma sala cifrada só deles e cuidam da moderação: apagar mensagem ofensiva, silenciar e banir do chat."},
  {icon:"💛",title:"Gratuito, com doação voluntária",text:"O DB é feito por uma pessoa só. Se ele te ajudar, você pode doar qualquer valor via Pix na área “Apoiar o criador” — coloque seu nick na doação. Doação é separada dos créditos da rede."},
- {icon:"🔑",title:"Sua senha é sua chave",text:"Na primeira abertura você criou uma senha master. Guarde bem: ela protege sua identidade e não fica salva em lugar nenhum. Pronto, pode usar!"}
+ {icon:"🗂️",title:"Cópias que protegem a rede",text:"Na área “Cópias na rede” você pode aceitar guardar cópias de itens raros ou muito pedidos, até o limite que escolher, ganhando créditos. Assim o arquivo não some quando alguém desliga o PC."},
+ {icon:"🔑",title:"Guarde cópia da sua conta",text:"Na área “Minha conta”, baixe o arquivo cifrado da sua conta e guarde com a senha master. Esqueceu a senha e perdeu o arquivo = perdeu a conta: não há servidor pra recuperar. Pronto, pode usar!"}
 ];
 let tutorialIndex=0;
 function drawTutorial(){

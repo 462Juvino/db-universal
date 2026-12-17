@@ -548,6 +548,14 @@ struct CatalogItem {
     // loja mesmo sem os pedaços aqui; baixar busca no computador de origem.
     #[serde(default)]
     remote: bool,
+    // Distribuição automática: quantos computadores conhecidos guardam
+    // este item e quantas cópias a rede mira pra ele (raro/quente).
+    #[serde(default)]
+    copies_on_network: usize,
+    #[serde(default)]
+    replica_target: usize,
+    #[serde(default)]
+    auto_replica: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
@@ -618,6 +626,9 @@ const CATALOG_RECORDS_FILE: &str = "catalog-records.json";
 const ITEM_METAS_FILE: &str = "item-metas.json";
 const BANLIST_FILE: &str = "banlist.json";
 const CREDIT_RECEIPTS_FILE: &str = "credit-receipts.json";
+const AUTO_REPLICAS_FILE: &str = "auto-replicas.json";
+// Cópia conhecida conta como fonte por 30 dias sem novo sinal.
+const REPLICA_SOURCE_TTL_SECS: u64 = 30 * 86_400;
 // Sincronização entre computadores: pacote limitado e incremental (só
 // registros cujo resumo o outro lado ainda não tem).
 const SYNC_MAX_BUNDLE_BYTES: usize = 12 * 1024 * 1024;
@@ -647,6 +658,13 @@ struct LocalSettings {
     // Nick mostrado no chat (assinado junto de cada mensagem).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     chat_nick: Option<String>,
+    // Consentimento pra guardar cópias automáticas pra rede e o teto
+    // de espaço só pra isso. None = ainda não perguntamos; sem aceite
+    // explícito nenhuma cópia automática entra neste computador.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replica_consent: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replica_limit_bytes: Option<u64>,
 }
 
 /// Lista de servidores de encontro vigente fora da tela (CLI/download):
@@ -1209,6 +1227,33 @@ struct LocalControl {
     remote_manifests: Mutex<std::collections::HashMap<String, Manifest>>,
     syncing: AtomicBool,
     last_sync_at: AtomicU64,
+    replica_consent: Mutex<Option<bool>>,
+    replica_limit_bytes: AtomicU64,
+    auto_replicas_path: PathBuf,
+    auto_replicas: Mutex<std::collections::HashSet<String>>,
+    identity_path: Mutex<PathBuf>,
+}
+
+/// Meta de cópias na rede: item raro mira 3 computadores guardando;
+/// conforme a demanda observada cresce, a meta sobe com teto — quente
+/// ganha mais fontes sem exagerar no disco de ninguém.
+fn replica_target(demand: u64) -> usize {
+    match demand {
+        0..=9 => 3,
+        10..=49 => 5,
+        50..=199 => 8,
+        _ => 12,
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
+struct ReplicationReport {
+    checked: usize,
+    copied: usize,
+    skipped: usize,
+    freed: usize,
+    bytes: u64,
+    credits: u64,
 }
 
 impl LocalControl {
@@ -1248,6 +1293,13 @@ impl LocalControl {
             .as_ref()
             .and_then(|settings| settings.chat_nick.clone())
             .filter(|nick| sanitize_chat_nick(nick).is_ok());
+        let replica_consent = saved_settings
+            .as_ref()
+            .and_then(|settings| settings.replica_consent);
+        let replica_limit_bytes = saved_settings
+            .as_ref()
+            .and_then(|settings| settings.replica_limit_bytes)
+            .unwrap_or(0);
         let rendezvous_servers = saved_settings
             .and_then(|settings| settings.rendezvous_servers)
             .filter(|servers| !servers.is_empty())
@@ -1392,6 +1444,11 @@ impl LocalControl {
         chat.moderation
             .retain(|record| validate_chat_moderation(record, now_secs()).is_ok());
         trim_chat_store(&mut chat);
+        let auto_replicas_path = data_directory.join(AUTO_REPLICAS_FILE);
+        let auto_replicas: std::collections::HashSet<String> = fs::read(&auto_replicas_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
         Arc::new(Self {
             paused: AtomicBool::new(false),
             disk_limit_bytes: AtomicU64::new(saved_limit.or(initial_disk_limit).unwrap_or(0)),
@@ -1429,6 +1486,11 @@ impl LocalControl {
             remote_manifests: Mutex::new(std::collections::HashMap::new()),
             syncing: AtomicBool::new(false),
             last_sync_at: AtomicU64::new(0),
+            replica_consent: Mutex::new(replica_consent),
+            replica_limit_bytes: AtomicU64::new(replica_limit_bytes),
+            auto_replicas_path,
+            auto_replicas: Mutex::new(auto_replicas),
+            identity_path: Mutex::new(PathBuf::from("node-identity.json")),
         })
     }
 
@@ -1455,6 +1517,8 @@ impl LocalControl {
                 rendezvous_consent: self.rendezvous_consent(),
                 rendezvous_region: Some(self.rendezvous_region.clone()),
                 chat_nick: self.chat_nick(),
+                replica_consent: self.replica_consent(),
+                replica_limit_bytes: self.replica_limit(),
             },
             &self.settings_path,
         )?;
@@ -1500,6 +1564,8 @@ impl LocalControl {
                 rendezvous_consent: self.rendezvous_consent(),
                 rendezvous_region: Some(self.rendezvous_region.clone()),
                 chat_nick: self.chat_nick(),
+                replica_consent: self.replica_consent(),
+                replica_limit_bytes: self.replica_limit(),
             },
             &self.settings_path,
         )?;
@@ -1588,6 +1654,8 @@ impl LocalControl {
                 rendezvous_consent: Some(accept),
                 rendezvous_region: Some(self.rendezvous_region.clone()),
                 chat_nick: self.chat_nick(),
+                replica_consent: self.replica_consent(),
+                replica_limit_bytes: self.replica_limit(),
             },
             &self.settings_path,
         )?;
@@ -1614,6 +1682,530 @@ impl LocalControl {
                 secret,
             );
         }
+    }
+
+    fn replica_consent(&self) -> Option<bool> {
+        self.replica_consent.lock().ok().and_then(|value| *value)
+    }
+
+    fn replica_limit(&self) -> Option<u64> {
+        match self.replica_limit_bytes.load(Ordering::Relaxed) {
+            0 => None,
+            value => Some(value),
+        }
+    }
+
+    fn set_replica_settings(&self, consent: bool, limit: Option<u64>) -> Result<()> {
+        if consent {
+            match limit {
+                Some(value) if value >= 1024 * 1024 => {}
+                _ => bail!("escolha quanto espaço (pelo menos 1 MB) as cópias podem usar"),
+            }
+        }
+        if let Some(parent) = self.settings_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        write_json_atomic(
+            &LocalSettings {
+                disk_limit_bytes: self.disk_limit(),
+                rendezvous_servers: Some(self.rendezvous_servers_list()),
+                rendezvous_consent: self.rendezvous_consent(),
+                rendezvous_region: Some(self.rendezvous_region.clone()),
+                chat_nick: self.chat_nick(),
+                replica_consent: Some(consent),
+                replica_limit_bytes: limit,
+            },
+            &self.settings_path,
+        )?;
+        if let Ok(mut current) = self.replica_consent.lock() {
+            *current = Some(consent);
+        }
+        self.replica_limit_bytes
+            .store(limit.unwrap_or(0), Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn persist_auto_replicas(&self) {
+        if let Ok(auto) = self.auto_replicas.lock() {
+            let mut list: Vec<String> = auto.iter().cloned().collect();
+            list.sort();
+            if let Some(parent) = self.auto_replicas_path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = write_json_atomic(&list, &self.auto_replicas_path);
+        }
+    }
+
+    fn auto_replica_hashes(&self) -> std::collections::HashSet<String> {
+        self.auto_replicas
+            .lock()
+            .map(|auto| auto.clone())
+            .unwrap_or_default()
+    }
+
+    fn auto_replica_bytes(&self) -> u64 {
+        let auto = self.auto_replica_hashes();
+        self.packages
+            .lock()
+            .map(|packages| {
+                packages
+                    .iter()
+                    .filter(|package| auto.contains(&package.manifest.content_hash))
+                    .map(|package| package.manifest.size)
+                    .sum()
+            })
+            .unwrap_or(0)
+    }
+
+    /// Demanda observada: downloads que este nó viu + recebedores
+    /// distintos nos recibos sincronizados (prova assinada de download).
+    fn demand_for(&self, content_hash: &str, stats: &LocalStats) -> u64 {
+        let downloads = stats
+            .downloads
+            .get(content_hash)
+            .map(|counts| counts.local.saturating_add(counts.served))
+            .unwrap_or(0);
+        let receivers: std::collections::HashSet<&str> = stats
+            .receipts
+            .iter()
+            .filter(|receipt| receipt.content_hash == content_hash)
+            .map(|receipt| receipt.receiver_node_id.as_str())
+            .collect();
+        downloads.saturating_add(receivers.len() as u64)
+    }
+
+    /// Fontes conhecidas e recentes de um item (registros assinados de
+    /// catálogo de cada computador que guarda, mais este PC se guarda).
+    fn copies_on_network(&self, content_hash: &str) -> usize {
+        let now = now_secs();
+        let mut nodes = std::collections::HashSet::new();
+        if let Ok(records) = self.catalog_records.lock() {
+            for item in records.iter().filter(|item| {
+                item.record.content_hash == content_hash
+                    && item.last_seen.saturating_add(REPLICA_SOURCE_TTL_SECS) >= now
+            }) {
+                nodes.insert(item.record.node_id.clone());
+            }
+        }
+        if self.package_for_hash(Some(content_hash)).is_some() {
+            nodes.insert(self.node_id.clone());
+        }
+        nodes.len()
+    }
+
+    fn replication_view(&self) -> serde_json::Value {
+        let auto = self.auto_replica_hashes();
+        let items: Vec<serde_json::Value> = self
+            .catalog_items()
+            .iter()
+            .map(|item| {
+                serde_json::json!({
+                    "content_hash": item.content_hash,
+                    "title": item.title,
+                    "size": item.size,
+                    "copies_on_network": item.copies_on_network,
+                    "replica_target": item.replica_target,
+                    "auto_replica": item.auto_replica,
+                    "remote": item.remote,
+                })
+            })
+            .collect();
+        serde_json::json!({
+            "ok": true,
+            "consent": self.replica_consent(),
+            "limit_bytes": self.replica_limit(),
+            "used_bytes": self.auto_replica_bytes(),
+            "auto_replicas": auto.len(),
+            "paused": self.paused.load(Ordering::Relaxed),
+            "items": items,
+            "how": "Se você aceitar, seu computador guarda cópias de itens raros ou muito pedidos, até o limite que você escolher, e ganha créditos por guardar e por entregar. Item despublicado libera a cópia automática. Sem aceite, nenhuma cópia automática entra.",
+        })
+    }
+
+    /// Crédito por guardar cópia: 1 por pedaço (1 MiB) por dia, com
+    /// prova de armazenamento local conferida; id diário idempotente
+    /// (rodar de novo no mesmo dia não duplica).
+    fn earn_storage_credit(&self, package: &SharedPackage, secret: &str) -> u64 {
+        let proof = storage_proof(&package.manifest, &package.availability);
+        if proof.available_chunks != package.manifest.chunks {
+            return 0;
+        }
+        let amount = (package.manifest.chunks as u64).clamp(1, 1024);
+        let before = self.credit_balance();
+        self.earn_credit(
+            format!(
+                "earn:replica-storage:{}:{}",
+                package.manifest.content_hash,
+                now_secs() / 86_400
+            ),
+            amount,
+            "guardou cópia automática pra rede",
+            &package.manifest.content_hash,
+            secret,
+        );
+        self.credit_balance().saturating_sub(before)
+    }
+
+    /// Item despublicado: cópia automática sai da biblioteca e o espaço
+    /// é liberado. Arquivo que a pessoa guardou por conta própria
+    /// (fora de data/library/<hash>) nunca é apagado daqui.
+    fn cleanup_tombstoned_auto_replicas(&self) -> usize {
+        let hidden = self.tombstoned_hashes();
+        let auto = self.auto_replica_hashes();
+        let doomed: Vec<String> = auto.intersection(&hidden).cloned().collect();
+        if doomed.is_empty() {
+            return 0;
+        }
+        let mut removed_dirs = Vec::new();
+        if let Ok(mut packages) = self.packages.lock() {
+            packages.retain(|package| {
+                if doomed.contains(&package.manifest.content_hash) {
+                    removed_dirs.push(package.directory.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        for directory in removed_dirs {
+            let expected = self
+                .data_directory
+                .join("library")
+                .join(directory.file_name().unwrap_or_default());
+            if directory == expected {
+                let _ = fs::remove_dir_all(&directory);
+            }
+        }
+        if let Ok(mut current) = self.auto_replicas.lock() {
+            for hash in &doomed {
+                current.remove(hash);
+            }
+        }
+        // Meu registro de fonte some junto: não anuncio o que liberei.
+        if let Ok(mut records) = self.catalog_records.lock() {
+            records.retain(|item| {
+                !(doomed.contains(&item.record.content_hash)
+                    && item.record.publisher == self.public_key)
+            });
+        }
+        self.persist_auto_replicas();
+        self.persist_catalog_records();
+        doomed.len()
+    }
+
+    /// Itens que precisam de cópia neste PC: raros (fontes abaixo da
+    /// meta) ou quentes (demanda alta sobe a meta), sem duplicar onde
+    /// já tem, respeitando consentimento, pausa e limites.
+    fn replication_candidates(&self) -> Vec<KnownCatalogItem> {
+        if self.paused.load(Ordering::Relaxed) || self.replica_consent() != Some(true) {
+            return Vec::new();
+        }
+        let Some(limit) = self.replica_limit() else {
+            return Vec::new();
+        };
+        let hidden = self.tombstoned_hashes();
+        let stats = self
+            .stats
+            .lock()
+            .map(|stats| stats.clone())
+            .unwrap_or_default();
+        let local: std::collections::HashSet<String> = self
+            .packages
+            .lock()
+            .map(|packages| {
+                packages
+                    .iter()
+                    .map(|package| package.manifest.content_hash.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let records: Vec<KnownCatalogItem> = self
+            .catalog_records
+            .lock()
+            .map(|records| records.clone())
+            .unwrap_or_default();
+        let mut by_hash: std::collections::HashMap<String, KnownCatalogItem> =
+            std::collections::HashMap::new();
+        for item in records {
+            if hidden.contains(&item.record.content_hash)
+                || local.contains(&item.record.content_hash)
+                || item.source_address.is_empty()
+                || item.record.node_id == self.node_id
+            {
+                continue;
+            }
+            let entry = by_hash
+                .entry(item.record.content_hash.clone())
+                .or_insert_with(|| item.clone());
+            if item.last_seen > entry.last_seen {
+                *entry = item;
+            }
+        }
+        let used = self.auto_replica_bytes();
+        let disk_used = directory_size(&self.data_directory);
+        let disk_free = disk_free_bytes(&self.data_directory);
+        let mut candidates: Vec<(usize, u64, KnownCatalogItem)> = by_hash
+            .into_values()
+            .filter_map(|item| {
+                let copies = self.copies_on_network(&item.record.content_hash);
+                let demand = self.demand_for(&item.record.content_hash, &stats);
+                let target = replica_target(demand);
+                if copies >= target
+                    || used.saturating_add(item.record.size) > limit
+                    || self
+                        .disk_limit()
+                        .is_some_and(|cap| disk_used.saturating_add(item.record.size) > cap)
+                    || disk_free.is_some_and(|free| {
+                        item.record.size.saturating_add(16 * 1024 * 1024) > free
+                    })
+                {
+                    return None;
+                }
+                Some((copies, demand, item))
+            })
+            .collect();
+        // Raro primeiro, depois quente, depois menor (cabe mais cópias).
+        candidates.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then(b.1.cmp(&a.1))
+                .then(a.2.record.size.cmp(&b.2.record.size))
+        });
+        candidates.into_iter().map(|(_, _, item)| item).collect()
+    }
+
+    /// Guarda uma cópia automática a partir dos pedaços fornecidos,
+    /// conferindo hash de cada pedaço, conteúdo inteiro e merkle.
+    fn store_auto_replica<F>(&self, manifest: &Manifest, secret: &str, mut chunk: F) -> Result<bool>
+    where
+        F: FnMut(usize) -> Result<Vec<u8>>,
+    {
+        if self.paused.load(Ordering::Relaxed) {
+            bail!("compartilhamento pausado neste computador");
+        }
+        if self.replica_consent() != Some(true) {
+            bail!("sem consentimento pra guardar cópias automáticas");
+        }
+        let limit = self
+            .replica_limit()
+            .context("sem limite de espaço pras cópias automáticas")?;
+        validate_manifest(manifest)?;
+        if self.tombstoned_hashes().contains(&manifest.content_hash) {
+            bail!("item despublicado não ganha cópia automática");
+        }
+        if self
+            .package_for_hash(Some(&manifest.content_hash))
+            .is_some()
+        {
+            return Ok(false); // já tem aqui: não duplica
+        }
+        if self.auto_replica_bytes().saturating_add(manifest.size) > limit {
+            bail!("não cabe no limite de espaço das cópias automáticas");
+        }
+        if self.disk_limit().is_some_and(|cap| {
+            directory_size(&self.data_directory).saturating_add(manifest.size) > cap
+        }) {
+            bail!("não cabe no limite de disco do Meu PC");
+        }
+        if disk_free_bytes(&self.data_directory)
+            .is_some_and(|free| manifest.size.saturating_add(16 * 1024 * 1024) > free)
+        {
+            bail!("espaço livre insuficiente no disco");
+        }
+        let library = self.data_directory.join("library");
+        fs::create_dir_all(&library)?;
+        let final_package = library.join(&manifest.content_hash);
+        if final_package.exists() {
+            // Cópia já no disco (ex.: execução anterior): só adota se
+            // o manifesto confere, sem baixar de novo.
+            let existing: Manifest =
+                serde_json::from_slice(&fs::read(final_package.join("manifest.json"))?)?;
+            if existing.content_hash != manifest.content_hash
+                || existing.merkle_root != manifest.merkle_root
+            {
+                bail!("já existe outra coisa neste endereço da biblioteca");
+            }
+            let availability = load_or_create_availability(&final_package, &existing)?;
+            if availability.available.iter().any(|item| !item) {
+                bail!("cópia existente está incompleta");
+            }
+            self.add_package(SharedPackage {
+                directory: final_package,
+                manifest: existing.clone(),
+                availability: availability.clone(),
+            });
+            if let Ok(mut auto) = self.auto_replicas.lock() {
+                auto.insert(manifest.content_hash.clone());
+            }
+            self.persist_auto_replicas();
+            self.ensure_local_catalog_records(secret);
+            return Ok(true);
+        }
+        let temporary = library.join(format!(
+            ".tmp-replica-{}-{}",
+            std::process::id(),
+            REQUEST_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let result = (|| -> Result<()> {
+            fs::create_dir_all(temporary.join("chunks"))?;
+            let mut content_hasher = Sha256::new();
+            for index in 0..manifest.chunks {
+                if self.paused.load(Ordering::Relaxed) {
+                    bail!("compartilhamento pausado neste computador");
+                }
+                let bytes = chunk(index)?;
+                if hex_hash(hash(&bytes)) != manifest.chunk_hashes[index] {
+                    bail!("pedaço da cópia veio diferente do hash esperado");
+                }
+                content_hasher.update(&bytes);
+                fs::write(
+                    temporary.join("chunks").join(format!("{index:08}.chunk")),
+                    &bytes,
+                )?;
+            }
+            if hex_hash(content_hasher.finalize().into()) != manifest.content_hash {
+                bail!("conteúdo da cópia não confere com o hash do item");
+            }
+            write_json_atomic(manifest, &temporary.join("manifest.json"))?;
+            let availability = availability_from_manifest(manifest);
+            write_json_atomic(&availability, &temporary.join("availability.json"))?;
+            fs::rename(&temporary, &final_package)?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            let _ = fs::remove_dir_all(&temporary);
+            return Err(error);
+        }
+        let availability = availability_from_manifest(manifest);
+        self.add_package(SharedPackage {
+            directory: final_package,
+            manifest: manifest.clone(),
+            availability,
+        });
+        if let Ok(mut auto) = self.auto_replicas.lock() {
+            auto.insert(manifest.content_hash.clone());
+        }
+        self.persist_auto_replicas();
+        // Anuncio que agora também guardo: viro fonte conhecida da rede.
+        self.ensure_local_catalog_records(secret);
+        Ok(true)
+    }
+
+    /// Rodada de distribuição: libera despublicados, paga o crédito do
+    /// dia por guardar e puxa cópias dos itens que precisam (teto por
+    /// rodada pra não saturar banda/disco de ninguém).
+    fn run_replication(&self, secret: &str) -> ReplicationReport {
+        let mut report = ReplicationReport::default();
+        report.freed = self.cleanup_tombstoned_auto_replicas();
+        if self.paused.load(Ordering::Relaxed) || self.replica_consent() != Some(true) {
+            return report;
+        }
+        let auto = self.auto_replica_hashes();
+        let packages: Vec<SharedPackage> = self
+            .packages
+            .lock()
+            .map(|packages| {
+                packages
+                    .iter()
+                    .filter(|package| auto.contains(&package.manifest.content_hash))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        for package in &packages {
+            report.credits += self.earn_storage_credit(package, secret);
+        }
+        let candidates = self.replication_candidates();
+        report.checked = candidates.len();
+        let mut run_bytes = 0_u64;
+        for candidate in candidates {
+            if report.copied >= 3 {
+                break;
+            }
+            if report.copied > 0
+                && run_bytes.saturating_add(candidate.record.size) > 1024 * 1024 * 1024
+            {
+                break;
+            }
+            let hash = candidate.record.content_hash.clone();
+            let fetched = self.remote_manifest(&hash).and_then(|manifest| {
+                let stored = self.store_auto_replica(&manifest, secret, |index| {
+                    self.remote_chunk(&hash, index, secret)
+                })?;
+                Ok((manifest, stored))
+            });
+            match fetched {
+                Ok((manifest, true)) => {
+                    report.copied += 1;
+                    report.bytes = report.bytes.saturating_add(manifest.size);
+                    run_bytes = run_bytes.saturating_add(manifest.size);
+                    if let Some(package) = self.package_for_hash(Some(&hash)) {
+                        report.credits += self.earn_storage_credit(&package, secret);
+                    }
+                }
+                Ok((_, false)) => report.skipped += 1,
+                Err(_) => report.skipped += 1,
+            }
+        }
+        report
+    }
+
+    fn current_settings(&self) -> LocalSettings {
+        LocalSettings {
+            disk_limit_bytes: self.disk_limit(),
+            rendezvous_servers: Some(self.rendezvous_servers_list()),
+            rendezvous_consent: self.rendezvous_consent(),
+            rendezvous_region: Some(self.rendezvous_region.clone()),
+            chat_nick: self.chat_nick(),
+            replica_consent: self.replica_consent(),
+            replica_limit_bytes: self.replica_limit(),
+        }
+    }
+
+    /// "Guardar cópia da minha conta": arquivo cifrado com a senha
+    /// master. Sem a senha ele não abre; sem o arquivo, esqueceu a
+    /// senha = perdeu a conta (não há servidor pra recuperar).
+    fn export_account_backup(&self, secret: &str, password: &str) -> Result<AccountBackup> {
+        let identity = NodeIdentity {
+            node_id: self.node_id.clone(),
+            secret: secret.to_string(),
+            public_key: self.public_key.clone(),
+        };
+        make_account_backup(
+            &identity,
+            self.chat_nick(),
+            self.current_settings(),
+            password,
+        )
+    }
+
+    /// Restaura a conta do backup neste PC. Conta existente nunca é
+    /// sobrescrita sem confirmação explícita; vale ao reabrir o DB.
+    fn restore_account_backup(
+        &self,
+        backup: &AccountBackup,
+        password: &str,
+        confirm_replace: bool,
+    ) -> Result<AccountBackupPayload> {
+        let payload = open_account_backup(backup, password)?;
+        let identity_path = self
+            .identity_path
+            .lock()
+            .map(|path| path.clone())
+            .unwrap_or_else(|_| PathBuf::from("node-identity.json"));
+        if identity_path.exists() && !confirm_replace {
+            bail!("já existe uma conta neste computador; confirme explicitamente pra substituir");
+        }
+        if let Some(parent) = identity_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        write_identity(&payload.identity, &identity_path)?;
+        if let Some(parent) = self.settings_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        write_json_atomic(&payload.settings, &self.settings_path)?;
+        Ok(payload)
     }
 
     fn status(&self) -> LocalStatus {
@@ -1701,6 +2293,12 @@ impl LocalControl {
                 ));
             }
         }
+        let auto = self.auto_replica_hashes();
+        for item in &mut items {
+            item.copies_on_network = self.copies_on_network(&item.content_hash);
+            item.replica_target = replica_target(self.demand_for(&item.content_hash, &stats));
+            item.auto_replica = auto.contains(&item.content_hash);
+        }
         items
     }
 
@@ -1708,12 +2306,23 @@ impl LocalControl {
         if self.tombstoned_hashes().contains(content_hash) {
             return None;
         }
-        self.catalog_records
+        let mut candidates: Vec<KnownCatalogItem> = self
+            .catalog_records
             .lock()
             .ok()?
             .iter()
-            .find(|item| item.record.content_hash == content_hash)
+            .filter(|item| item.record.content_hash == content_hash)
             .cloned()
+            .collect();
+        // Melhor fonte: endereço conhecido, outro computador, mais recente.
+        candidates.sort_by_key(|item| {
+            (
+                item.source_address.is_empty(),
+                item.record.node_id == self.node_id,
+                std::cmp::Reverse(item.last_seen),
+            )
+        });
+        candidates.into_iter().next()
     }
 
     fn persist_catalog_records(&self) {
@@ -2362,6 +2971,9 @@ fn catalog_item(
         can_edit_meta: meta.is_none_or(|m| m.publisher == my_public_key),
         meta_revision: meta.map(|m| m.revision).unwrap_or(0),
         remote: false,
+        copies_on_network: 0,
+        replica_target: replica_target(0),
+        auto_replica: false,
     }
 }
 
@@ -2427,6 +3039,9 @@ fn remote_catalog_item(
         can_edit_meta: meta.is_some_and(|m| m.publisher == my_public_key),
         meta_revision: meta.map(|m| m.revision).unwrap_or(0),
         remote: true,
+        copies_on_network: 0,
+        replica_target: replica_target(0),
+        auto_replica: false,
     }
 }
 
@@ -2651,7 +3266,7 @@ struct PeerAuditReport {
     peers: Vec<PeerAuditEntry>,
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 struct NodeIdentity {
     node_id: String,
     secret: String,
@@ -2665,6 +3280,23 @@ struct IdentityVault {
     salt: String,
     nonce: String,
     ciphertext: String,
+}
+
+/// Backup da conta pra guardar fora do PC: identidade + nick + ajustes
+/// essenciais, tudo cifrado com a senha master (Argon2 + XChaCha20).
+/// O arquivo sozinho não abre nada; a senha sozinha também não.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+struct AccountBackup {
+    version: String,
+    created_at: u64,
+    vault: IdentityVault,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+struct AccountBackupPayload {
+    identity: NodeIdentity,
+    nick: Option<String>,
+    settings: LocalSettings,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
@@ -4501,7 +5133,7 @@ fn derive_vault_key(password: &str, salt: &[u8]) -> Result<[u8; 32]> {
     Ok(key)
 }
 
-fn encrypt_identity_vault(identity: &NodeIdentity, password: &str) -> Result<IdentityVault> {
+fn encrypt_vault_bytes(plaintext: &[u8], password: &str) -> Result<IdentityVault> {
     if password.chars().count() < 12 {
         bail!("a senha deve ter pelo menos 12 caracteres");
     }
@@ -4512,9 +5144,8 @@ fn encrypt_identity_vault(identity: &NodeIdentity, password: &str) -> Result<Ide
     let mut key = derive_vault_key(password, &salt)?;
     let cipher = XChaCha20Poly1305::new_from_slice(&key)
         .map_err(|_| anyhow::anyhow!("chave do cofre inválida"))?;
-    let plaintext = serde_json::to_vec(identity)?;
     let ciphertext = cipher
-        .encrypt(XNonce::from_slice(&nonce), plaintext.as_ref())
+        .encrypt(XNonce::from_slice(&nonce), plaintext)
         .map_err(|_| anyhow::anyhow!("não foi possível cifrar o cofre"))?;
     key.zeroize();
     Ok(IdentityVault {
@@ -4525,7 +5156,11 @@ fn encrypt_identity_vault(identity: &NodeIdentity, password: &str) -> Result<Ide
     })
 }
 
-fn decrypt_identity_vault(vault: &IdentityVault, password: &str) -> Result<NodeIdentity> {
+fn encrypt_identity_vault(identity: &NodeIdentity, password: &str) -> Result<IdentityVault> {
+    encrypt_vault_bytes(&serde_json::to_vec(identity)?, password)
+}
+
+fn decrypt_vault_bytes(vault: &IdentityVault, password: &str) -> Result<Vec<u8>> {
     if vault.version != IDENTITY_VAULT_VERSION {
         bail!("versão do cofre de identidade não suportada");
     }
@@ -4542,14 +5177,73 @@ fn decrypt_identity_vault(vault: &IdentityVault, password: &str) -> Result<NodeI
         .decrypt(XNonce::from_slice(&nonce), ciphertext.as_ref())
         .map_err(|_| anyhow::anyhow!("senha incorreta ou cofre adulterado"))?;
     key.zeroize();
-    let identity: NodeIdentity =
-        serde_json::from_slice(&plaintext).context("identidade dentro do cofre inválida")?;
+    Ok(plaintext)
+}
+
+fn validate_node_identity(identity: &NodeIdentity) -> Result<()> {
     let secret = decode_hash(&identity.secret, "secret")?;
     let public = hex::encode(SigningKey::from_bytes(&secret).verifying_key().to_bytes());
     if public != identity.public_key || identity.node_id != hex_hash(hash(&hex::decode(&public)?)) {
-        bail!("identidade do cofre não corresponde à chave pública");
+        bail!("identidade não corresponde à chave pública");
     }
+    Ok(())
+}
+
+fn decrypt_identity_vault(vault: &IdentityVault, password: &str) -> Result<NodeIdentity> {
+    let plaintext = decrypt_vault_bytes(vault, password)?;
+    let identity: NodeIdentity =
+        serde_json::from_slice(&plaintext).context("identidade dentro do cofre inválida")?;
+    validate_node_identity(&identity)?;
     Ok(identity)
+}
+
+/// Exporta a conta inteira cifrada com a senha master escolhida.
+fn make_account_backup(
+    identity: &NodeIdentity,
+    nick: Option<String>,
+    settings: LocalSettings,
+    password: &str,
+) -> Result<AccountBackup> {
+    validate_node_identity(identity)?;
+    if let Some(nick) = &nick {
+        sanitize_chat_nick(nick)?;
+    }
+    let payload = AccountBackupPayload {
+        identity: identity.clone(),
+        nick,
+        settings,
+    };
+    Ok(AccountBackup {
+        version: "db-account-backup/1".into(),
+        created_at: now_secs(),
+        vault: encrypt_vault_bytes(&serde_json::to_vec(&payload)?, password)?,
+    })
+}
+
+/// Abre o backup com a senha: senha errada ou arquivo adulterado falha
+/// sem revelar nada (cifra autenticada).
+fn open_account_backup(backup: &AccountBackup, password: &str) -> Result<AccountBackupPayload> {
+    if backup.version != "db-account-backup/1" {
+        bail!("arquivo de backup em formato desconhecido");
+    }
+    let plaintext = decrypt_vault_bytes(&backup.vault, password)
+        .map_err(|_| anyhow::anyhow!("senha incorreta ou arquivo de backup adulterado"))?;
+    let payload: AccountBackupPayload =
+        serde_json::from_slice(&plaintext).context("conteúdo do backup inválido")?;
+    validate_node_identity(&payload.identity)?;
+    if let Some(nick) = &payload.nick {
+        sanitize_chat_nick(nick)?;
+    }
+    if let Some(servers) = &payload.settings.rendezvous_servers {
+        if servers.len() > 16
+            || servers
+                .iter()
+                .any(|server| !valid_rendezvous_server_address(server))
+        {
+            bail!("ajustes dentro do backup estão inválidos");
+        }
+    }
+    Ok(payload)
 }
 
 fn read_identity_vault(path: &Path) -> Result<NodeIdentity> {
@@ -7030,6 +7724,8 @@ impl LocalControl {
                 rendezvous_consent: self.rendezvous_consent(),
                 rendezvous_region: Some(self.rendezvous_region.clone()),
                 chat_nick: Some(clean.clone()),
+                replica_consent: self.replica_consent(),
+                replica_limit_bytes: self.replica_limit(),
             },
             &self.settings_path,
         )?;
@@ -8460,10 +9156,12 @@ impl LocalControl {
                 continue;
             }
             if let Ok(mut records) = self.catalog_records.lock() {
-                match records
-                    .iter_mut()
-                    .find(|item| item.record.content_hash == record.content_hash)
-                {
+                // Cada computador que guarda tem seu registro assinado:
+                // é assim que a rede conta quantas cópias existem.
+                match records.iter_mut().find(|item| {
+                    item.record.content_hash == record.content_hash
+                        && item.record.publisher == record.publisher
+                }) {
                     None => {
                         records.push(KnownCatalogItem {
                             record,
@@ -8475,18 +9173,18 @@ impl LocalControl {
                         report.catalog += 1;
                     }
                     Some(existing) => {
-                        let incoming_wins = (record.updated_at, &record.publisher)
-                            < (existing.record.updated_at, &existing.record.publisher);
-                        if incoming_wins {
+                        if record.updated_at > existing.record.updated_at {
                             existing.record = record;
                             report.catalog += 1;
                         }
-                        if !source_address.is_empty() {
+                        if !source_address.is_empty()
+                            && existing.record.publisher == bundle.from_public_key
+                        {
                             existing.source_address = source_address.to_string();
                             existing.source_public_key = bundle.from_public_key.clone();
                             existing.source_node_id = bundle.from_node_id.clone();
-                            existing.last_seen = now_secs();
                         }
+                        existing.last_seen = now_secs();
                     }
                 }
             }
@@ -12494,6 +13192,115 @@ fn serve_connection(
                     }
                 }
             }
+            ("GET", "/local/v1/replication") => {
+                local_json(&mut stream, control.replication_view(), origin)
+            }
+            ("POST", "/local/v1/replication") => {
+                let length = content_length.unwrap_or(0) as usize;
+                let body = read_exact_body(&mut stream, &initial_body, length, 16 * 1024)?;
+                #[derive(Deserialize)]
+                struct ReplicationEdit {
+                    action: String,
+                    #[serde(default)]
+                    consent: bool,
+                    #[serde(default)]
+                    limit_bytes: Option<u64>,
+                }
+                match serde_json::from_slice::<ReplicationEdit>(&body) {
+                    Ok(edit) if edit.action == "settings" => {
+                        match control.set_replica_settings(edit.consent, edit.limit_bytes) {
+                            Ok(()) => local_json(&mut stream, control.replication_view(), origin),
+                            Err(error) => local_error(
+                                &mut stream,
+                                "400 Bad Request",
+                                &error.to_string(),
+                                origin,
+                            ),
+                        }
+                    }
+                    Ok(edit) if edit.action == "run" => {
+                        let report = control.run_replication(secret);
+                        local_json(
+                            &mut stream,
+                            serde_json::json!({"ok": true, "report": report, "view": control.replication_view()}),
+                            origin,
+                        )
+                    }
+                    _ => local_error(&mut stream, "400 Bad Request", "pedido inválido", origin),
+                }
+            }
+            ("POST", "/local/v1/identity-backup") => {
+                let length = content_length.unwrap_or(0) as usize;
+                let body = read_exact_body(&mut stream, &initial_body, length, 16 * 1024)?;
+                #[derive(Deserialize)]
+                struct BackupRequest {
+                    password: String,
+                }
+                match serde_json::from_slice::<BackupRequest>(&body) {
+                    Ok(request) => match control.export_account_backup(secret, &request.password) {
+                        Ok(backup) => local_json(
+                            &mut stream,
+                            serde_json::json!({
+                                "ok": true,
+                                "filename": "db-universal-minha-conta.json",
+                                "backup": backup,
+                                "warning": "Guarde este arquivo e a senha master em lugares seguros. Esqueceu a senha e perdeu o arquivo = perdeu a conta; ninguém consegue recuperar.",
+                            }),
+                            origin,
+                        ),
+                        Err(error) => {
+                            local_error(&mut stream, "400 Bad Request", &error.to_string(), origin)
+                        }
+                    },
+                    Err(_) => {
+                        local_error(&mut stream, "400 Bad Request", "pedido inválido", origin)
+                    }
+                }
+            }
+            ("POST", "/local/v1/identity-restore") => {
+                let length = content_length.unwrap_or(0) as usize;
+                let body = read_exact_body(&mut stream, &initial_body, length, 256 * 1024)?;
+                #[derive(Deserialize)]
+                struct RestoreRequest {
+                    backup: AccountBackup,
+                    password: String,
+                    #[serde(default)]
+                    confirm_replace: bool,
+                }
+                match serde_json::from_slice::<RestoreRequest>(&body) {
+                    Ok(request) => match control.restore_account_backup(
+                        &request.backup,
+                        &request.password,
+                        request.confirm_replace,
+                    ) {
+                        Ok(payload) => local_json(
+                            &mut stream,
+                            serde_json::json!({
+                                "ok": true,
+                                "node_id": payload.identity.node_id,
+                                "nick": payload.nick,
+                                "restart_required": true,
+                                "note": "Conta restaurada. Feche e abra o DB Universal pra entrar com ela.",
+                            }),
+                            origin,
+                        ),
+                        Err(error) => {
+                            let status = if error.to_string().contains("confirme explicitamente") {
+                                "409 Conflict"
+                            } else {
+                                "400 Bad Request"
+                            };
+                            local_error(&mut stream, status, &error.to_string(), origin)
+                        }
+                    },
+                    Err(_) => local_error(
+                        &mut stream,
+                        "400 Bad Request",
+                        "arquivo de backup inválido",
+                        origin,
+                    ),
+                }
+            }
             ("GET", "/local/v1/admin") => match control.admin_view(secret) {
                 Ok(view) => local_json(&mut stream, view, origin),
                 Err(error) => local_error(
@@ -13294,6 +14101,11 @@ fn serve(
         &node_id,
         &public_key,
     );
+    if let Ok(mut path) = control.identity_path.lock() {
+        *path = identity_path
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("node-identity.json"));
+    }
     let advertised = bind.to_string();
     let discovery_node_id = node_id.clone();
     let discovery_public_key = public_key.clone();
@@ -13464,6 +14276,18 @@ fn serve(
             thread::sleep(std::time::Duration::from_secs(15));
             let _ = control.sync_known_peers(&secret);
             thread::sleep(std::time::Duration::from_secs(45));
+        });
+    }
+    // Distribuição automática de cópias: rodada periódica separada da
+    // sincronização (baixar cópia pode demorar); só com consentimento,
+    // respeitando pausa e limites — run_replication confere tudo.
+    {
+        let control = Arc::clone(&control);
+        let secret = secret.clone();
+        thread::spawn(move || loop {
+            thread::sleep(std::time::Duration::from_secs(30));
+            let _ = control.run_replication(&secret);
+            thread::sleep(std::time::Duration::from_secs(270));
         });
     }
     eprintln!(
@@ -19341,6 +20165,234 @@ mod tests {
             control_server.admin_view(&server.secret).unwrap()["master_short"],
             before
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+    fn replica_test_record(
+        identity: &NodeIdentity,
+        manifest: &Manifest,
+        address: &str,
+    ) -> KnownCatalogItem {
+        let mut record = CatalogRecord {
+            version: "db-catalog/1".into(),
+            title: manifest.name.clone(),
+            kind: manifest.kind.clone(),
+            content_hash: manifest.content_hash.clone(),
+            merkle_root: manifest.merkle_root.clone(),
+            size: manifest.size,
+            chunk_size: manifest.chunk_size,
+            chunks: manifest.chunks,
+            publisher: identity.public_key.clone(),
+            node_id: identity.node_id.clone(),
+            updated_at: now_secs(),
+            signature: String::new(),
+        };
+        record.signature = sign_with(&identity.secret, &catalog_record_payload(&record)).unwrap();
+        KnownCatalogItem {
+            record,
+            source_address: address.into(),
+            source_public_key: identity.public_key.clone(),
+            source_node_id: identity.node_id.clone(),
+            last_seen: now_secs(),
+        }
+    }
+
+    #[test]
+    fn replication_rare_hot_consent_space_tombstone_and_credit() {
+        // Meta adaptativa: raro mira 3, quente mira mais, com teto.
+        assert_eq!(replica_target(0), 3);
+        assert_eq!(replica_target(10), 5);
+        assert_eq!(replica_target(60), 8);
+        assert_eq!(replica_target(10_000), 12);
+
+        let root = std::env::temp_dir().join(format!(
+            "db-replica-test-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let content = vec![9_u8; CHUNK_SIZE + 10];
+        let manifest = manifest_from_bytes("jogo-raro.zip".into(), &content);
+        let other = manifest_from_bytes("outro.zip".into(), b"outro");
+        let source = rendezvous_test_identity(0xa1);
+        let node_a = rendezvous_test_identity(0xa2);
+        let node_b = rendezvous_test_identity(0xa3);
+        let node_c = rendezvous_test_identity(0xa4);
+        let control_a = chat_test_control(&root, "a", &node_a, &other);
+        let control_b = chat_test_control(&root, "b", &node_b, &other);
+        let control_c = chat_test_control(&root, "c", &node_c, &other);
+        let chunk = |index: usize| -> Result<Vec<u8>> {
+            let start = index * CHUNK_SIZE;
+            Ok(content[start..(start + CHUNK_SIZE).min(content.len())].to_vec())
+        };
+        for control in [&control_a, &control_b, &control_c] {
+            control
+                .catalog_records
+                .lock()
+                .unwrap()
+                .push(replica_test_record(&source, &manifest, "127.0.0.1:7000"));
+        }
+
+        // Sem consentimento: não é candidato e não guarda.
+        assert!(control_a.replication_candidates().is_empty());
+        assert!(control_a
+            .store_auto_replica(&manifest, &node_a.secret, chunk)
+            .is_err());
+        // Com consentimento mas sem espaço no limite: não guarda.
+        control_a
+            .set_replica_settings(true, Some(1024 * 1024))
+            .unwrap();
+        assert!(control_a.replication_candidates().is_empty());
+        assert!(control_a
+            .store_auto_replica(&manifest, &node_a.secret, chunk)
+            .is_err());
+        // Com espaço: guarda conferido, vira fonte e ganha crédito.
+        control_a
+            .set_replica_settings(true, Some(64 * 1024 * 1024))
+            .unwrap();
+        assert!(control_a
+            .store_auto_replica(&manifest, &node_a.secret, chunk)
+            .unwrap());
+        assert_eq!(control_a.copies_on_network(&manifest.content_hash), 2);
+        let package = control_a
+            .package_for_hash(Some(&manifest.content_hash))
+            .unwrap();
+        assert_eq!(control_a.earn_storage_credit(&package, &node_a.secret), 2);
+        // Mesmo dia de novo não duplica o crédito de guardar.
+        assert_eq!(control_a.earn_storage_credit(&package, &node_a.secret), 0);
+        assert_eq!(control_a.credit_balance(), 2);
+        // Já tem aqui: não duplica a cópia.
+        assert!(!control_a
+            .store_auto_replica(&manifest, &node_a.secret, chunk)
+            .unwrap());
+
+        // B guarda a terceira cópia; C já vê a meta rara atingida.
+        control_b
+            .catalog_records
+            .lock()
+            .unwrap()
+            .push(replica_test_record(&node_a, &manifest, "127.0.0.1:7001"));
+        control_b
+            .set_replica_settings(true, Some(64 * 1024 * 1024))
+            .unwrap();
+        assert!(control_b
+            .store_auto_replica(&manifest, &node_b.secret, chunk)
+            .unwrap());
+        for identity in [&node_a, &node_b] {
+            control_c
+                .catalog_records
+                .lock()
+                .unwrap()
+                .push(replica_test_record(identity, &manifest, "127.0.0.1:7002"));
+        }
+        control_c
+            .set_replica_settings(true, Some(64 * 1024 * 1024))
+            .unwrap();
+        assert_eq!(control_c.copies_on_network(&manifest.content_hash), 3);
+        assert!(control_c.replication_candidates().is_empty());
+        // Item quente: demanda alta sobe a meta e C volta a ser candidato.
+        control_c.stats.lock().unwrap().downloads.insert(
+            manifest.content_hash.clone(),
+            DownloadCounts {
+                local: 60,
+                served: 0,
+            },
+        );
+        assert_eq!(
+            control_c
+                .catalog_items()
+                .iter()
+                .find(|item| item.content_hash == manifest.content_hash)
+                .unwrap()
+                .replica_target,
+            8
+        );
+        assert_eq!(control_c.replication_candidates().len(), 1);
+
+        // Tombstone libera a cópia automática e o espaço.
+        control_a.ensure_admin(&node_a.secret).unwrap();
+        control_a
+            .admin
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .tombstones
+            .push(Tombstone {
+                version: "db-tombstone/1".into(),
+                tombstone_id: "teste".into(),
+                policy_id: String::new(),
+                content_hash: manifest.content_hash.clone(),
+                reason: "denúncia".into(),
+                created_at: now_secs(),
+                signer: node_a.public_key.clone(),
+                signature: String::new(),
+            });
+        assert_eq!(control_a.cleanup_tombstoned_auto_replicas(), 1);
+        assert!(control_a
+            .package_for_hash(Some(&manifest.content_hash))
+            .is_none());
+        assert_eq!(control_a.auto_replica_bytes(), 0);
+        assert!(!root
+            .join("a/data/library")
+            .join(&manifest.content_hash)
+            .exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn account_backup_export_restore_wrong_password_and_replace_guard() {
+        let root = std::env::temp_dir().join(format!(
+            "db-backup-test-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let manifest = manifest_from_bytes("jogo.zip".into(), b"conteudo");
+        let identity = rendezvous_test_identity(0xb1);
+        let other = rendezvous_test_identity(0xb2);
+        let control = chat_test_control(&root, "origem", &identity, &manifest);
+        control
+            .set_replica_settings(true, Some(10 * 1024 * 1024))
+            .unwrap();
+        *control.chat_nick.lock().unwrap() = Some("rafael".into());
+
+        // Senha curta não exporta; senha certa exporta cifrado.
+        assert!(control
+            .export_account_backup(&identity.secret, "curta")
+            .is_err());
+        let backup = control
+            .export_account_backup(&identity.secret, "senha-master-forte")
+            .unwrap();
+        let serialized = serde_json::to_string(&backup).unwrap();
+        assert!(!serialized.contains(&identity.secret));
+        assert!(!serialized.contains("rafael"));
+
+        // Senha errada falha; certa abre com nick e ajustes.
+        assert!(open_account_backup(&backup, "senha-errada-demais").is_err());
+        let payload = open_account_backup(&backup, "senha-master-forte").unwrap();
+        assert_eq!(payload.identity.node_id, identity.node_id);
+        assert_eq!(payload.nick.as_deref(), Some("rafael"));
+        assert_eq!(payload.settings.replica_consent, Some(true));
+
+        // Nó novo restaura; conta existente exige confirmação explícita.
+        let fresh = chat_test_control(&root, "novo", &other, &manifest);
+        let identity_path = root.join("novo/data/identity.json");
+        *fresh.identity_path.lock().unwrap() = identity_path.clone();
+        let restored = fresh
+            .restore_account_backup(&backup, "senha-master-forte", false)
+            .unwrap();
+        assert_eq!(restored.identity.public_key, identity.public_key);
+        assert_eq!(
+            read_identity(&identity_path).unwrap().node_id,
+            identity.node_id
+        );
+        assert!(fresh
+            .restore_account_backup(&backup, "senha-master-forte", false)
+            .is_err());
+        assert!(fresh
+            .restore_account_backup(&backup, "senha-errada-demais", true)
+            .is_err());
+        fresh
+            .restore_account_backup(&backup, "senha-master-forte", true)
+            .unwrap();
         fs::remove_dir_all(root).unwrap();
     }
 }
