@@ -39,6 +39,16 @@ main{max-width:1240px;margin:auto;padding:24px 20px 70px}
 .steps{display:grid;grid-template-columns:repeat(3,1fr);gap:14px;margin-top:16px}.step{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:17px}.step b{color:var(--accent)}.step p{color:var(--muted);margin:5px 0 0}
 details{margin-top:42px;background:var(--panel);border:1px solid var(--line);border-radius:var(--radius)}summary{cursor:pointer;padding:18px;font-weight:900}details .inside{padding:0 18px 18px;color:var(--muted)}details input{background:#0d1422;color:var(--text);border:1px solid var(--line);border-radius:10px;padding:10px 12px;min-width:min(320px,80vw)}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0d1422;border:1px solid #ffffff12;border-radius:12px;padding:14px;font-size:13px;max-height:340px;overflow:auto}
 .modal{position:fixed;inset:0;z-index:50;display:none;place-items:center;background:#04070ccc;padding:18px}.modal.show{display:grid}.dialog{width:min(560px,100%);background:var(--panel);border:1px solid var(--line);border-radius:24px;padding:30px;box-shadow:0 30px 90px #000a}.dialog .icon{font-size:52px}.dialog h2{font-size:30px;letter-spacing:-.03em;margin:10px 0}.dialog p{color:var(--muted);font-size:17px}.dots{display:flex;gap:7px;margin:22px 0}.dots i{width:28px;height:6px;border-radius:99px;background:#ffffff22}.dots i.on{background:var(--accent)}.dialog-actions{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.donate-box{display:grid;grid-template-columns:1fr auto;gap:20px;align-items:center;background:linear-gradient(135deg,#2a2110,#17130a);border:1px solid #ffc46b55;border-radius:var(--radius);padding:22px}
+.donate-box h3{margin:0 0 8px;font-size:23px}.donate-box p{color:var(--muted);margin:0 0 14px}
+.pix-key{font-family:ui-monospace,monospace;background:#0d1422;border:1px solid var(--line);border-radius:10px;padding:11px 13px;overflow-wrap:anywhere;margin-bottom:12px}
+.qr{background:#fff;border-radius:16px;padding:10px;width:218px;height:218px}.qr svg{width:100%;height:100%;display:block}
+.donate-actions{display:flex;gap:9px;flex-wrap:wrap}.donate-form{display:flex;gap:9px;flex-wrap:wrap;margin-top:14px}
+.donate-form input{background:#0d1422;color:var(--text);border:1px solid var(--line);border-radius:12px;padding:11px 14px;min-width:min(260px,80vw)}
+.supporters{color:var(--muted);margin-top:14px}.supporters b{color:var(--warn)}
+#donateModal .dialog{width:min(620px,100%)}#donateQrWrap{display:none;text-align:center;margin:16px 0}
+#donateQrWrap.show{display:block}#donateQrWrap .qr{margin:auto}
+@media(max-width:700px){.donate-box{grid-template-columns:1fr}.donate-box .qr{margin:auto}}
 .toast{position:fixed;left:50%;bottom:24px;transform:translate(-50%,90px);z-index:60;background:#eafff7;color:#06231a;font-weight:800;padding:14px 19px;border-radius:14px;box-shadow:0 18px 50px #0009;transition:transform .25s;max-width:92vw;text-align:center}.toast.show{transform:translate(-50%,0)}
 footer{text-align:center;color:var(--muted);padding:28px;border-top:1px solid #ffffff10}
 @media(max-width:850px){.meters{grid-template-columns:1fr 1fr}.steps{grid-template-columns:1fr}.hero{padding-top:18px}}
@@ -48,7 +58,7 @@ footer{text-align:center;color:var(--muted);padding:28px;border-top:1px solid #f
 <body>
 <header><div class="bar">
   <div class="logo"><span class="logo-mark">DB</span> DB Universal</div>
-  <nav aria-label="Áreas"><a href="#loja">Loja</a><a href="#biblioteca">Minha biblioteca</a><a href="#creditos">Meus créditos</a><a href="#adicionar">Adicionar arquivo ou pasta</a></nav>
+  <nav aria-label="Áreas"><a href="#loja">Loja</a><a href="#biblioteca">Minha biblioteca</a><a href="#creditos">Meus créditos</a><a href="#adicionar">Adicionar arquivo ou pasta</a><a href="#apoiar">💛 Apoiar o criador</a></nav>
   <div class="spacer"></div>
   <span class="status-pill"><span class="dot" id="statusDot"></span><span id="statusText">Procurando o programa…</span></span>
   <button class="ghost" id="openTutorial" type="button">Como funciona?</button>
@@ -131,6 +141,28 @@ footer{text-align:center;color:var(--muted);padding:28px;border-top:1px solid #f
     </div>
   </section>
 
+
+  <section id="apoiar">
+    <div class="section-head"><div><h2>💛 Apoiar o criador</h2><p>Doação voluntária, separada dos créditos da rede: crédito é prioridade no download, doação é ajuda direta pra quem desenvolve.</p></div></div>
+    <div class="donate-box">
+      <div>
+        <h3>O DB Universal é gratuito e feito por uma pessoa só.</h3>
+        <p>Se ele te ajudou, considere doar qualquer valor via Pix — sem valor obrigatório, qualquer ajuda conta pra manter e melhorar o projeto. <b>Coloque seu nick na descrição da doação</b> pra eu saber quem apoiou e remover a mensagem de abertura pra você.</p>
+        <div class="pix-key" id="pixKey">3ab619ff-209d-4017-bc3f-e36bd4ee7624</div>
+        <div class="donate-actions">
+          <button class="primary" id="copyPixKey" type="button">Copiar chave Pix</button>
+          <button id="copyPixPayload" type="button">Copiar Pix copia e cola</button>
+        </div>
+        <form class="donate-form" id="donatedForm">
+          <input id="donorNick" placeholder="Seu nick (o mesmo da doação)" aria-label="Seu nick" maxlength="40" autocomplete="off">
+          <button type="submit">Já doei 💛</button>
+        </form>
+        <p class="supporters" id="supporters"></p>
+      </div>
+      <div class="qr" role="img" aria-label="QR code Pix para doar ao criador do DB Universal"><svg viewBox="0 0 57 57" xmlns="http://www.w3.org/2000/svg"><rect width="57" height="57" fill="#fff"/><g transform="translate(4 4)" fill="#000"><path d="M0 0h7v1h-7zM8 0h1v1h-1zM11 0h1v1h-1zM13 0h1v1h-1zM18 0h1v1h-1zM21 0h3v1h-3zM25 0h2v1h-2zM28 0h3v1h-3zM32 0h1v1h-1zM34 0h2v1h-2zM37 0h1v1h-1zM40 0h1v1h-1zM42 0h7v1h-7zM0 1h1v1h-1zM6 1h1v1h-1zM8 1h2v1h-2zM12 1h3v1h-3zM16 1h1v1h-1zM18 1h1v1h-1zM21 1h4v1h-4zM26 1h1v1h-1zM29 1h4v1h-4zM35 1h6v1h-6zM42 1h1v1h-1zM48 1h1v1h-1zM0 2h1v1h-1zM2 2h3v1h-3zM6 2h1v1h-1zM8 2h3v1h-3zM15 2h1v1h-1zM17 2h1v1h-1zM19 2h8v1h-8zM28 2h1v1h-1zM30 2h2v1h-2zM33 2h3v1h-3zM37 2h1v1h-1zM39 2h2v1h-2zM42 2h1v1h-1zM44 2h3v1h-3zM48 2h1v1h-1zM0 3h1v1h-1zM2 3h3v1h-3zM6 3h1v1h-1zM10 3h1v1h-1zM12 3h5v1h-5zM19 3h2v1h-2zM24 3h1v1h-1zM26 3h3v1h-3zM31 3h2v1h-2zM36 3h1v1h-1zM39 3h1v1h-1zM42 3h1v1h-1zM44 3h3v1h-3zM48 3h1v1h-1zM0 4h1v1h-1zM2 4h3v1h-3zM6 4h1v1h-1zM8 4h1v1h-1zM12 4h2v1h-2zM15 4h2v1h-2zM20 4h7v1h-7zM30 4h4v1h-4zM36 4h2v1h-2zM42 4h1v1h-1zM44 4h3v1h-3zM48 4h1v1h-1zM0 5h1v1h-1zM6 5h1v1h-1zM9 5h7v1h-7zM19 5h1v1h-1zM22 5h1v1h-1zM26 5h1v1h-1zM29 5h1v1h-1zM35 5h1v1h-1zM37 5h2v1h-2zM42 5h1v1h-1zM48 5h1v1h-1zM0 6h7v1h-7zM8 6h1v1h-1zM10 6h1v1h-1zM12 6h1v1h-1zM14 6h1v1h-1zM16 6h1v1h-1zM18 6h1v1h-1zM20 6h1v1h-1zM22 6h1v1h-1zM24 6h1v1h-1zM26 6h1v1h-1zM28 6h1v1h-1zM30 6h1v1h-1zM32 6h1v1h-1zM34 6h1v1h-1zM36 6h1v1h-1zM38 6h1v1h-1zM40 6h1v1h-1zM42 6h7v1h-7zM10 7h1v1h-1zM12 7h1v1h-1zM15 7h8v1h-8zM26 7h3v1h-3zM30 7h2v1h-2zM35 7h1v1h-1zM37 7h2v1h-2zM40 7h1v1h-1zM0 8h1v1h-1zM3 8h10v1h-10zM17 8h2v1h-2zM20 8h1v1h-1zM22 8h7v1h-7zM36 8h2v1h-2zM41 8h1v1h-1zM44 8h1v1h-1zM46 8h3v1h-3zM0 9h1v1h-1zM2 9h1v1h-1zM5 9h1v1h-1zM7 9h1v1h-1zM10 9h1v1h-1zM12 9h5v1h-5zM20 9h1v1h-1zM22 9h3v1h-3zM26 9h2v1h-2zM29 9h2v1h-2zM33 9h3v1h-3zM38 9h1v1h-1zM40 9h1v1h-1zM42 9h2v1h-2zM45 9h2v1h-2zM1 10h1v1h-1zM6 10h3v1h-3zM11 10h8v1h-8zM21 10h1v1h-1zM23 10h3v1h-3zM29 10h1v1h-1zM31 10h7v1h-7zM39 10h3v1h-3zM44 10h1v1h-1zM48 10h1v1h-1zM0 11h1v1h-1zM3 11h3v1h-3zM8 11h1v1h-1zM10 11h1v1h-1zM12 11h3v1h-3zM16 11h1v1h-1zM18 11h2v1h-2zM21 11h2v1h-2zM24 11h2v1h-2zM27 11h1v1h-1zM30 11h1v1h-1zM32 11h1v1h-1zM34 11h1v1h-1zM39 11h6v1h-6zM46 11h2v1h-2zM1 12h1v1h-1zM3 12h2v1h-2zM6 12h2v1h-2zM9 12h2v1h-2zM12 12h5v1h-5zM19 12h4v1h-4zM24 12h2v1h-2zM28 12h1v1h-1zM30 12h1v1h-1zM32 12h3v1h-3zM36 12h3v1h-3zM42 12h3v1h-3zM48 12h1v1h-1zM0 13h3v1h-3zM4 13h2v1h-2zM7 13h2v1h-2zM12 13h1v1h-1zM15 13h2v1h-2zM18 13h1v1h-1zM21 13h2v1h-2zM24 13h4v1h-4zM29 13h3v1h-3zM37 13h2v1h-2zM42 13h1v1h-1zM44 13h2v1h-2zM47 13h1v1h-1zM1 14h1v1h-1zM4 14h1v1h-1zM6 14h1v1h-1zM11 14h2v1h-2zM14 14h4v1h-4zM19 14h3v1h-3zM24 14h1v1h-1zM26 14h2v1h-2zM30 14h1v1h-1zM32 14h1v1h-1zM36 14h1v1h-1zM38 14h4v1h-4zM43 14h2v1h-2zM48 14h1v1h-1zM0 15h2v1h-2zM3 15h3v1h-3zM7 15h3v1h-3zM11 15h1v1h-1zM17 15h3v1h-3zM21 15h1v1h-1zM23 15h1v1h-1zM26 15h1v1h-1zM28 15h2v1h-2zM32 15h4v1h-4zM38 15h1v1h-1zM43 15h1v1h-1zM46 15h1v1h-1zM48 15h1v1h-1zM0 16h3v1h-3zM5 16h3v1h-3zM9 16h2v1h-2zM13 16h5v1h-5zM19 16h1v1h-1zM21 16h1v1h-1zM23 16h3v1h-3zM28 16h2v1h-2zM31 16h1v1h-1zM33 16h1v1h-1zM35 16h3v1h-3zM40 16h1v1h-1zM42 16h1v1h-1zM44 16h1v1h-1zM46 16h3v1h-3zM1 17h4v1h-4zM8 17h1v1h-1zM14 17h1v1h-1zM16 17h1v1h-1zM22 17h1v1h-1zM24 17h2v1h-2zM32 17h1v1h-1zM34 17h1v1h-1zM40 17h1v1h-1zM42 17h1v1h-1zM46 17h1v1h-1zM4 18h1v1h-1zM6 18h1v1h-1zM9 18h1v1h-1zM12 18h1v1h-1zM15 18h1v1h-1zM24 18h3v1h-3zM29 18h2v1h-2zM33 18h2v1h-2zM36 18h1v1h-1zM39 18h3v1h-3zM43 18h6v1h-6zM1 19h2v1h-2zM4 19h1v1h-1zM8 19h3v1h-3zM13 19h3v1h-3zM17 19h1v1h-1zM21 19h1v1h-1zM23 19h1v1h-1zM27 19h2v1h-2zM30 19h6v1h-6zM37 19h3v1h-3zM48 19h1v1h-1zM0 20h1v1h-1zM2 20h1v1h-1zM6 20h1v1h-1zM9 20h1v1h-1zM11 20h1v1h-1zM14 20h2v1h-2zM20 20h2v1h-2zM24 20h6v1h-6zM33 20h1v1h-1zM36 20h2v1h-2zM42 20h2v1h-2zM48 20h1v1h-1zM0 21h2v1h-2zM3 21h1v1h-1zM5 21h1v1h-1zM8 21h2v1h-2zM11 21h3v1h-3zM20 21h1v1h-1zM22 21h2v1h-2zM25 21h1v1h-1zM28 21h3v1h-3zM33 21h4v1h-4zM38 21h1v1h-1zM40 21h1v1h-1zM42 21h1v1h-1zM44 21h4v1h-4zM0 22h2v1h-2zM4 22h5v1h-5zM10 22h4v1h-4zM15 22h3v1h-3zM20 22h8v1h-8zM29 22h1v1h-1zM31 22h4v1h-4zM36 22h2v1h-2zM40 22h9v1h-9zM1 23h2v1h-2zM4 23h1v1h-1zM8 23h5v1h-5zM14 23h1v1h-1zM18 23h1v1h-1zM22 23h1v1h-1zM26 23h2v1h-2zM30 23h6v1h-6zM40 23h1v1h-1zM44 23h1v1h-1zM46 23h3v1h-3zM1 24h1v1h-1zM4 24h1v1h-1zM6 24h1v1h-1zM8 24h3v1h-3zM12 24h1v1h-1zM18 24h1v1h-1zM21 24h2v1h-2zM24 24h1v1h-1zM26 24h8v1h-8zM36 24h1v1h-1zM38 24h1v1h-1zM40 24h1v1h-1zM42 24h1v1h-1zM44 24h2v1h-2zM47 24h2v1h-2zM3 25h2v1h-2zM8 25h1v1h-1zM10 25h2v1h-2zM13 25h1v1h-1zM15 25h3v1h-3zM19 25h2v1h-2zM22 25h1v1h-1zM26 25h2v1h-2zM30 25h1v1h-1zM37 25h2v1h-2zM40 25h1v1h-1zM44 25h1v1h-1zM0 26h1v1h-1zM2 26h8v1h-8zM11 26h1v1h-1zM19 26h2v1h-2zM22 26h5v1h-5zM28 26h2v1h-2zM31 26h1v1h-1zM33 26h1v1h-1zM36 26h1v1h-1zM38 26h1v1h-1zM40 26h5v1h-5zM47 26h2v1h-2zM2 27h2v1h-2zM7 27h2v1h-2zM10 27h2v1h-2zM13 27h4v1h-4zM19 27h2v1h-2zM24 27h1v1h-1zM26 27h1v1h-1zM29 27h1v1h-1zM33 27h2v1h-2zM38 27h4v1h-4zM44 27h1v1h-1zM46 27h3v1h-3zM1 28h3v1h-3zM5 28h4v1h-4zM10 28h3v1h-3zM14 28h2v1h-2zM17 28h1v1h-1zM19 28h3v1h-3zM23 28h2v1h-2zM26 28h1v1h-1zM29 28h2v1h-2zM32 28h3v1h-3zM36 28h1v1h-1zM39 28h1v1h-1zM41 28h1v1h-1zM43 28h1v1h-1zM46 28h2v1h-2zM0 29h1v1h-1zM2 29h1v1h-1zM8 29h1v1h-1zM12 29h1v1h-1zM15 29h1v1h-1zM18 29h1v1h-1zM28 29h3v1h-3zM32 29h6v1h-6zM39 29h3v1h-3zM46 29h1v1h-1zM1 30h1v1h-1zM3 30h2v1h-2zM6 30h3v1h-3zM12 30h5v1h-5zM18 30h1v1h-1zM20 30h2v1h-2zM23 30h1v1h-1zM25 30h4v1h-4zM32 30h1v1h-1zM34 30h1v1h-1zM36 30h3v1h-3zM41 30h8v1h-8zM0 31h1v1h-1zM5 31h1v1h-1zM7 31h2v1h-2zM10 31h1v1h-1zM13 31h1v1h-1zM19 31h2v1h-2zM22 31h2v1h-2zM27 31h1v1h-1zM30 31h1v1h-1zM32 31h1v1h-1zM35 31h1v1h-1zM37 31h3v1h-3zM43 31h2v1h-2zM47 31h1v1h-1zM0 32h1v1h-1zM2 32h2v1h-2zM6 32h1v1h-1zM10 32h2v1h-2zM19 32h1v1h-1zM21 32h2v1h-2zM25 32h1v1h-1zM27 32h5v1h-5zM33 32h2v1h-2zM36 32h2v1h-2zM39 32h1v1h-1zM42 32h1v1h-1zM44 32h1v1h-1zM48 32h1v1h-1zM3 33h1v1h-1zM5 33h1v1h-1zM7 33h2v1h-2zM11 33h3v1h-3zM15 33h1v1h-1zM18 33h3v1h-3zM24 33h1v1h-1zM27 33h2v1h-2zM30 33h3v1h-3zM34 33h1v1h-1zM38 33h1v1h-1zM44 33h1v1h-1zM46 33h2v1h-2zM2 34h1v1h-1zM5 34h2v1h-2zM8 34h1v1h-1zM10 34h1v1h-1zM12 34h1v1h-1zM17 34h1v1h-1zM20 34h2v1h-2zM26 34h2v1h-2zM30 34h1v1h-1zM32 34h2v1h-2zM36 34h2v1h-2zM39 34h5v1h-5zM45 34h1v1h-1zM47 34h2v1h-2zM0 35h1v1h-1zM4 35h2v1h-2zM8 35h1v1h-1zM10 35h1v1h-1zM13 35h1v1h-1zM15 35h1v1h-1zM17 35h4v1h-4zM25 35h3v1h-3zM29 35h2v1h-2zM33 35h2v1h-2zM39 35h2v1h-2zM46 35h2v1h-2zM0 36h2v1h-2zM3 36h2v1h-2zM6 36h1v1h-1zM9 36h3v1h-3zM15 36h1v1h-1zM18 36h1v1h-1zM21 36h2v1h-2zM25 36h5v1h-5zM32 36h1v1h-1zM35 36h5v1h-5zM42 36h1v1h-1zM47 36h2v1h-2zM3 37h3v1h-3zM8 37h3v1h-3zM13 37h1v1h-1zM15 37h6v1h-6zM22 37h1v1h-1zM24 37h1v1h-1zM26 37h1v1h-1zM30 37h1v1h-1zM32 37h2v1h-2zM37 37h2v1h-2zM40 37h1v1h-1zM42 37h6v1h-6zM1 38h1v1h-1zM5 38h4v1h-4zM11 38h1v1h-1zM13 38h1v1h-1zM17 38h3v1h-3zM24 38h1v1h-1zM27 38h2v1h-2zM31 38h1v1h-1zM33 38h1v1h-1zM36 38h1v1h-1zM38 38h1v1h-1zM42 38h3v1h-3zM46 38h1v1h-1zM48 38h1v1h-1zM1 39h3v1h-3zM8 39h3v1h-3zM14 39h2v1h-2zM17 39h1v1h-1zM20 39h1v1h-1zM22 39h3v1h-3zM26 39h1v1h-1zM29 39h3v1h-3zM33 39h1v1h-1zM37 39h4v1h-4zM44 39h1v1h-1zM46 39h1v1h-1zM48 39h1v1h-1zM0 40h3v1h-3zM6 40h1v1h-1zM9 40h2v1h-2zM12 40h1v1h-1zM14 40h1v1h-1zM16 40h4v1h-4zM22 40h5v1h-5zM29 40h2v1h-2zM32 40h1v1h-1zM36 40h2v1h-2zM39 40h6v1h-6zM46 40h3v1h-3zM8 41h2v1h-2zM14 41h1v1h-1zM22 41h1v1h-1zM26 41h3v1h-3zM30 41h2v1h-2zM33 41h2v1h-2zM36 41h1v1h-1zM40 41h1v1h-1zM44 41h1v1h-1zM46 41h1v1h-1zM0 42h7v1h-7zM8 42h1v1h-1zM10 42h3v1h-3zM17 42h3v1h-3zM21 42h2v1h-2zM24 42h1v1h-1zM26 42h1v1h-1zM28 42h2v1h-2zM32 42h2v1h-2zM37 42h1v1h-1zM40 42h1v1h-1zM42 42h1v1h-1zM44 42h5v1h-5zM0 43h1v1h-1zM6 43h1v1h-1zM8 43h4v1h-4zM13 43h3v1h-3zM19 43h2v1h-2zM22 43h1v1h-1zM26 43h5v1h-5zM35 43h1v1h-1zM37 43h4v1h-4zM44 43h1v1h-1zM47 43h2v1h-2zM0 44h1v1h-1zM2 44h3v1h-3zM6 44h1v1h-1zM8 44h1v1h-1zM11 44h2v1h-2zM15 44h2v1h-2zM18 44h2v1h-2zM21 44h6v1h-6zM28 44h1v1h-1zM33 44h1v1h-1zM36 44h9v1h-9zM48 44h1v1h-1zM0 45h1v1h-1zM2 45h3v1h-3zM6 45h1v1h-1zM8 45h3v1h-3zM17 45h1v1h-1zM19 45h1v1h-1zM21 45h1v1h-1zM23 45h1v1h-1zM26 45h1v1h-1zM30 45h2v1h-2zM33 45h6v1h-6zM41 45h3v1h-3zM45 45h2v1h-2zM48 45h1v1h-1zM0 46h1v1h-1zM2 46h3v1h-3zM6 46h1v1h-1zM9 46h1v1h-1zM11 46h4v1h-4zM18 46h1v1h-1zM23 46h4v1h-4zM28 46h1v1h-1zM31 46h1v1h-1zM33 46h1v1h-1zM35 46h5v1h-5zM41 46h1v1h-1zM44 46h1v1h-1zM47 46h1v1h-1zM0 47h1v1h-1zM6 47h1v1h-1zM9 47h1v1h-1zM11 47h3v1h-3zM15 47h3v1h-3zM19 47h4v1h-4zM24 47h1v1h-1zM28 47h1v1h-1zM33 47h1v1h-1zM37 47h1v1h-1zM41 47h2v1h-2zM44 47h1v1h-1zM46 47h3v1h-3zM0 48h7v1h-7zM8 48h1v1h-1zM11 48h1v1h-1zM14 48h1v1h-1zM16 48h1v1h-1zM18 48h3v1h-3zM22 48h3v1h-3zM26 48h1v1h-1zM29 48h1v1h-1zM33 48h1v1h-1zM35 48h5v1h-5zM43 48h2v1h-2zM48 48h1v1h-1z"/></g></svg></div>
+    </div>
+  </section>
+
   <details id="advanced">
     <summary>Avançado (só para quem gosta de detalhes)</summary>
     <div class="inside">
@@ -152,6 +184,27 @@ footer{text-align:center;color:var(--muted);padding:28px;border-top:1px solid #f
     <div class="dialog-actions">
       <button class="ghost" id="tutorialSkip" type="button">Pular</button>
       <span><button id="tutorialBack" type="button">Voltar</button> <button class="primary" id="tutorialNext" type="button">Continuar</button></span>
+    </div>
+  </div>
+</div>
+
+<div class="modal" id="donateModal" role="dialog" aria-modal="true" aria-labelledby="donateTitle">
+  <div class="dialog">
+    <div class="icon" aria-hidden="true">💛</div>
+    <h2 id="donateTitle">Ajude o DB Universal a continuar</h2>
+    <p>O DB Universal é gratuito e feito por uma pessoa só. Se ele te ajudou, considere doar qualquer valor via Pix — e <b>coloque seu nick na descrição da doação</b> pra eu saber quem apoiou e remover esta mensagem pra você.</p>
+    <div id="donateQrWrap"><div class="qr" role="img" aria-label="QR code Pix para doar ao criador"><svg viewBox="0 0 57 57" xmlns="http://www.w3.org/2000/svg"><rect width="57" height="57" fill="#fff"/><g transform="translate(4 4)" fill="#000"><path d="M0 0h7v1h-7zM8 0h1v1h-1zM11 0h1v1h-1zM13 0h1v1h-1zM18 0h1v1h-1zM21 0h3v1h-3zM25 0h2v1h-2zM28 0h3v1h-3zM32 0h1v1h-1zM34 0h2v1h-2zM37 0h1v1h-1zM40 0h1v1h-1zM42 0h7v1h-7zM0 1h1v1h-1zM6 1h1v1h-1zM8 1h2v1h-2zM12 1h3v1h-3zM16 1h1v1h-1zM18 1h1v1h-1zM21 1h4v1h-4zM26 1h1v1h-1zM29 1h4v1h-4zM35 1h6v1h-6zM42 1h1v1h-1zM48 1h1v1h-1zM0 2h1v1h-1zM2 2h3v1h-3zM6 2h1v1h-1zM8 2h3v1h-3zM15 2h1v1h-1zM17 2h1v1h-1zM19 2h8v1h-8zM28 2h1v1h-1zM30 2h2v1h-2zM33 2h3v1h-3zM37 2h1v1h-1zM39 2h2v1h-2zM42 2h1v1h-1zM44 2h3v1h-3zM48 2h1v1h-1zM0 3h1v1h-1zM2 3h3v1h-3zM6 3h1v1h-1zM10 3h1v1h-1zM12 3h5v1h-5zM19 3h2v1h-2zM24 3h1v1h-1zM26 3h3v1h-3zM31 3h2v1h-2zM36 3h1v1h-1zM39 3h1v1h-1zM42 3h1v1h-1zM44 3h3v1h-3zM48 3h1v1h-1zM0 4h1v1h-1zM2 4h3v1h-3zM6 4h1v1h-1zM8 4h1v1h-1zM12 4h2v1h-2zM15 4h2v1h-2zM20 4h7v1h-7zM30 4h4v1h-4zM36 4h2v1h-2zM42 4h1v1h-1zM44 4h3v1h-3zM48 4h1v1h-1zM0 5h1v1h-1zM6 5h1v1h-1zM9 5h7v1h-7zM19 5h1v1h-1zM22 5h1v1h-1zM26 5h1v1h-1zM29 5h1v1h-1zM35 5h1v1h-1zM37 5h2v1h-2zM42 5h1v1h-1zM48 5h1v1h-1zM0 6h7v1h-7zM8 6h1v1h-1zM10 6h1v1h-1zM12 6h1v1h-1zM14 6h1v1h-1zM16 6h1v1h-1zM18 6h1v1h-1zM20 6h1v1h-1zM22 6h1v1h-1zM24 6h1v1h-1zM26 6h1v1h-1zM28 6h1v1h-1zM30 6h1v1h-1zM32 6h1v1h-1zM34 6h1v1h-1zM36 6h1v1h-1zM38 6h1v1h-1zM40 6h1v1h-1zM42 6h7v1h-7zM10 7h1v1h-1zM12 7h1v1h-1zM15 7h8v1h-8zM26 7h3v1h-3zM30 7h2v1h-2zM35 7h1v1h-1zM37 7h2v1h-2zM40 7h1v1h-1zM0 8h1v1h-1zM3 8h10v1h-10zM17 8h2v1h-2zM20 8h1v1h-1zM22 8h7v1h-7zM36 8h2v1h-2zM41 8h1v1h-1zM44 8h1v1h-1zM46 8h3v1h-3zM0 9h1v1h-1zM2 9h1v1h-1zM5 9h1v1h-1zM7 9h1v1h-1zM10 9h1v1h-1zM12 9h5v1h-5zM20 9h1v1h-1zM22 9h3v1h-3zM26 9h2v1h-2zM29 9h2v1h-2zM33 9h3v1h-3zM38 9h1v1h-1zM40 9h1v1h-1zM42 9h2v1h-2zM45 9h2v1h-2zM1 10h1v1h-1zM6 10h3v1h-3zM11 10h8v1h-8zM21 10h1v1h-1zM23 10h3v1h-3zM29 10h1v1h-1zM31 10h7v1h-7zM39 10h3v1h-3zM44 10h1v1h-1zM48 10h1v1h-1zM0 11h1v1h-1zM3 11h3v1h-3zM8 11h1v1h-1zM10 11h1v1h-1zM12 11h3v1h-3zM16 11h1v1h-1zM18 11h2v1h-2zM21 11h2v1h-2zM24 11h2v1h-2zM27 11h1v1h-1zM30 11h1v1h-1zM32 11h1v1h-1zM34 11h1v1h-1zM39 11h6v1h-6zM46 11h2v1h-2zM1 12h1v1h-1zM3 12h2v1h-2zM6 12h2v1h-2zM9 12h2v1h-2zM12 12h5v1h-5zM19 12h4v1h-4zM24 12h2v1h-2zM28 12h1v1h-1zM30 12h1v1h-1zM32 12h3v1h-3zM36 12h3v1h-3zM42 12h3v1h-3zM48 12h1v1h-1zM0 13h3v1h-3zM4 13h2v1h-2zM7 13h2v1h-2zM12 13h1v1h-1zM15 13h2v1h-2zM18 13h1v1h-1zM21 13h2v1h-2zM24 13h4v1h-4zM29 13h3v1h-3zM37 13h2v1h-2zM42 13h1v1h-1zM44 13h2v1h-2zM47 13h1v1h-1zM1 14h1v1h-1zM4 14h1v1h-1zM6 14h1v1h-1zM11 14h2v1h-2zM14 14h4v1h-4zM19 14h3v1h-3zM24 14h1v1h-1zM26 14h2v1h-2zM30 14h1v1h-1zM32 14h1v1h-1zM36 14h1v1h-1zM38 14h4v1h-4zM43 14h2v1h-2zM48 14h1v1h-1zM0 15h2v1h-2zM3 15h3v1h-3zM7 15h3v1h-3zM11 15h1v1h-1zM17 15h3v1h-3zM21 15h1v1h-1zM23 15h1v1h-1zM26 15h1v1h-1zM28 15h2v1h-2zM32 15h4v1h-4zM38 15h1v1h-1zM43 15h1v1h-1zM46 15h1v1h-1zM48 15h1v1h-1zM0 16h3v1h-3zM5 16h3v1h-3zM9 16h2v1h-2zM13 16h5v1h-5zM19 16h1v1h-1zM21 16h1v1h-1zM23 16h3v1h-3zM28 16h2v1h-2zM31 16h1v1h-1zM33 16h1v1h-1zM35 16h3v1h-3zM40 16h1v1h-1zM42 16h1v1h-1zM44 16h1v1h-1zM46 16h3v1h-3zM1 17h4v1h-4zM8 17h1v1h-1zM14 17h1v1h-1zM16 17h1v1h-1zM22 17h1v1h-1zM24 17h2v1h-2zM32 17h1v1h-1zM34 17h1v1h-1zM40 17h1v1h-1zM42 17h1v1h-1zM46 17h1v1h-1zM4 18h1v1h-1zM6 18h1v1h-1zM9 18h1v1h-1zM12 18h1v1h-1zM15 18h1v1h-1zM24 18h3v1h-3zM29 18h2v1h-2zM33 18h2v1h-2zM36 18h1v1h-1zM39 18h3v1h-3zM43 18h6v1h-6zM1 19h2v1h-2zM4 19h1v1h-1zM8 19h3v1h-3zM13 19h3v1h-3zM17 19h1v1h-1zM21 19h1v1h-1zM23 19h1v1h-1zM27 19h2v1h-2zM30 19h6v1h-6zM37 19h3v1h-3zM48 19h1v1h-1zM0 20h1v1h-1zM2 20h1v1h-1zM6 20h1v1h-1zM9 20h1v1h-1zM11 20h1v1h-1zM14 20h2v1h-2zM20 20h2v1h-2zM24 20h6v1h-6zM33 20h1v1h-1zM36 20h2v1h-2zM42 20h2v1h-2zM48 20h1v1h-1zM0 21h2v1h-2zM3 21h1v1h-1zM5 21h1v1h-1zM8 21h2v1h-2zM11 21h3v1h-3zM20 21h1v1h-1zM22 21h2v1h-2zM25 21h1v1h-1zM28 21h3v1h-3zM33 21h4v1h-4zM38 21h1v1h-1zM40 21h1v1h-1zM42 21h1v1h-1zM44 21h4v1h-4zM0 22h2v1h-2zM4 22h5v1h-5zM10 22h4v1h-4zM15 22h3v1h-3zM20 22h8v1h-8zM29 22h1v1h-1zM31 22h4v1h-4zM36 22h2v1h-2zM40 22h9v1h-9zM1 23h2v1h-2zM4 23h1v1h-1zM8 23h5v1h-5zM14 23h1v1h-1zM18 23h1v1h-1zM22 23h1v1h-1zM26 23h2v1h-2zM30 23h6v1h-6zM40 23h1v1h-1zM44 23h1v1h-1zM46 23h3v1h-3zM1 24h1v1h-1zM4 24h1v1h-1zM6 24h1v1h-1zM8 24h3v1h-3zM12 24h1v1h-1zM18 24h1v1h-1zM21 24h2v1h-2zM24 24h1v1h-1zM26 24h8v1h-8zM36 24h1v1h-1zM38 24h1v1h-1zM40 24h1v1h-1zM42 24h1v1h-1zM44 24h2v1h-2zM47 24h2v1h-2zM3 25h2v1h-2zM8 25h1v1h-1zM10 25h2v1h-2zM13 25h1v1h-1zM15 25h3v1h-3zM19 25h2v1h-2zM22 25h1v1h-1zM26 25h2v1h-2zM30 25h1v1h-1zM37 25h2v1h-2zM40 25h1v1h-1zM44 25h1v1h-1zM0 26h1v1h-1zM2 26h8v1h-8zM11 26h1v1h-1zM19 26h2v1h-2zM22 26h5v1h-5zM28 26h2v1h-2zM31 26h1v1h-1zM33 26h1v1h-1zM36 26h1v1h-1zM38 26h1v1h-1zM40 26h5v1h-5zM47 26h2v1h-2zM2 27h2v1h-2zM7 27h2v1h-2zM10 27h2v1h-2zM13 27h4v1h-4zM19 27h2v1h-2zM24 27h1v1h-1zM26 27h1v1h-1zM29 27h1v1h-1zM33 27h2v1h-2zM38 27h4v1h-4zM44 27h1v1h-1zM46 27h3v1h-3zM1 28h3v1h-3zM5 28h4v1h-4zM10 28h3v1h-3zM14 28h2v1h-2zM17 28h1v1h-1zM19 28h3v1h-3zM23 28h2v1h-2zM26 28h1v1h-1zM29 28h2v1h-2zM32 28h3v1h-3zM36 28h1v1h-1zM39 28h1v1h-1zM41 28h1v1h-1zM43 28h1v1h-1zM46 28h2v1h-2zM0 29h1v1h-1zM2 29h1v1h-1zM8 29h1v1h-1zM12 29h1v1h-1zM15 29h1v1h-1zM18 29h1v1h-1zM28 29h3v1h-3zM32 29h6v1h-6zM39 29h3v1h-3zM46 29h1v1h-1zM1 30h1v1h-1zM3 30h2v1h-2zM6 30h3v1h-3zM12 30h5v1h-5zM18 30h1v1h-1zM20 30h2v1h-2zM23 30h1v1h-1zM25 30h4v1h-4zM32 30h1v1h-1zM34 30h1v1h-1zM36 30h3v1h-3zM41 30h8v1h-8zM0 31h1v1h-1zM5 31h1v1h-1zM7 31h2v1h-2zM10 31h1v1h-1zM13 31h1v1h-1zM19 31h2v1h-2zM22 31h2v1h-2zM27 31h1v1h-1zM30 31h1v1h-1zM32 31h1v1h-1zM35 31h1v1h-1zM37 31h3v1h-3zM43 31h2v1h-2zM47 31h1v1h-1zM0 32h1v1h-1zM2 32h2v1h-2zM6 32h1v1h-1zM10 32h2v1h-2zM19 32h1v1h-1zM21 32h2v1h-2zM25 32h1v1h-1zM27 32h5v1h-5zM33 32h2v1h-2zM36 32h2v1h-2zM39 32h1v1h-1zM42 32h1v1h-1zM44 32h1v1h-1zM48 32h1v1h-1zM3 33h1v1h-1zM5 33h1v1h-1zM7 33h2v1h-2zM11 33h3v1h-3zM15 33h1v1h-1zM18 33h3v1h-3zM24 33h1v1h-1zM27 33h2v1h-2zM30 33h3v1h-3zM34 33h1v1h-1zM38 33h1v1h-1zM44 33h1v1h-1zM46 33h2v1h-2zM2 34h1v1h-1zM5 34h2v1h-2zM8 34h1v1h-1zM10 34h1v1h-1zM12 34h1v1h-1zM17 34h1v1h-1zM20 34h2v1h-2zM26 34h2v1h-2zM30 34h1v1h-1zM32 34h2v1h-2zM36 34h2v1h-2zM39 34h5v1h-5zM45 34h1v1h-1zM47 34h2v1h-2zM0 35h1v1h-1zM4 35h2v1h-2zM8 35h1v1h-1zM10 35h1v1h-1zM13 35h1v1h-1zM15 35h1v1h-1zM17 35h4v1h-4zM25 35h3v1h-3zM29 35h2v1h-2zM33 35h2v1h-2zM39 35h2v1h-2zM46 35h2v1h-2zM0 36h2v1h-2zM3 36h2v1h-2zM6 36h1v1h-1zM9 36h3v1h-3zM15 36h1v1h-1zM18 36h1v1h-1zM21 36h2v1h-2zM25 36h5v1h-5zM32 36h1v1h-1zM35 36h5v1h-5zM42 36h1v1h-1zM47 36h2v1h-2zM3 37h3v1h-3zM8 37h3v1h-3zM13 37h1v1h-1zM15 37h6v1h-6zM22 37h1v1h-1zM24 37h1v1h-1zM26 37h1v1h-1zM30 37h1v1h-1zM32 37h2v1h-2zM37 37h2v1h-2zM40 37h1v1h-1zM42 37h6v1h-6zM1 38h1v1h-1zM5 38h4v1h-4zM11 38h1v1h-1zM13 38h1v1h-1zM17 38h3v1h-3zM24 38h1v1h-1zM27 38h2v1h-2zM31 38h1v1h-1zM33 38h1v1h-1zM36 38h1v1h-1zM38 38h1v1h-1zM42 38h3v1h-3zM46 38h1v1h-1zM48 38h1v1h-1zM1 39h3v1h-3zM8 39h3v1h-3zM14 39h2v1h-2zM17 39h1v1h-1zM20 39h1v1h-1zM22 39h3v1h-3zM26 39h1v1h-1zM29 39h3v1h-3zM33 39h1v1h-1zM37 39h4v1h-4zM44 39h1v1h-1zM46 39h1v1h-1zM48 39h1v1h-1zM0 40h3v1h-3zM6 40h1v1h-1zM9 40h2v1h-2zM12 40h1v1h-1zM14 40h1v1h-1zM16 40h4v1h-4zM22 40h5v1h-5zM29 40h2v1h-2zM32 40h1v1h-1zM36 40h2v1h-2zM39 40h6v1h-6zM46 40h3v1h-3zM8 41h2v1h-2zM14 41h1v1h-1zM22 41h1v1h-1zM26 41h3v1h-3zM30 41h2v1h-2zM33 41h2v1h-2zM36 41h1v1h-1zM40 41h1v1h-1zM44 41h1v1h-1zM46 41h1v1h-1zM0 42h7v1h-7zM8 42h1v1h-1zM10 42h3v1h-3zM17 42h3v1h-3zM21 42h2v1h-2zM24 42h1v1h-1zM26 42h1v1h-1zM28 42h2v1h-2zM32 42h2v1h-2zM37 42h1v1h-1zM40 42h1v1h-1zM42 42h1v1h-1zM44 42h5v1h-5zM0 43h1v1h-1zM6 43h1v1h-1zM8 43h4v1h-4zM13 43h3v1h-3zM19 43h2v1h-2zM22 43h1v1h-1zM26 43h5v1h-5zM35 43h1v1h-1zM37 43h4v1h-4zM44 43h1v1h-1zM47 43h2v1h-2zM0 44h1v1h-1zM2 44h3v1h-3zM6 44h1v1h-1zM8 44h1v1h-1zM11 44h2v1h-2zM15 44h2v1h-2zM18 44h2v1h-2zM21 44h6v1h-6zM28 44h1v1h-1zM33 44h1v1h-1zM36 44h9v1h-9zM48 44h1v1h-1zM0 45h1v1h-1zM2 45h3v1h-3zM6 45h1v1h-1zM8 45h3v1h-3zM17 45h1v1h-1zM19 45h1v1h-1zM21 45h1v1h-1zM23 45h1v1h-1zM26 45h1v1h-1zM30 45h2v1h-2zM33 45h6v1h-6zM41 45h3v1h-3zM45 45h2v1h-2zM48 45h1v1h-1zM0 46h1v1h-1zM2 46h3v1h-3zM6 46h1v1h-1zM9 46h1v1h-1zM11 46h4v1h-4zM18 46h1v1h-1zM23 46h4v1h-4zM28 46h1v1h-1zM31 46h1v1h-1zM33 46h1v1h-1zM35 46h5v1h-5zM41 46h1v1h-1zM44 46h1v1h-1zM47 46h1v1h-1zM0 47h1v1h-1zM6 47h1v1h-1zM9 47h1v1h-1zM11 47h3v1h-3zM15 47h3v1h-3zM19 47h4v1h-4zM24 47h1v1h-1zM28 47h1v1h-1zM33 47h1v1h-1zM37 47h1v1h-1zM41 47h2v1h-2zM44 47h1v1h-1zM46 47h3v1h-3zM0 48h7v1h-7zM8 48h1v1h-1zM11 48h1v1h-1zM14 48h1v1h-1zM16 48h1v1h-1zM18 48h3v1h-3zM22 48h3v1h-3zM26 48h1v1h-1zM29 48h1v1h-1zM33 48h1v1h-1zM35 48h5v1h-5zM43 48h2v1h-2zM48 48h1v1h-1z"/></g></svg></div><p>Escaneie com o app do seu banco. Você escolhe o valor.</p></div>
+    <div class="donate-actions">
+      <button class="primary" id="donateCopyKey" type="button">Copiar chave Pix</button>
+      <button id="donateShowQr" type="button">Mostrar QR code</button>
+      <button id="donateAlready" type="button">Já doei</button>
+    </div>
+    <form class="donate-form" id="donateModalForm" hidden>
+      <input id="donateModalNick" placeholder="Seu nick (o mesmo da doação)" aria-label="Seu nick" maxlength="40" autocomplete="off">
+      <button class="primary" type="submit">Confirmar e não mostrar mais</button>
+    </form>
+    <div class="dialog-actions" style="margin-top:20px">
+      <button class="ghost" id="donateClose" type="button">Agora não</button>
     </div>
   </div>
 </div>
@@ -590,6 +643,7 @@ const tutorialSteps=[
  {icon:"📦",title:"Adicionar é arrastar",text:"Solte um arquivo ou uma pasta inteira na área “Adicionar” ou aperte Escolher arquivo/pasta. O DB prepara, confere e coloca na sua biblioteca automaticamente, com as subpastas nos lugares."},
  {icon:"🖥️",title:"Você manda no seu PC",text:"No topo, “Meu PC” mostra memória, espaço em disco e velocidade. Você escolhe quanto espaço o DB pode usar e pode pausar tudo com um clique."},
  {icon:"⭐",title:"Créditos: ajudar rende prioridade",text:"Quando seu computador entrega pedaços de arquivo para outras pessoas, você ganha créditos. Baixar gasta créditos; sem saldo o download vai pela fila lenta, nunca trava. Crédito não é dinheiro."},
+ {icon:"💛",title:"Gratuito, com doação voluntária",text:"O DB é feito por uma pessoa só. Se ele te ajudar, você pode doar qualquer valor via Pix na área “Apoiar o criador” — coloque seu nick na doação. Doação é separada dos créditos da rede."},
  {icon:"🔑",title:"Sua senha é sua chave",text:"Na primeira abertura você criou uma senha master. Guarde bem: ela protege sua identidade e não fica salva em lugar nenhum. Pronto, pode usar!"}
 ];
 let tutorialIndex=0;
@@ -601,7 +655,7 @@ function drawTutorial(){
  $("#tutorialNext").textContent=tutorialIndex===tutorialSteps.length-1?"Começar a usar":"Continuar";
 }
 function openTutorial(){tutorialIndex=0;drawTutorial();$("#tutorial").classList.add("show")}
-function closeTutorial(){localStorage.setItem("db-universal-tutorial-visto","1");$("#tutorial").classList.remove("show")}
+function closeTutorial(){localStorage.setItem("db-universal-tutorial-visto","1");$("#tutorial").classList.remove("show");maybeShowDonate()}
 $("#openTutorial").onclick=openTutorial;
 $("#tutorialSkip").onclick=closeTutorial;
 $("#tutorialBack").onclick=()=>{tutorialIndex=Math.max(0,tutorialIndex-1);drawTutorial()};
@@ -609,7 +663,54 @@ $("#tutorialNext").onclick=()=>{if(tutorialIndex>=tutorialSteps.length-1)closeTu
 $("#tutorial").addEventListener("click",e=>{if(e.target.id==="tutorial")closeTutorial()});
 if(!localStorage.getItem("db-universal-tutorial-visto"))openTutorial();
 
+
+// Doação pro criador (voluntária, separada dos créditos da rede).
+// A mensagem aparece toda vez que abre, até a pessoa dizer "já doei"
+// com o nick — aí fica registrado neste PC e para de aparecer.
+// Rafael confere os nicks nas doações e lista em APOIADORES.md;
+// os nomes abaixo são os apoiadores confirmados (manter em sincronia).
+const PIX_KEY="3ab619ff-209d-4017-bc3f-e36bd4ee7624";
+const PIX_PAYLOAD="00020126580014br.gov.bcb.pix01363ab619ff-209d-4017-bc3f-e36bd4ee76245204000053039865802BR5906RAFAEL6009SAO PAULO62070503***6304676D";
+const SUPPORTERS=[]; // ex.: ["nick1","nick2"] — ver APOIADORES.md
+const DONOR_KEY="db-universal-doador-nick";
+async function copyText(text,okMsg){
+ try{await navigator.clipboard.writeText(text);toast(okMsg)}
+ catch{const ta=document.createElement("textarea");ta.value=text;document.body.appendChild(ta);ta.select();document.execCommand("copy");ta.remove();toast(okMsg)}
+}
+function markDonated(nick){
+ const clean=String(nick||"").trim();
+ if(!clean){toast("Escreva seu nick — o mesmo que você colocou na doação.");return false}
+ localStorage.setItem(DONOR_KEY,clean);
+ $("#donateModal").classList.remove("show");
+ toast("Obrigado pelo apoio, "+clean+"! 💛 A mensagem não aparece mais neste PC.");
+ drawSupporters();return true;
+}
+function drawSupporters(){
+ const nick=localStorage.getItem(DONOR_KEY);
+ const names=[...SUPPORTERS];
+ let html=names.length?("<b>Apoiadores:</b> "+names.map(esc).join(", ")):"Seja a primeira pessoa a apoiar e aparecer aqui. 💛";
+ if(nick)html+=" · Você apoiou como <b>"+esc(nick)+"</b> — obrigado!";
+ $("#supporters").innerHTML=html;
+ const input=$("#donorNick");if(nick&&input)input.value=nick;
+}
+$("#copyPixKey").onclick=()=>copyText(PIX_KEY,"Chave Pix copiada ✓ Cole no app do seu banco e coloque seu nick na descrição.");
+$("#copyPixPayload").onclick=()=>copyText(PIX_PAYLOAD,"Pix copia e cola copiado ✓ Você escolhe o valor no banco.");
+$("#donateCopyKey").onclick=()=>copyText(PIX_KEY,"Chave Pix copiada ✓ Cole no app do seu banco e coloque seu nick na descrição.");
+$("#donateShowQr").onclick=()=>{$("#donateQrWrap").classList.toggle("show");$("#donateShowQr").textContent=$("#donateQrWrap").classList.contains("show")?"Esconder QR code":"Mostrar QR code"};
+$("#donateClose").onclick=()=>$("#donateModal").classList.remove("show");
+$("#donateModal").addEventListener("click",e=>{if(e.target.id==="donateModal")$("#donateModal").classList.remove("show")});
+$("#donateAlready").onclick=()=>{$("#donateModalForm").hidden=false;$("#donateModalNick").focus()};
+$("#donateModalForm").onsubmit=e=>{e.preventDefault();markDonated($("#donateModalNick").value)};
+$("#donatedForm").onsubmit=e=>{e.preventDefault();markDonated($("#donorNick").value)};
+function maybeShowDonate(){
+ if(localStorage.getItem(DONOR_KEY))return;
+ if($("#tutorial").classList.contains("show"))return; // depois do tutorial
+ $("#donateModal").classList.add("show");
+}
+drawSupporters();
+
 refresh(true);
+maybeShowDonate();
 setInterval(()=>refresh(false),4000);
 </script>
 </body>
