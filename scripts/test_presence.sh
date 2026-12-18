@@ -7,6 +7,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 export PATH="$HOME/.cargo/bin:${PATH}:/usr/local/rustup/toolchains/1.97.1-aarch64-unknown-linux-gnu/bin"
 cargo build --release --quiet
+export DB_UNIVERSAL_STUN_SERVERS="off" NO_PROXY="127.0.0.1,localhost" no_proxy="127.0.0.1,localhost"
 BIN="$ROOT/target/release/db-fase0"
 TMP="$(mktemp -d "$ROOT/target/presence-test.XXXXXX")"
 PIDS=()
@@ -72,10 +73,10 @@ for _ in $(seq 1 100); do curl -fsS "$BASE/api/v1/health" >/dev/null 2>&1 && bre
 FOUND=""
 for _ in $(seq 1 75); do
   FOUND="$(curl -fsS "http://127.0.0.1:$BOARD_PORT/rendezvous.json" || true)"
-  [[ "$FOUND" == *"$SERVE_PORT"* ]] && break
+  [[ "$FOUND" == *"$((SERVE_PORT+1))"* ]] && break
   sleep 0.2
 done
-[[ "$FOUND" == *"$SERVE_PORT"* ]] || { cat "$TMP/server.log"; echo "PRESENCE_FAIL sem anuncio"; exit 1; }
+[[ "$FOUND" == *"$((SERVE_PORT+1))"* ]] || { cat "$TMP/server.log"; echo "PRESENCE_FAIL sem anuncio"; exit 1; }
 
 python3 - "$BASE" "$TMP/board.json" <<'PY'
 import json, sys, time, urllib.request

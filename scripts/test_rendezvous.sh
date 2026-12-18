@@ -6,6 +6,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 export PATH="$HOME/.cargo/bin:${PATH}:/usr/local/rustup/toolchains/1.97.1-aarch64-unknown-linux-gnu/bin"
 cargo build --release --quiet
+export DB_UNIVERSAL_STUN_SERVERS="off" DB_UNIVERSAL_ALLOW_LOOPBACK_CANDIDATES=1 NO_PROXY="127.0.0.1,localhost" no_proxy="127.0.0.1,localhost"
 BIN="$ROOT/target/release/db-fase0"
 mkdir -p "$ROOT/target"
 TMP="$(mktemp -d "$ROOT/target/rendezvous-test.XXXXXX")"
@@ -29,7 +30,7 @@ python3 -c "open('$TMP/jogo.bin','wb').write(b'DB-UNIVERSAL-'*100000)"
 cat > "$TMP/data/local-settings.json" <<JSON
 {"disk_limit_bytes":null,"rendezvous_servers":["127.0.0.1:$DEAD_PORT","127.0.0.1:$RENDEZVOUS_PORT"]}
 JSON
-"$BIN" serve "$TMP/data/package" --bind "127.0.0.1:$SERVE_PORT" --identity "$TMP/data/identity.json" >"$TMP/server.log" 2>&1 &
+DB_UNIVERSAL_ALLOW_LOOPBACK_CANDIDATES=1 DB_UNIVERSAL_PUBLIC_ADDRESS="127.0.0.2:$((SERVE_PORT+1))" "$BIN" serve "$TMP/data/package" --bind "127.0.0.1:$SERVE_PORT" --identity "$TMP/data/identity.json" >"$TMP/server.log" 2>&1 &
 PIDS+=($!)
 BASE="http://127.0.0.1:$SERVE_PORT"
 for _ in $(seq 1 100); do curl -fsS "$BASE/api/v1/health" >/dev/null 2>&1 && break; sleep 0.1; done
@@ -38,10 +39,10 @@ for _ in $(seq 1 100); do curl -fsS "$BASE/api/v1/health" >/dev/null 2>&1 && bre
 FOUND=""
 for _ in $(seq 1 50); do
   FOUND="$("$BIN" rendezvous-peers --server "127.0.0.1:$DEAD_PORT" --server "127.0.0.1:$RENDEZVOUS_PORT" 2>/dev/null || true)"
-  [[ "$FOUND" == *"$SERVE_PORT"* ]] && break
+  [[ "$FOUND" == *"$((SERVE_PORT+1))"* ]] && break
   sleep 0.2
 done
-[[ "$FOUND" == *"$SERVE_PORT"* ]]
+[[ "$FOUND" == *"$((SERVE_PORT+1))"* ]]
 
 # Download achando o outro PC só pelo encontro (failover incluso).
 DB_RENDEZVOUS_SERVERS="127.0.0.1:$DEAD_PORT,127.0.0.1:$RENDEZVOUS_PORT" \

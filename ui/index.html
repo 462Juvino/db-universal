@@ -1240,7 +1240,7 @@ function drawStatus(){
  $("#statusText").textContent=s.paused?"Pausado por você":"Funcionando";
  const syncLabels={sincronizado:"✓ Rede sincronizada",sincronizando:"↻ Sincronizando…",aguardando:"Procurando a rede…",pausado:"Pausado por você"};
  $("#syncValue").textContent=presenceLabels[s.presence_state]||syncLabels[s.sync_state]||"—";
- $("#syncHint").textContent=s.presence_state==="erro"?(s.presence_error||"Confira a internet; o programa tenta de novo sozinho."):s.presence_state==="visivel"?"outros computadores já conseguem encontrar você":s.last_sync_at?"última sincronização às "+new Date(s.last_sync_at*1000).toLocaleTimeString("pt-BR"):"loja, votos e chat se espalham sozinhos";
+ $("#syncHint").textContent=s.presence_state==="erro"?(s.presence_error||"Confira a internet; o programa tenta de novo sozinho."):s.presence_state==="visivel"?("outros computadores já conseguem encontrar você"+(s.p2p_public_address?" · seu endereço na rede: "+s.p2p_public_address:"")+(s.relay_state?" · "+s.relay_state:"")+(s.network_hint?" · "+s.network_hint:"")):s.last_sync_at?"última sincronização às "+new Date(s.last_sync_at*1000).toLocaleTimeString("pt-BR"):"loja, votos e chat se espalham sozinhos";
  const pause=$("#pauseButton");pause.disabled=false;
  pause.textContent=s.paused?"Continuar tudo":"Pausar tudo";
  pause.className=s.paused?"primary":"danger";

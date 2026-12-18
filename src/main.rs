@@ -789,6 +789,16 @@ struct LocalStatus {
     presence_error: String,
     #[serde(default)]
     presence_last_announce_at: Option<u64>,
+    // Rede real entre casas: endereço público observado (STUN), porta
+    // de pares e estado do caminho reserva (relay). Linguagem simples.
+    #[serde(default)]
+    p2p_public_address: String,
+    #[serde(default)]
+    p2p_port: u16,
+    #[serde(default)]
+    relay_state: String,
+    #[serde(default)]
+    network_hint: String,
 }
 
 #[derive(Clone)]
@@ -2890,6 +2900,19 @@ fn move_data_safely(from_root: &Path, to_root: &Path) -> Result<()> {
     result
 }
 
+/// Comando sem janela preta no Windows (CREATE_NO_WINDOW): ajudante de
+/// atualização e consultas ao PowerShell nunca abrem CMD na cara do leigo.
+fn hidden_command(program: &str) -> std::process::Command {
+    #[allow(unused_mut)]
+    let mut command = std::process::Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    command
+}
+
 /// Espaço livre no disco da pasta (None quando não dá pra saber).
 fn free_space_bytes(dir: &Path) -> Option<u64> {
     #[cfg(unix)]
@@ -2913,9 +2936,11 @@ fn free_space_bytes(dir: &Path) -> Option<u64> {
         if drive.len() != 1 {
             return None;
         }
-        let output = std::process::Command::new("powershell")
+        let output = hidden_command("powershell")
             .args([
                 "-NoProfile",
+                "-WindowStyle",
+                "Hidden",
                 "-Command",
                 &format!("(Get-PSDrive {drive}).Free"),
             ])
@@ -2961,7 +2986,7 @@ fn pick_folder_native() -> Option<PathBuf> {
             $d = New-Object System.Windows.Forms.FolderBrowserDialog; \
             $d.Description = 'Escolha onde o DB Universal vai guardar os arquivos'; \
             if ($d.ShowDialog() -eq 'OK') { Write-Output $d.SelectedPath }";
-        let output = std::process::Command::new("powershell")
+        let output = hidden_command("powershell")
             .args(["-NoProfile", "-STA", "-Command", script])
             .output()
             .ok()?;
@@ -3206,7 +3231,8 @@ fn stage_program_swap(new_program: &[u8], target_exe: &Path, restart: bool) -> R
              :desiste\r\n\
              del /q \"{staged}\" >nul 2>&1\r\n\
              :fim\r\n\
-             del /q \"%~f0\" >nul 2>&1\r\n",
+             del /q \"%~f0\" >nul 2>&1\r\n\
+             exit /b 0\r\n",
             target = target_exe.display(),
             old = old.display(),
             staged = staged.display(),
@@ -3217,8 +3243,10 @@ fn stage_program_swap(new_program: &[u8], target_exe: &Path, restart: bool) -> R
             },
         );
         fs::write(&helper, script)?;
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "/min", "", &helper.display().to_string()])
+        // Sem janela: nada de CMD aberto (nem minimizado) sobrando
+        // depois da atualização — relato real do Rafael na v0.5.2.
+        hidden_command("cmd")
+            .args(["/C", &helper.display().to_string()])
             .spawn()
             .context("não consegui iniciar o ajudante de atualização")?;
     } else {
@@ -3363,6 +3391,12 @@ struct LocalControl {
     presence_attempted: AtomicBool,
     presence_last_ok: AtomicU64,
     presence_error: Mutex<String>,
+    // Porta TCP de pares (fora do loopback; loja/controle ficam locais)
+    // e endereço público observado via STUN, pra anúncio e tela.
+    p2p_port: AtomicU64,
+    p2p_public_address: Mutex<String>,
+    relay_registered: Mutex<Vec<String>>,
+    network_hint: Mutex<String>,
 }
 
 /// Meta de cópias na rede: item raro mira 3 computadores guardando;
@@ -3711,6 +3745,10 @@ impl LocalControl {
             presence_attempted: AtomicBool::new(false),
             presence_last_ok: AtomicU64::new(0),
             presence_error: Mutex::new(String::new()),
+            p2p_port: AtomicU64::new(7001),
+            p2p_public_address: Mutex::new(String::new()),
+            relay_registered: Mutex::new(Vec::new()),
+            network_hint: Mutex::new(String::new()),
         })
     }
 
@@ -4510,6 +4548,29 @@ impl LocalControl {
                 0 => None,
                 value => Some(value),
             },
+            p2p_public_address: self
+                .p2p_public_address
+                .lock()
+                .map(|value| value.clone())
+                .unwrap_or_default(),
+            p2p_port: self.p2p_port.load(Ordering::Relaxed) as u16,
+            relay_state: {
+                let count = self
+                    .relay_registered
+                    .lock()
+                    .map(|relays| relays.len())
+                    .unwrap_or(0);
+                if count > 0 {
+                    format!("caminho reserva ligado ({count} ajudante(s))")
+                } else {
+                    "sem caminho reserva no momento".into()
+                }
+            },
+            network_hint: self
+                .network_hint
+                .lock()
+                .map(|value| value.clone())
+                .unwrap_or_default(),
         }
     }
 
@@ -7254,7 +7315,9 @@ fn validate_rendezvous_announcement(announcement: &RendezvousAnnouncement, now: 
         bail!("anúncio de encontro fora dos limites");
     }
     for candidate in &announcement.candidates {
-        parse_peer(candidate).context("endereço candidato inválido")?;
+        if !candidate_is_usable(candidate) {
+            bail!("endereço candidato inválido");
+        }
     }
     for content in &announcement.contents {
         decode_hash(content, "content_hash")?;
@@ -7331,6 +7394,10 @@ struct RendezvousResponse {
 struct RendezvousState {
     peers: std::collections::HashMap<String, RendezvousPeer>,
     rate: std::collections::HashMap<std::net::IpAddr, (u64, usize)>,
+    // Relay: nós esperando chamada (node_id -> conexão de controle) e
+    // chamadas aguardando aceite (sessão -> (quem chamou, alvo, validade)).
+    relay_registered: std::collections::HashMap<String, (TcpStream, u64)>,
+    relay_pending: std::collections::HashMap<String, (TcpStream, String, u64)>,
 }
 
 impl RendezvousState {
@@ -7338,6 +7405,8 @@ impl RendezvousState {
         Self {
             peers: std::collections::HashMap::new(),
             rate: std::collections::HashMap::new(),
+            relay_registered: std::collections::HashMap::new(),
+            relay_pending: std::collections::HashMap::new(),
         }
     }
 
@@ -7509,6 +7578,21 @@ fn run_rendezvous_server_counted(
                     Err(_) => return,
                 }
             }
+            // Relay: registro/chamada/aceite têm fluxo próprio (conexão
+            // fica aberta e depois só repassa bytes entre os dois PCs).
+            if let Ok(value) = serde_json::from_slice::<serde_json::Value>(
+                raw.split(|byte| *byte == b'\n').next().unwrap_or(&[]),
+            ) {
+                let kind = value
+                    .get("kind")
+                    .and_then(|item| item.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                if kind.starts_with("relay-") {
+                    handle_relay_connection(stream, &value, &kind, &state, &served);
+                    return;
+                }
+            }
             let response = match serde_json::from_slice::<RendezvousRequest>(&raw) {
                 Ok(request) => match state.lock() {
                     Ok(mut state) => state.handle(&request, source, now_secs()),
@@ -7530,6 +7614,190 @@ fn run_rendezvous_server_counted(
                 let _ = stream.write_all(&bytes);
             }
         });
+    }
+}
+
+/// Lado servidor do relay (só roda em super peer com consentimento,
+/// junto do servidor de encontro). Limites: mensagem inicial curta,
+/// assinatura obrigatória, teto de registros/chamadas pendentes e
+/// timeout de ociosidade no repasse. Não lê o conteúdo repassado.
+fn handle_relay_connection(
+    mut stream: TcpStream,
+    value: &serde_json::Value,
+    kind: &str,
+    state: &Arc<Mutex<RendezvousState>>,
+    served: &Arc<AtomicU64>,
+) {
+    let reply_error = |stream: &mut TcpStream, message: &str| {
+        let _ = write_json_line(
+            stream,
+            &serde_json::json!({"kind": "relay-error", "error": message}),
+        );
+    };
+    let Ok((node_id, extra)) = validate_relay_message(value, kind) else {
+        reply_error(&mut stream, "pedido de relay não assinado ou inválido");
+        return;
+    };
+    match kind {
+        "relay-register" => {
+            let token = REQUEST_COUNTER.fetch_add(1, Ordering::Relaxed) as u64;
+            let Ok(clone) = stream.try_clone() else {
+                reply_error(&mut stream, "ajudante ocupado");
+                return;
+            };
+            {
+                let Ok(mut state) = state.lock() else { return };
+                if state.relay_registered.len() >= RENDEZVOUS_MAX_PEERS
+                    && !state.relay_registered.contains_key(&node_id)
+                {
+                    drop(state);
+                    reply_error(&mut stream, "ajudante cheio");
+                    return;
+                }
+                state
+                    .relay_registered
+                    .insert(node_id.clone(), (clone, token));
+            }
+            if write_json_line(&mut stream, &serde_json::json!({"kind": "relay-ok"})).is_err() {
+                return;
+            }
+            served.fetch_add(1, Ordering::Relaxed);
+            // Drena keepalives até fechar; aí sai do registro.
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(180)));
+            loop {
+                match read_json_line(&mut stream, 4096) {
+                    Ok(message)
+                        if message.get("kind").and_then(|v| v.as_str())
+                            == Some("relay-keepalive") =>
+                    {
+                        continue;
+                    }
+                    _ => break,
+                }
+            }
+            if let Ok(mut state) = state.lock() {
+                if state
+                    .relay_registered
+                    .get(&node_id)
+                    .is_some_and(|(_, current)| *current == token)
+                {
+                    state.relay_registered.remove(&node_id);
+                }
+            }
+        }
+        "relay-connect" => {
+            let target = extra;
+            if decode_hash(&target, "node_id").is_err() || target == node_id {
+                reply_error(&mut stream, "destino de relay inválido");
+                return;
+            }
+            let mut session_bytes = [0_u8; 16];
+            rand::thread_rng().fill_bytes(&mut session_bytes);
+            let session = hex::encode(session_bytes);
+            let target_stream = {
+                let Ok(mut state) = state.lock() else { return };
+                let now = now_secs();
+                state
+                    .relay_pending
+                    .retain(|_, (_, _, expires)| *expires > now);
+                if state.relay_pending.len() >= 1024 {
+                    drop(state);
+                    reply_error(&mut stream, "ajudante ocupado");
+                    return;
+                }
+                let Some((target_stream, _)) = state.relay_registered.get(&target) else {
+                    drop(state);
+                    reply_error(
+                        &mut stream,
+                        "esse computador não está esperando neste ajudante agora",
+                    );
+                    return;
+                };
+                let Ok(target_stream) = target_stream.try_clone() else {
+                    drop(state);
+                    reply_error(&mut stream, "ajudante ocupado");
+                    return;
+                };
+                let Ok(waiting) = stream.try_clone() else {
+                    drop(state);
+                    reply_error(&mut stream, "ajudante ocupado");
+                    return;
+                };
+                state
+                    .relay_pending
+                    .insert(session.clone(), (waiting, target.clone(), now + 30));
+                target_stream
+            };
+            let mut target_stream = target_stream;
+            let _ = target_stream.set_write_timeout(Some(std::time::Duration::from_secs(10)));
+            if write_json_line(
+                &mut target_stream,
+                &serde_json::json!({"kind": "relay-incoming", "session": session}),
+            )
+            .is_err()
+            {
+                if let Ok(mut state) = state.lock() {
+                    state.relay_pending.remove(&session);
+                }
+                reply_error(&mut stream, "não consegui chamar esse computador");
+                return;
+            }
+            // Quem chamou espera o aceite parear (o pipe assume daí).
+            // Se ninguém aceitar em 30s, a chamada expira e fecha.
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(35)));
+            let mut byte = [0_u8; 1];
+            match stream.peek(&mut byte) {
+                Ok(0) | Err(_) => {
+                    if let Ok(mut state) = state.lock() {
+                        state.relay_pending.remove(&session);
+                    }
+                }
+                Ok(_) => {
+                    // Aceite pareou e já está repassando nesta conexão;
+                    // esta thread só espera o pipe terminar o trabalho
+                    // dela (o socket foi clonado pro pending).
+                    if let Ok(mut state) = state.lock() {
+                        state.relay_pending.remove(&session);
+                    }
+                }
+            }
+        }
+        "relay-accept" => {
+            let session = extra;
+            let pending = {
+                let Ok(mut state) = state.lock() else { return };
+                let now = now_secs();
+                state
+                    .relay_pending
+                    .retain(|_, (_, _, expires)| *expires > now);
+                match state.relay_pending.get(&session) {
+                    Some((_, target, _)) if *target == node_id => {
+                        state.relay_pending.remove(&session)
+                    }
+                    _ => None,
+                }
+            };
+            let Some((mut requester, _, _)) = pending else {
+                reply_error(
+                    &mut stream,
+                    "chamada de relay expirada ou de outro computador",
+                );
+                return;
+            };
+            if write_json_line(&mut stream, &serde_json::json!({"kind": "relay-ok"})).is_err() {
+                return;
+            }
+            if write_json_line(&mut requester, &serde_json::json!({"kind": "relay-ok"})).is_err() {
+                return;
+            }
+            served.fetch_add(1, Ordering::Relaxed);
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(120)));
+            let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(120)));
+            let _ = requester.set_read_timeout(Some(std::time::Duration::from_secs(120)));
+            let _ = requester.set_write_timeout(Some(std::time::Duration::from_secs(120)));
+            pipe_streams(stream, requester);
+        }
+        _ => reply_error(&mut stream, "pedido de relay desconhecido"),
     }
 }
 
@@ -7712,10 +7980,20 @@ fn rendezvous_query_all(
             // Endereço observado pelo servidor primeiro (é o que o NAT
             // mostrou), depois os candidatos que o próprio nó declarou.
             let mut addresses = vec![peer.observed.clone()];
-            addresses.extend(peer.announcement.candidates.iter().cloned());
+            addresses.extend(peer.announcement.candidates.iter().map(|candidate| {
+                relay_candidate_address(candidate, &peer.announcement.node_id)
+                    .unwrap_or_else(|| candidate.clone())
+            }));
             for address in addresses {
-                if parse_peer(&address).is_err()
+                if (parse_peer(&address).is_err() && parse_relay_address(&address).is_none())
                     || address.starts_with("0.0.0.0:")
+                    || !candidate_is_usable(
+                        address
+                            .strip_prefix("relay://")
+                            .and_then(|rest| rest.rsplit_once('/'))
+                            .map(|(relay, _)| relay)
+                            .unwrap_or(&address),
+                    )
                     || peers.iter().any(|known: &KnownPeer| {
                         known.address == address && known.node_id == peer.announcement.node_id
                     })
@@ -7740,12 +8018,565 @@ fn rendezvous_query_all(
 /// continuar exigindo relay (fora desta entrega, documentado).
 fn udp_punch(address: &str) {
     if let Ok((host, port)) = parse_peer(address) {
-        if let Ok(socket) = UdpSocket::bind("0.0.0.0:0") {
+        let local_port = P2P_LOCAL_PORT.load(Ordering::Relaxed) as u16;
+        let socket = (|| -> Result<UdpSocket> {
+            let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+            socket.set_reuse_address(true)?;
+            #[cfg(unix)]
+            socket.set_reuse_port(true)?;
+            socket.bind(&std::net::SocketAddr::from(([0, 0, 0, 0], local_port)).into())?;
+            Ok(socket.into())
+        })()
+        .or_else(|_| UdpSocket::bind("0.0.0.0:0").map_err(anyhow::Error::from));
+        if let Ok(socket) = socket {
             for _ in 0..3 {
                 let _ = socket.send_to(b"DB-RENDEZVOUS PUNCH", (host.as_str(), port));
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Rede real entre casas: endereço público (STUN), furo no NAT e relay.
+//
+// O quadro (Firebase) só apresenta: ele NÃO vê o endereço de quem anuncia.
+// Sem endereço público no anúncio, dois PCs em casas diferentes só se
+// viam no quadro e nunca conversavam (candidates eram 127.0.0.1). Agora:
+// 1) STUN público gratuito descobre o endereço observado (IP público +
+//    porta) a partir da MESMA porta de pares que escuta fora do loopback;
+// 2) conexões de saída saem dessa mesma porta (origem fixa): quando os
+//    dois lados tentam um ao outro (sincronização periódica dos dois),
+//    o roteador de cada um abre o caminho — furo no NAT doméstico comum;
+// 3) se o direto falhar (NAT simétrico/CGNAT), o caminho é um relay:
+//    super peer com consentimento que só repassa bytes entre os dois
+//    (assinaturas de ponta a ponta continuam conferidas pelos nós).
+// A loja e o controle local continuam só em 127.0.0.1; a porta de pares
+// aceita só o protocolo assinado do DB (API somente leitura + quadros).
+// ---------------------------------------------------------------------------
+
+const DEFAULT_STUN_SERVERS: &[&str] = &[
+    "stun.l.google.com:19302",
+    "stun1.l.google.com:19302",
+    "stun.cloudflare.com:3478",
+    "stun.nextcloud.com:3478",
+];
+
+/// Porta local de pares deste processo (0 = ainda não subiu). Saídas pra
+/// pares usam esta porta como origem pra abrir o NAT.
+static P2P_LOCAL_PORT: AtomicU64 = AtomicU64::new(0);
+/// Identidade deste processo, pra assinar pedidos de relay.
+static OWN_IDENTITY: Mutex<Option<NodeIdentity>> = Mutex::new(None);
+/// Registros de relay em andamento (evita thread duplicada por relay).
+static RELAY_THREADS: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+
+fn stun_servers() -> Vec<String> {
+    match std::env::var("DB_UNIVERSAL_STUN_SERVERS") {
+        Ok(value) if value.trim() == "off" || value.trim().is_empty() => Vec::new(),
+        Ok(value) => value
+            .split(',')
+            .map(|item| item.trim().to_string())
+            .filter(|item| !item.is_empty())
+            .take(6)
+            .collect(),
+        Err(_) => DEFAULT_STUN_SERVERS.iter().map(|s| s.to_string()).collect(),
+    }
+}
+
+/// Monta um pedido STUN (Binding Request, RFC 5389).
+fn stun_binding_request(transaction: &[u8; 12]) -> Vec<u8> {
+    let mut packet = Vec::with_capacity(20);
+    packet.extend_from_slice(&0x0001_u16.to_be_bytes()); // Binding Request
+    packet.extend_from_slice(&0_u16.to_be_bytes()); // sem atributos
+    packet.extend_from_slice(&0x2112_A442_u32.to_be_bytes()); // magic cookie
+    packet.extend_from_slice(transaction);
+    packet
+}
+
+/// Lê o endereço observado de uma resposta STUN (XOR-MAPPED-ADDRESS ou
+/// MAPPED-ADDRESS, IPv4). Confere tipo, magic e transação.
+fn parse_stun_response(packet: &[u8], transaction: &[u8; 12]) -> Option<std::net::SocketAddr> {
+    if packet.len() < 20
+        || u16::from_be_bytes([packet[0], packet[1]]) != 0x0101 // Binding Success
+        || packet[4..8] != 0x2112_A442_u32.to_be_bytes()
+        || &packet[8..20] != transaction
+    {
+        return None;
+    }
+    let length = u16::from_be_bytes([packet[2], packet[3]]) as usize;
+    let mut offset = 20_usize;
+    let end = (20 + length).min(packet.len());
+    while offset + 4 <= end {
+        let kind = u16::from_be_bytes([packet[offset], packet[offset + 1]]);
+        let size = u16::from_be_bytes([packet[offset + 2], packet[offset + 3]]) as usize;
+        let value = packet.get(offset + 4..offset + 4 + size)?;
+        if (kind == 0x0020 || kind == 0x0001) && size >= 8 && value[1] == 0x01 {
+            let mut port = u16::from_be_bytes([value[2], value[3]]);
+            let mut ip = [value[4], value[5], value[6], value[7]];
+            if kind == 0x0020 {
+                port ^= 0x2112;
+                let cookie = 0x2112_A442_u32.to_be_bytes();
+                for index in 0..4 {
+                    ip[index] ^= cookie[index];
+                }
+            }
+            return Some(std::net::SocketAddr::from((ip, port)));
+        }
+        offset += 4 + size.div_ceil(4) * 4;
+    }
+    None
+}
+
+/// Pergunta a servidores STUN (gratuitos, sem conta) qual endereço o
+/// mundo vê pra esta porta. Devolve o primeiro que responder.
+fn stun_observed_address(local_port: u16) -> Option<std::net::SocketAddr> {
+    use std::net::ToSocketAddrs;
+    // Endereço público manual (quem configurou redirecionamento de porta
+    // no roteador, ou teste): vale mais que o STUN.
+    if let Ok(value) = std::env::var("DB_UNIVERSAL_PUBLIC_ADDRESS") {
+        if let Ok(address) = value.trim().parse::<std::net::SocketAddr>() {
+            return Some(address);
+        }
+    }
+    let _ = local_port;
+    for server in stun_servers() {
+        let Ok((host, port)) = parse_peer(&server) else {
+            continue;
+        };
+        let Some(address) = (host.as_str(), port)
+            .to_socket_addrs()
+            .ok()
+            .and_then(|mut iter| iter.find(|addr| addr.is_ipv4()))
+        else {
+            continue;
+        };
+        let socket = (|| -> Result<UdpSocket> {
+            let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+            socket.set_reuse_address(true)?;
+            #[cfg(unix)]
+            socket.set_reuse_port(true)?;
+            socket.bind(&std::net::SocketAddr::from(([0, 0, 0, 0], local_port)).into())?;
+            Ok(socket.into())
+        })();
+        let Ok(socket) = socket else { continue };
+        let _ = socket.set_read_timeout(Some(std::time::Duration::from_millis(900)));
+        let mut transaction = [0_u8; 12];
+        rand::thread_rng().fill_bytes(&mut transaction);
+        if socket
+            .send_to(&stun_binding_request(&transaction), address)
+            .is_err()
+        {
+            continue;
+        }
+        let mut buffer = [0_u8; 512];
+        if let Ok((size, _)) = socket.recv_from(&mut buffer) {
+            if let Some(observed) = parse_stun_response(&buffer[..size], &transaction) {
+                return Some(observed);
+            }
+        }
+    }
+    None
+}
+
+/// IP deste PC na rede de casa (pra pares na mesma rede), sem enviar nada.
+fn lan_address(port: u16) -> Option<String> {
+    let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("8.8.8.8:80").ok()?;
+    let ip = socket.local_addr().ok()?.ip();
+    if ip.is_loopback() || ip.is_unspecified() {
+        return None;
+    }
+    Some(format!("{ip}:{port}"))
+}
+
+fn candidate_is_usable(address: &str) -> bool {
+    if let Some(rest) = address.strip_prefix("relay:") {
+        return parse_peer(rest).is_ok();
+    }
+    let Ok((host, _)) = parse_peer(address) else {
+        return false;
+    };
+    if host == "0.0.0.0" || host == "::" {
+        return false;
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        if ip.is_loopback()
+            && std::env::var("DB_UNIVERSAL_ALLOW_LOOPBACK_CANDIDATES").as_deref() != Ok("1")
+        {
+            return false; // 127.0.0.1 nunca serve pra outro computador
+        }
+        if ip.is_unspecified() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Candidates do anúncio, em ordem de preferência: público observado
+/// (STUN), rede de casa, relay(s) onde estou registrado. Nunca loopback.
+fn build_candidates(
+    public_observed: Option<std::net::SocketAddr>,
+    p2p_port: u16,
+    relay_addresses: &[String],
+) -> Vec<String> {
+    let mut candidates: Vec<String> = Vec::new();
+    if let Some(observed) = public_observed {
+        candidates.push(observed.to_string());
+    }
+    if let Some(lan) = lan_address(p2p_port) {
+        candidates.push(lan);
+    }
+    for relay in relay_addresses.iter().take(2) {
+        candidates.push(format!("relay:{relay}"));
+    }
+    candidates.retain(|candidate| candidate_is_usable(candidate));
+    candidates.dedup();
+    candidates.truncate(RENDEZVOUS_MAX_CANDIDATES);
+    candidates
+}
+
+/// Candidate de relay do anúncio vira endereço interno com o dono:
+/// "relay:IP:PORTA" + node_id do anúncio -> "relay://IP:PORTA/NODE_ID".
+fn relay_candidate_address(candidate: &str, node_id: &str) -> Option<String> {
+    let rest = candidate.strip_prefix("relay:")?;
+    parse_peer(rest).ok()?;
+    Some(format!("relay://{rest}/{node_id}"))
+}
+
+fn parse_relay_address(address: &str) -> Option<(String, String)> {
+    let rest = address.strip_prefix("relay://")?;
+    let (relay, node_id) = rest.rsplit_once('/')?;
+    parse_peer(relay).ok()?;
+    decode_hash(node_id, "node_id").ok()?;
+    Some((relay.to_string(), node_id.to_string()))
+}
+
+/// Conecta num par direto saindo da porta de pares (origem fixa abre o
+/// NAT quando o outro lado também tenta). Tenta algumas vezes seguidas:
+/// a janela do furo é os dois tentando ao mesmo tempo.
+fn connect_peer_direct(host: &str, port: u16) -> Result<TcpStream> {
+    use std::net::ToSocketAddrs;
+    let address = (host, port)
+        .to_socket_addrs()?
+        .next()
+        .context("computador não encontrado")?;
+    let local_port = P2P_LOCAL_PORT.load(Ordering::Relaxed) as u16;
+    let is_loopback = address.ip().is_loopback();
+    if local_port == 0 || is_loopback {
+        let stream = TcpStream::connect_timeout(&address, std::time::Duration::from_secs(5))?;
+        return Ok(stream);
+    }
+    // Pacotes UDP primeiro: alguns roteadores abrem o caminho com eles.
+    udp_punch(&format!("{host}:{port}"));
+    let mut last_error = None;
+    for attempt in 0..3 {
+        let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
+        socket.set_reuse_address(true)?;
+        #[cfg(unix)]
+        socket.set_reuse_port(true)?;
+        let bound = socket
+            .bind(&std::net::SocketAddr::from(([0, 0, 0, 0], local_port)).into())
+            .is_ok();
+        let result = if bound {
+            socket.connect_timeout(&address.into(), std::time::Duration::from_millis(1800))
+        } else {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::AddrInUse,
+                "porta local ocupada",
+            ))
+        };
+        match result {
+            Ok(()) => return Ok(socket.into()),
+            Err(error) => {
+                if !bound {
+                    // Sem origem fixa ainda vale tentar do jeito comum.
+                    if let Ok(stream) =
+                        TcpStream::connect_timeout(&address, std::time::Duration::from_secs(3))
+                    {
+                        return Ok(stream);
+                    }
+                }
+                last_error = Some(error);
+                if attempt < 2 {
+                    thread::sleep(std::time::Duration::from_millis(600));
+                }
+            }
+        }
+    }
+    Err(last_error
+        .map(anyhow::Error::from)
+        .unwrap_or_else(|| anyhow::anyhow!("não consegui conectar")))
+    .context(
+        "não consegui falar direto com esse computador (pode ser o roteador/NAT dos dois lados)",
+    )
+}
+
+// --- Relay (caminho reserva via super peer com consentimento) ----------
+// Quem aceitou ser servidor de encontro também repassa bytes entre dois
+// PCs que não se alcançam direto (NAT simétrico/CGNAT). O relay não lê
+// nem decide nada: registra quem está esperando (assinado), apresenta os
+// dois e copia bytes com limites. Identidade e conteúdo continuam
+// conferidos de ponta a ponta pelos próprios nós.
+
+fn relay_signature_payload(kind: &str, node_id: &str, extra: &str, issued_at: u64) -> Vec<u8> {
+    format!("DB-RELAY/1\n{kind}\n{node_id}\n{extra}\n{issued_at}").into_bytes()
+}
+
+fn relay_message(kind: &str, identity: &NodeIdentity, extra: &str) -> Result<serde_json::Value> {
+    let issued_at = now_secs();
+    let signature = sign_with(
+        &identity.secret,
+        &relay_signature_payload(kind, &identity.node_id, extra, issued_at),
+    )?;
+    Ok(serde_json::json!({
+        "kind": kind,
+        "node_id": identity.node_id,
+        "public_key": identity.public_key,
+        "extra": extra,
+        "issued_at": issued_at,
+        "signature": signature,
+    }))
+}
+
+fn validate_relay_message(value: &serde_json::Value, kind: &str) -> Result<(String, String)> {
+    if value.get("kind").and_then(|v| v.as_str()) != Some(kind) {
+        bail!("mensagem de relay fora do formato");
+    }
+    let node_id = value
+        .get("node_id")
+        .and_then(|v| v.as_str())
+        .context("relay sem node_id")?
+        .to_string();
+    let public_key = value
+        .get("public_key")
+        .and_then(|v| v.as_str())
+        .context("relay sem chave pública")?
+        .to_string();
+    let extra = value
+        .get("extra")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let issued_at = value
+        .get("issued_at")
+        .and_then(|v| v.as_u64())
+        .context("relay sem horário")?;
+    let now = now_secs();
+    if issued_at > now.saturating_add(120) || issued_at + 600 < now {
+        bail!("mensagem de relay fora da validade");
+    }
+    let key = decode_hash(&public_key, "public_key")?;
+    if hex_hash(hash(&key)) != node_id {
+        bail!("node_id do relay não corresponde à chave");
+    }
+    let signature = value
+        .get("signature")
+        .and_then(|v| v.as_str())
+        .context("relay sem assinatura")?;
+    verify_signed(
+        &public_key,
+        &relay_signature_payload(kind, &node_id, &extra, issued_at),
+        signature,
+    )?;
+    Ok((node_id, extra))
+}
+
+fn write_json_line(stream: &mut TcpStream, value: &serde_json::Value) -> Result<()> {
+    let mut bytes = serde_json::to_vec(value)?;
+    bytes.push(b'\n');
+    stream.write_all(&bytes)?;
+    Ok(())
+}
+
+fn read_json_line(stream: &mut TcpStream, maximum: usize) -> Result<serde_json::Value> {
+    let mut raw = Vec::new();
+    let mut byte = [0_u8; 1];
+    loop {
+        let read = stream.read(&mut byte)?;
+        if read == 0 {
+            bail!("conexão fechada");
+        }
+        if byte[0] == b'\n' {
+            break;
+        }
+        raw.push(byte[0]);
+        if raw.len() > maximum {
+            bail!("mensagem grande demais");
+        }
+    }
+    Ok(serde_json::from_slice(&raw)?)
+}
+
+/// Copia bytes nos dois sentidos até um lado fechar (com timeout de
+/// ociosidade nos sockets, definido por quem chama).
+fn pipe_streams(a: TcpStream, b: TcpStream) {
+    let Ok(mut a_read) = a.try_clone() else {
+        return;
+    };
+    let Ok(mut b_write) = b.try_clone() else {
+        return;
+    };
+    let forward = thread::spawn(move || {
+        let _ = std::io::copy(&mut a_read, &mut b_write);
+        let _ = b_write.shutdown(std::net::Shutdown::Write);
+    });
+    let (mut b_read, mut a_write) = (b, a);
+    let _ = std::io::copy(&mut b_read, &mut a_write);
+    let _ = a_write.shutdown(std::net::Shutdown::Write);
+    let _ = forward.join();
+}
+
+fn own_identity() -> NodeIdentity {
+    if let Ok(guard) = OWN_IDENTITY.lock() {
+        if let Some(identity) = guard.clone() {
+            return identity;
+        }
+    }
+    // Sem identidade do processo (uso técnico): identidade efêmera só
+    // pra assinar o pedido de relay; quem responde confere o conteúdo.
+    let signing_key = SigningKey::generate(&mut rand::thread_rng());
+    let public_key = hex::encode(signing_key.verifying_key().to_bytes());
+    NodeIdentity {
+        node_id: hex_hash(hash(&signing_key.verifying_key().to_bytes())),
+        secret: hex::encode(signing_key.to_bytes()),
+        public_key,
+    }
+}
+
+/// Abre um caminho via relay até o nó alvo. Devolve o stream já pareado:
+/// daqui pra frente é o protocolo normal do DB, de ponta a ponta.
+fn relay_connect(relay: &str, target_node_id: &str) -> Result<TcpStream> {
+    let (host, port) = parse_peer(relay)?;
+    let mut stream =
+        connect_peer_direct(&host, port).context("não consegui falar com o ajudante de relay")?;
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(20)))?;
+    stream.set_write_timeout(Some(std::time::Duration::from_secs(20)))?;
+    let identity = own_identity();
+    write_json_line(
+        &mut stream,
+        &relay_message("relay-connect", &identity, target_node_id)?,
+    )?;
+    let reply = read_json_line(&mut stream, 4096)?;
+    if reply.get("kind").and_then(|v| v.as_str()) != Some("relay-ok") {
+        let detail = reply
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("ajudante recusou");
+        bail!("caminho reserva não abriu: {detail}");
+    }
+    Ok(stream)
+}
+
+/// Conecta num endereço de par: direto (host:porta) ou via relay
+/// (relay://host:porta/node_id).
+fn connect_peer_address(address: &str) -> Result<TcpStream> {
+    if let Some((relay, target)) = parse_relay_address(address) {
+        return relay_connect(&relay, &target);
+    }
+    let (host, port) = parse_peer(address)?;
+    connect_peer_direct(&host, port)
+}
+
+/// Mantém registro num relay: quando alguém chama, abre o caminho de
+/// volta e entrega a conversa pro servidor local de pares. Reconecta
+/// sozinho; pausa do usuário desliga.
+fn relay_register_loop(relay: String, identity: NodeIdentity, control: Arc<LocalControl>) {
+    let key = format!("{relay}|{}", identity.node_id);
+    {
+        let Ok(mut guard) = RELAY_THREADS.lock() else {
+            return;
+        };
+        let set = guard.get_or_insert_with(std::collections::HashSet::new);
+        if !set.insert(key.clone()) {
+            return; // já tem thread pra este relay
+        }
+    }
+    let finish = |control: &LocalControl| {
+        if let Ok(mut relays) = control.relay_registered.lock() {
+            relays.retain(|item| item != &relay);
+        }
+        if let Ok(mut guard) = RELAY_THREADS.lock() {
+            if let Some(set) = guard.as_mut() {
+                set.remove(&key);
+            }
+        }
+    };
+    let result = (|| -> Result<()> {
+        let (host, port) = parse_peer(&relay)?;
+        let mut stream = connect_peer_direct(&host, port)?;
+        stream.set_read_timeout(Some(std::time::Duration::from_secs(90)))?;
+        stream.set_write_timeout(Some(std::time::Duration::from_secs(20)))?;
+        write_json_line(
+            &mut stream,
+            &relay_message("relay-register", &identity, "")?,
+        )?;
+        let reply = read_json_line(&mut stream, 4096)?;
+        if reply.get("kind").and_then(|v| v.as_str()) != Some("relay-ok") {
+            bail!("relay recusou o registro");
+        }
+        if let Ok(mut relays) = control.relay_registered.lock() {
+            if !relays.contains(&relay) {
+                relays.push(relay.clone());
+            }
+        }
+        loop {
+            if control.paused.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            let message = match read_json_line(&mut stream, 4096) {
+                Ok(message) => message,
+                Err(error)
+                    if error.downcast_ref::<std::io::Error>().is_some_and(|io| {
+                        io.kind() == std::io::ErrorKind::WouldBlock
+                            || io.kind() == std::io::ErrorKind::TimedOut
+                    }) =>
+                {
+                    // Mantém o registro vivo atrás do NAT.
+                    write_json_line(&mut stream, &serde_json::json!({"kind": "relay-keepalive"}))?;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            if message.get("kind").and_then(|v| v.as_str()) != Some("relay-incoming") {
+                continue;
+            }
+            let Some(session) = message
+                .get("session")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+            else {
+                continue;
+            };
+            let relay = relay.clone();
+            let identity = identity.clone();
+            let control = Arc::clone(&control);
+            thread::spawn(move || {
+                let _ = (|| -> Result<()> {
+                    let (host, port) = parse_peer(&relay)?;
+                    let mut back = connect_peer_direct(&host, port)?;
+                    back.set_read_timeout(Some(std::time::Duration::from_secs(120)))?;
+                    back.set_write_timeout(Some(std::time::Duration::from_secs(120)))?;
+                    write_json_line(
+                        &mut back,
+                        &relay_message("relay-accept", &identity, &session)?,
+                    )?;
+                    let reply = read_json_line(&mut back, 4096)?;
+                    if reply.get("kind").and_then(|v| v.as_str()) != Some("relay-ok") {
+                        bail!("relay recusou o aceite");
+                    }
+                    let p2p_port = control.p2p_port.load(Ordering::Relaxed) as u16;
+                    let local = TcpStream::connect(("127.0.0.1", p2p_port))?;
+                    local.set_read_timeout(Some(std::time::Duration::from_secs(120)))?;
+                    local.set_write_timeout(Some(std::time::Duration::from_secs(120)))?;
+                    pipe_streams(back, local);
+                    Ok(())
+                })();
+            });
+        }
+    })();
+    if let Err(error) = result {
+        eprintln!("WARN relay_register_failed relay={relay} error={error:#}");
+    }
+    finish(&control);
 }
 
 // --- Super peers: os próprios computadores são os servidores de encontro ---
@@ -8087,16 +8918,19 @@ fn parse_firebase_board(
                 continue;
             }
         }
-        for address in &announcement.candidates {
+        for candidate in &announcement.candidates {
+            let address = relay_candidate_address(candidate, &announcement.node_id)
+                .unwrap_or_else(|| candidate.clone());
             if address.starts_with("0.0.0.0:")
+                || !candidate_is_usable(candidate)
                 || peers.iter().any(|known: &KnownPeer| {
-                    known.address == *address && known.node_id == announcement.node_id
+                    known.address == address && known.node_id == announcement.node_id
                 })
             {
                 continue;
             }
             peers.push(KnownPeer {
-                address: address.clone(),
+                address,
                 node_id: announcement.node_id.clone(),
                 public_key: announcement.public_key.clone(),
                 last_seen: now,
@@ -11917,30 +12751,25 @@ impl LocalControl {
     /// Puxa o chat de um peer conhecido (gossip): geral sempre; sala de
     /// ADMs só se eu for ADM, com pedido assinado provando isso.
     fn chat_sync_from_peer(&self, peer: &str, secret: &str) -> Result<(usize, usize)> {
-        let (host, port) = parse_peer(peer)?;
         let governance = self.chat_governance(secret)?;
         let fetch = |path: &str, signed: bool| -> Result<ChatSyncBundle> {
-            let mut request = ureq::get(&format!("http://{host}:{port}{path}"))
-                .timeout(std::time::Duration::from_secs(10));
+            let mut headers: Vec<(String, String)> = Vec::new();
             if signed {
                 let time = now_secs();
                 let signature = sign_with(
                     secret,
                     format!("db-chat-sync/1\n{time}\n{}", self.public_key).as_bytes(),
                 )?;
-                request = request
-                    .set("x-db-chat-key", &self.public_key)
-                    .set("x-db-chat-time", &time.to_string())
-                    .set("x-db-chat-signature", &signature);
+                headers.push(("x-db-chat-key".into(), self.public_key.clone()));
+                headers.push(("x-db-chat-time".into(), time.to_string()));
+                headers.push(("x-db-chat-signature".into(), signature));
             }
-            let body = request
-                .call()
-                .map_err(|error| anyhow::anyhow!("peer não respondeu o chat: {error}"))?
-                .into_string()?;
+            let body = http_get_address(peer, path, &headers)
+                .map_err(|error| anyhow::anyhow!("peer não respondeu o chat: {error:#}"))?;
             if body.len() > 8 * 1024 * 1024 {
                 bail!("pacote de chat grande demais");
             }
-            Ok(serde_json::from_str(&body)?)
+            Ok(serde_json::from_slice(&body)?)
         };
         let (mut messages, mut moderation) =
             self.chat_merge_bundle_at(fetch("/api/v1/chat", false)?, secret, now_secs())?;
@@ -14116,12 +14945,14 @@ impl LocalControl {
         if self.paused.load(Ordering::Relaxed) {
             bail!("compartilhamento pausado neste computador");
         }
-        let endpoint = parse_peer(peer)?;
+        if parse_peer(peer).is_err() && parse_relay_address(peer).is_none() {
+            bail!("endereço de computador inválido");
+        }
         self.syncing.store(true, Ordering::Relaxed);
         let result = (|| -> Result<SyncReport> {
             let have = self.sync_have_digests().join(",");
             let (body, node_id, public_key) =
-                request_with_identity(&endpoint, &format!("/api/v1/sync?have={have}"))?;
+                request_with_identity_address(peer, &format!("/api/v1/sync?have={have}"))?;
             if body.len() > SYNC_MAX_BUNDLE_BYTES {
                 bail!("pacote de sincronização grande demais");
             }
@@ -14145,17 +14976,17 @@ impl LocalControl {
                     secret,
                     format!("db-chat-sync/1\n{time}\n{}", self.public_key).as_bytes(),
                 )?;
-                let response = ureq::get(&format!(
-                    "http://{}:{}/api/v1/chat-adms",
-                    endpoint.0, endpoint.1
-                ))
-                .timeout(std::time::Duration::from_secs(10))
-                .set("x-db-chat-key", &self.public_key)
-                .set("x-db-chat-time", &time.to_string())
-                .set("x-db-chat-signature", &signature)
-                .call();
-                if let Ok(response) = response {
-                    if let Ok(text) = response.into_string() {
+                let response = http_get_address(
+                    peer,
+                    "/api/v1/chat-adms",
+                    &[
+                        ("x-db-chat-key".into(), self.public_key.clone()),
+                        ("x-db-chat-time".into(), time.to_string()),
+                        ("x-db-chat-signature".into(), signature),
+                    ],
+                );
+                if let Ok(body) = response {
+                    if let Ok(text) = String::from_utf8(body) {
                         if text.len() <= 8 * 1024 * 1024 {
                             if let Ok(bundle) = serde_json::from_str::<ChatSyncBundle>(&text) {
                                 if let Ok((messages, moderation)) =
@@ -14219,11 +15050,11 @@ impl LocalControl {
         if known.source_address.is_empty() {
             bail!("não sei em qual computador este item está agora");
         }
-        let endpoint = parse_peer(&known.source_address)?;
-        let (body, node_id, _) = request_with_identity(
-            &endpoint,
+        let (body, node_id, _) = request_with_identity_address(
+            &known.source_address,
             &format!("/api/v1/manifest?content_hash={content_hash}"),
-        )?;
+        )
+        .context("não consegui falar com o computador que guarda este item")?;
         if !known.source_node_id.is_empty() && node_id != known.source_node_id {
             bail!("computador de origem trocou de identidade");
         }
@@ -14257,11 +15088,11 @@ impl LocalControl {
             .get(index)
             .context("pedaço fora do manifesto")?
             .clone();
-        let endpoint = parse_peer(&known.source_address)?;
-        let (bytes, node_id, public_key) = request_with_identity(
-            &endpoint,
+        let (bytes, node_id, public_key) = request_with_identity_address(
+            &known.source_address,
             &format!("/api/v1/chunks/{index}?content_hash={content_hash}"),
-        )?;
+        )
+        .context("não consegui falar com o computador que guarda este item")?;
         if hex_hash(hash(&bytes)) != expected {
             bail!("pedaço veio diferente do hash esperado e foi recusado");
         }
@@ -17490,6 +18321,7 @@ fn serve_connection(
     allowed_hours_utc: Option<&[u8]>,
     contribution_enabled: bool,
     control: &LocalControl,
+    external_only: bool,
 ) -> Result<()> {
     stream.set_read_timeout(Some(std::time::Duration::from_secs(NETWORK_TIMEOUT_SECS)))?;
     stream.set_write_timeout(Some(std::time::Duration::from_secs(NETWORK_TIMEOUT_SECS)))?;
@@ -17562,8 +18394,10 @@ fn serve_connection(
     let content_length = header("content-length").and_then(|value| value.parse::<u64>().ok());
 
     // Tela embutida: abrir http://127.0.0.1:7000/ mostra a loja.
+    // Na porta de pares (external_only) tela e controle NUNCA entram,
+    // nem via relay (que chega pelo loopback local).
     if method == "GET" && (path == "/" || path == "/index.html") {
-        if !peer_is_loopback {
+        if external_only || !peer_is_loopback {
             return http_response(
                 &mut stream,
                 "403 Forbidden",
@@ -17589,7 +18423,7 @@ fn serve_connection(
     // Controle local: nunca faz parte da API pública somente leitura.
     if path.starts_with("/local/v1/") {
         let origin = header("origin");
-        if !local_request_allowed(peer_is_loopback, header("host"), origin) {
+        if external_only || !local_request_allowed(peer_is_loopback, header("host"), origin) {
             return local_http_response(
                 &mut stream,
                 "403 Forbidden",
@@ -19436,6 +20270,135 @@ fn serve_with_listener(
     // anúncio assinado renovado a cada minuto; pausado não anuncia.
     // Se o usuário já aceitou ser servidor (super peer), liga o papel;
     // nunca liga sem consentimento.
+    // Porta de pares fora do loopback: é por ela que outros computadores
+    // falam com este (sincronização/download assinados). Loja e controle
+    // continuam só em 127.0.0.1 na porta principal; aqui external_only
+    // barra tela/controle mesmo chegando via relay pelo loopback.
+    {
+        let serve_port = parse_peer(bind).map(|(_, port)| port).unwrap_or(7000);
+        let bind_host = bind
+            .rsplit_once(':')
+            .map(|(host, _)| host.to_string())
+            .unwrap_or_default();
+        let main_is_loopback = bind_host == "127.0.0.1" || bind_host == "localhost";
+        if let Ok(mut own) = OWN_IDENTITY.lock() {
+            *own = Some(identity.clone());
+        }
+        if main_is_loopback {
+            let wanted = std::env::var("DB_UNIVERSAL_P2P_PORT")
+                .ok()
+                .and_then(|value| value.parse::<u16>().ok())
+                .unwrap_or_else(|| serve_port.saturating_add(1));
+            let mut listener = None;
+            for offset in [0_u16, 10, 20, 30, 40] {
+                let candidate = wanted.saturating_add(offset);
+                if candidate == serve_port {
+                    continue;
+                }
+                let bound = (|| -> Result<TcpListener> {
+                    let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
+                    socket.set_reuse_address(true)?;
+                    #[cfg(unix)]
+                    socket.set_reuse_port(true)?;
+                    socket.bind(&std::net::SocketAddr::from(([0, 0, 0, 0], candidate)).into())?;
+                    socket.listen(128)?;
+                    Ok(socket.into())
+                })();
+                if let Ok(bound) = bound {
+                    listener = Some((bound, candidate));
+                    break;
+                }
+            }
+            match listener {
+                Some((listener, p2p_port)) => {
+                    control.p2p_port.store(p2p_port as u64, Ordering::Relaxed);
+                    P2P_LOCAL_PORT.store(p2p_port as u64, Ordering::Relaxed);
+                    eprintln!("INFO p2p_started bind=0.0.0.0:{p2p_port}");
+                    let package = package.to_path_buf();
+                    let manifest = manifest.clone();
+                    let availability = availability.clone();
+                    let metrics = Arc::clone(&metrics);
+                    let node_id = node_id.clone();
+                    let public_key = public_key.clone();
+                    let secret = secret.clone();
+                    let active_connections = Arc::clone(&active_connections);
+                    let allowed_hours_utc = allowed_hours_utc.clone();
+                    let control = Arc::clone(&control);
+                    thread::spawn(move || {
+                        // Ritmo por IP na porta externa: abuso não derruba
+                        // a loja nem consome o PC.
+                        let mut rate: std::collections::HashMap<std::net::IpAddr, (u64, usize)> =
+                            std::collections::HashMap::new();
+                        for stream in listener.incoming() {
+                            let Ok(stream) = stream else { continue };
+                            if let Ok(source) = stream.peer_addr() {
+                                if !source.ip().is_loopback() {
+                                    let minute = now_secs() / 60;
+                                    let entry = rate.entry(source.ip()).or_insert((minute, 0));
+                                    if entry.0 != minute {
+                                        *entry = (minute, 0);
+                                    }
+                                    entry.1 += 1;
+                                    if entry.1 > 240 {
+                                        continue;
+                                    }
+                                    if rate.len() > 4096 {
+                                        rate.clear();
+                                    }
+                                }
+                            }
+                            if active_connections.load(Ordering::Relaxed)
+                                >= effective_max_connections
+                            {
+                                continue;
+                            }
+                            active_connections.fetch_add(1, Ordering::Relaxed);
+                            metrics.connections_accepted.fetch_add(1, Ordering::Relaxed);
+                            let package = package.clone();
+                            let manifest = manifest.clone();
+                            let availability = availability.clone();
+                            let metrics = Arc::clone(&metrics);
+                            let node_id = node_id.clone();
+                            let public_key = public_key.clone();
+                            let secret = secret.clone();
+                            let active_connections = Arc::clone(&active_connections);
+                            let allowed_hours_utc = allowed_hours_utc.clone();
+                            let control = Arc::clone(&control);
+                            thread::spawn(move || {
+                                let _ = serve_connection(
+                                    stream,
+                                    &package,
+                                    &manifest,
+                                    &availability,
+                                    &metrics,
+                                    delay_ms,
+                                    &node_id,
+                                    &public_key,
+                                    &secret,
+                                    max_upload_bytes_per_sec,
+                                    allowed_hours_utc.as_deref(),
+                                    contribution_enabled,
+                                    &control,
+                                    true,
+                                );
+                                active_connections.fetch_sub(1, Ordering::Relaxed);
+                            });
+                        }
+                    });
+                }
+                None => {
+                    eprintln!("WARN p2p_bind_failed wanted={wanted}");
+                    if let Ok(mut hint) = control.network_hint.lock() {
+                        *hint = "Não consegui abrir a porta de conversa com outros computadores. Feche outros programas que possam estar usando a rede e reabra o DB Universal.".into();
+                    }
+                }
+            }
+        } else {
+            // Bind principal já é externo (uso técnico/servidor).
+            control.p2p_port.store(serve_port as u64, Ordering::Relaxed);
+            P2P_LOCAL_PORT.store(serve_port as u64, Ordering::Relaxed);
+        }
+    }
     control.serve_port.store(
         parse_peer(bind)
             .map(|(_, port)| port as u64)
@@ -19448,7 +20411,6 @@ fn serve_with_listener(
     {
         let control = Arc::clone(&control);
         let identity = identity.clone();
-        let bind = bind.to_string();
         thread::spawn(move || {
             let mut credited_served = 0_u64;
             let mut next_sleep_secs = 60_u64;
@@ -19464,23 +20426,86 @@ fn serve_with_listener(
                     {
                         let _ = control.start_super_peer();
                     }
-                    let port = parse_peer(&bind).map(|(_, port)| port).unwrap_or(7000);
-                    let host = bind
-                        .rsplit_once(':')
-                        .map(|(host, _)| host.to_string())
-                        .unwrap_or_else(|| "127.0.0.1".into());
-                    let mut candidates = Vec::new();
-                    if !bind.starts_with("0.0.0.0:") {
-                        candidates.push(bind.clone());
+                    let port = control.p2p_port.load(Ordering::Relaxed) as u16;
+                    // Descobre ajudantes (super peers) e se registra no
+                    // relay deles ANTES de anunciar, pra candidate de
+                    // relay já ir no anúncio. Consentimento do ajudante
+                    // é o papel de servidor dele; registrar é só presença.
+                    {
+                        let discovered =
+                            rendezvous_discover_super_peers(&control.rendezvous_servers_list());
+                        if !discovered.is_empty() {
+                            let mut servers = control.rendezvous_servers_list();
+                            for address in discovered {
+                                if !servers.contains(&address) && servers.len() < 16 {
+                                    servers.push(address);
+                                }
+                            }
+                            let _ = control.set_rendezvous_servers(servers);
+                        }
+                        if !control.paused.load(Ordering::Relaxed) {
+                            for server in control.rendezvous_servers_list() {
+                                if parse_peer(&server).is_err() || !candidate_is_usable(&server) {
+                                    continue;
+                                }
+                                if control.super_peer_serving.load(Ordering::Relaxed)
+                                    && parse_peer(&server)
+                                        .map(|(_, relay_port)| relay_port)
+                                        .unwrap_or(0)
+                                        == control.super_peer_port()
+                                {
+                                    continue; // meu próprio papel de servidor
+                                }
+                                let identity = identity.clone();
+                                let control = Arc::clone(&control);
+                                thread::spawn(move || {
+                                    relay_register_loop(server, identity, control)
+                                });
+                            }
+                            // Dá tempo do registro fechar pra candidate
+                            // de relay já entrar neste anúncio.
+                            thread::sleep(std::time::Duration::from_millis(400));
+                        }
                     }
-                    candidates.push(format!("127.0.0.1:{port}"));
-                    let rendezvous_address = if control.super_peer_serving.load(Ordering::Relaxed) {
-                        let host = if host == "0.0.0.0" {
-                            "127.0.0.1".to_string()
+                    // Endereço público observado via STUN a partir da
+                    // porta de pares; candidates nunca são 127.0.0.1.
+                    let observed = stun_observed_address(port);
+                    if let Ok(mut slot) = control.p2p_public_address.lock() {
+                        *slot = observed.map(|addr| addr.to_string()).unwrap_or_default();
+                    }
+                    if let Ok(mut hint) = control.network_hint.lock() {
+                        *hint = if observed.is_some() {
+                            format!(
+                                "Se o Windows perguntar sobre o firewall, permita o DB Universal: é assim que outros computadores falam com o seu (porta {port})."
+                            )
                         } else {
-                            host.clone()
+                            "Não consegui descobrir o endereço público do seu computador. Confira a internet; se o Windows perguntar sobre o firewall, permita o DB Universal.".into()
                         };
-                        format!("{host}:{}", control.super_peer_port())
+                    }
+                    let relay_addresses = control
+                        .relay_registered
+                        .lock()
+                        .map(|relays| relays.clone())
+                        .unwrap_or_default();
+                    let mut candidates = build_candidates(observed, port, &relay_addresses);
+                    if candidates.is_empty()
+                        && std::env::var("DB_UNIVERSAL_ALLOW_LOOPBACK_CANDIDATES").as_deref()
+                            == Ok("1")
+                    {
+                        candidates.push(format!("127.0.0.1:{port}"));
+                    }
+                    let rendezvous_address = if control.super_peer_serving.load(Ordering::Relaxed) {
+                        // Super peer se anuncia pelo endereço alcançável,
+                        // nunca 127.0.0.1.
+                        let host = observed.map(|addr| addr.ip().to_string()).or_else(|| {
+                            lan_address(control.super_peer_port()).and_then(|addr| {
+                                addr.rsplit_once(':').map(|(host, _)| host.to_string())
+                            })
+                        });
+                        match host {
+                            Some(host) => format!("{host}:{}", control.super_peer_port()),
+                            None => String::new(),
+                        }
                     } else {
                         String::new()
                     };
@@ -19489,6 +20514,16 @@ fn serve_with_listener(
                         .iter()
                         .map(|item| item.content_hash.clone())
                         .collect();
+                    if candidates.is_empty() {
+                        control.presence_attempted.store(true, Ordering::Relaxed);
+                        control.presence_visible.store(false, Ordering::Relaxed);
+                        if let Ok(mut error) = control.presence_error.lock() {
+                            *error = "Não achei um endereço de rede pra anunciar seu computador. Confira a internet e o firewall; vou tentar de novo sozinho.".into();
+                        }
+                        eprintln!("WARN announce_no_candidates");
+                        thread::sleep(std::time::Duration::from_secs(20));
+                        continue;
+                    }
                     // Presença básica: anuncia sozinho ao abrir e renova
                     // enquanto aberto. Não é virar servidor de encontro
                     // (super peer segue só com consentimento). Sucesso e
@@ -19671,6 +20706,7 @@ fn serve_with_listener(
                         allowed_hours_utc.as_deref(),
                         contribution_enabled,
                         &control,
+                        false,
                     );
                     active_connections.fetch_sub(1, Ordering::Relaxed);
                 });
@@ -19755,14 +20791,27 @@ fn request(peer: &(String, u16), path: &str) -> Result<Vec<u8>> {
 /// Igual ao request, mas devolve também a identidade conferida do peer
 /// (node_id + chave pública dos cabeçalhos assinados).
 fn request_with_identity(peer: &(String, u16), path: &str) -> Result<(Vec<u8>, String, String)> {
-    let mut stream = TcpStream::connect((peer.0.as_str(), peer.1))?;
+    request_with_identity_address(&format!("{}:{}", peer.0, peer.1), path)
+}
+
+/// Igual, mas pelo endereço completo do par: direto (host:porta, com
+/// furo no NAT) ou via relay (relay://host:porta/node_id).
+fn request_with_identity_address(address: &str, path: &str) -> Result<(Vec<u8>, String, String)> {
+    let peer_host = parse_relay_address(address)
+        .map(|(relay, _)| relay)
+        .unwrap_or_else(|| address.to_string());
+    let mut stream = connect_peer_address(address).map_err(|error| {
+        anyhow::anyhow!(
+            "{error:#}. Se os dois computadores estão em casas diferentes, pode ser NAT/CGNAT do provedor: o caminho reserva (relay) só existe quando um super peer com consentimento está online."
+        )
+    })?;
     stream.set_read_timeout(Some(std::time::Duration::from_secs(NETWORK_TIMEOUT_SECS)))?;
     stream.set_write_timeout(Some(std::time::Duration::from_secs(NETWORK_TIMEOUT_SECS)))?;
     let request_id = REQUEST_COUNTER.fetch_add(1, Ordering::Relaxed).to_string();
     write!(
         stream,
         "GET {path} HTTP/1.1\r\nHost: {}\r\nX-DB-Request-ID: {request_id}\r\nConnection: close\r\n\r\n",
-        peer.0,
+        peer_host,
     )?;
     let mut response = Vec::new();
     stream.read_to_end(&mut response)?;
@@ -19828,6 +20877,35 @@ fn request_with_identity(peer: &(String, u16), path: &str) -> Result<(Vec<u8>, S
         node_id.trim().to_string(),
         hex::encode(public_key),
     ))
+}
+
+/// GET simples pelo endereço do par (direto ou relay), com cabeçalhos
+/// extras. Usado pelo chat (pacote assinado por dentro).
+fn http_get_address(address: &str, path: &str, headers: &[(String, String)]) -> Result<Vec<u8>> {
+    let mut stream = connect_peer_address(address)?;
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(15)))?;
+    stream.set_write_timeout(Some(std::time::Duration::from_secs(15)))?;
+    let mut request = format!("GET {path} HTTP/1.1\r\nHost: db-universal\r\n");
+    for (name, value) in headers {
+        request.push_str(&format!("{name}: {value}\r\n"));
+    }
+    request.push_str("Connection: close\r\n\r\n");
+    stream.write_all(request.as_bytes())?;
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response)?;
+    if response.len() > 16 * 1024 * 1024 {
+        bail!("resposta do peer excede o limite permitido");
+    }
+    let marker = b"\r\n\r\n";
+    let body_start = response
+        .windows(marker.len())
+        .position(|x| x == marker)
+        .context("resposta HTTP inválida")?
+        + marker.len();
+    if !response.starts_with(b"HTTP/1.1 200") {
+        bail!("peer respondeu erro no chat");
+    }
+    Ok(response[body_start..].to_vec())
 }
 
 fn valid_existing_chunk(file: &Arc<Mutex<File>>, manifest: &Manifest, index: usize) -> bool {
@@ -24180,6 +25258,120 @@ mod tests {
     }
 
     #[test]
+    fn stun_response_parses_observed_address_and_candidates_skip_loopback() {
+        // Resposta STUN falsa com XOR-MAPPED-ADDRESS 203.0.113.9:7001.
+        let transaction = [7_u8; 12];
+        let mut packet = Vec::new();
+        packet.extend_from_slice(&0x0101_u16.to_be_bytes());
+        packet.extend_from_slice(&12_u16.to_be_bytes());
+        packet.extend_from_slice(&0x2112_A442_u32.to_be_bytes());
+        packet.extend_from_slice(&transaction);
+        packet.extend_from_slice(&0x0020_u16.to_be_bytes());
+        packet.extend_from_slice(&8_u16.to_be_bytes());
+        packet.push(0);
+        packet.push(0x01);
+        packet.extend_from_slice(&(7001_u16 ^ 0x2112).to_be_bytes());
+        let cookie = 0x2112_A442_u32.to_be_bytes();
+        for (index, byte) in [203_u8, 0, 113, 9].iter().enumerate() {
+            packet.push(byte ^ cookie[index]);
+        }
+        let observed = parse_stun_response(&packet, &transaction).unwrap();
+        assert_eq!(observed.to_string(), "203.0.113.9:7001");
+        // Transação errada não vale.
+        assert!(parse_stun_response(&packet, &[9_u8; 12]).is_none());
+
+        // Candidates: público primeiro, relay depois, nunca 127.0.0.1.
+        let candidates = build_candidates(Some(observed), 7001, &["198.51.100.5:7002".to_string()]);
+        assert_eq!(candidates[0], "203.0.113.9:7001");
+        assert!(candidates.contains(&"relay:198.51.100.5:7002".to_string()));
+        assert!(!candidates.iter().any(|c| c.starts_with("127.")));
+        assert!(!candidate_is_usable("127.0.0.1:7001"));
+        assert!(!candidate_is_usable("0.0.0.0:7001"));
+        assert!(candidate_is_usable("relay:198.51.100.5:7002"));
+
+        // Anúncio com candidate público + relay valida; loopback não.
+        let identity = rendezvous_test_identity(0x33);
+        let announcement =
+            make_rendezvous_announcement(&identity, candidates.clone(), vec![]).unwrap();
+        validate_rendezvous_announcement(&announcement, now_secs()).unwrap();
+        let board = serde_json::json!({ identity.node_id.clone(): announcement }).to_string();
+        let peers = parse_firebase_board(&board, None, "outro");
+        assert!(peers.iter().any(|peer| peer.address == "203.0.113.9:7001"));
+        assert!(peers.iter().any(|peer| {
+            peer.address == format!("relay://198.51.100.5:7002/{}", identity.node_id)
+        }));
+    }
+
+    #[test]
+    fn relay_pipes_bytes_between_two_nodes() {
+        // Super peer (relay) em porta local; alvo registra e aceita;
+        // chamador conecta via relay e conversa com um eco do alvo.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let relay_port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let state = Arc::new(Mutex::new(RendezvousState::new()));
+        let served = Arc::new(AtomicU64::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        {
+            let state = Arc::clone(&state);
+            let served = Arc::clone(&served);
+            let stop = Arc::clone(&stop);
+            thread::spawn(move || {
+                let _ = run_rendezvous_server_counted(
+                    &format!("127.0.0.1:{relay_port}"),
+                    served,
+                    stop,
+                    state,
+                );
+            });
+        }
+        thread::sleep(std::time::Duration::from_millis(200));
+        let relay = format!("127.0.0.1:{relay_port}");
+        let target = rendezvous_test_identity(0x44);
+        // Alvo: registra e, ao ser chamado, aceita e ecoa maiúsculas.
+        {
+            let relay = relay.clone();
+            let target = target.clone();
+            thread::spawn(move || {
+                let mut stream = TcpStream::connect(&relay).unwrap();
+                write_json_line(
+                    &mut stream,
+                    &relay_message("relay-register", &target, "").unwrap(),
+                )
+                .unwrap();
+                let reply = read_json_line(&mut stream, 4096).unwrap();
+                assert_eq!(reply["kind"], "relay-ok");
+                let incoming = read_json_line(&mut stream, 4096).unwrap();
+                assert_eq!(incoming["kind"], "relay-incoming");
+                let session = incoming["session"].as_str().unwrap().to_string();
+                let mut back = TcpStream::connect(&relay).unwrap();
+                write_json_line(
+                    &mut back,
+                    &relay_message("relay-accept", &target, &session).unwrap(),
+                )
+                .unwrap();
+                let reply = read_json_line(&mut back, 4096).unwrap();
+                assert_eq!(reply["kind"], "relay-ok");
+                let mut buffer = [0_u8; 64];
+                let read = back.read(&mut buffer).unwrap();
+                let text = String::from_utf8_lossy(&buffer[..read]).to_uppercase();
+                back.write_all(text.as_bytes()).unwrap();
+            });
+        }
+        thread::sleep(std::time::Duration::from_millis(300));
+        let mut stream = relay_connect(&relay, &target.node_id).unwrap();
+        stream.write_all(b"oi relay").unwrap();
+        let mut buffer = [0_u8; 64];
+        let read = stream.read(&mut buffer).unwrap();
+        assert_eq!(&buffer[..read], b"OI RELAY");
+        // Registro forjado (assinatura de outro) é recusado.
+        let mut forged = relay_message("relay-register", &target, "").unwrap();
+        forged["node_id"] = serde_json::json!(hex_hash(hash(b"outro")));
+        assert!(validate_relay_message(&forged, "relay-register").is_err());
+        stop.store(true, Ordering::Relaxed);
+    }
+
+    #[test]
     fn rendezvous_announce_query_expiry_and_forgery() {
         let identity = rendezvous_test_identity(0x11);
         let content = hex_hash(hash(b"arquivo"));
@@ -24265,7 +25457,7 @@ mod tests {
         let content = hex_hash(hash(b"jogo"));
         let announcement = make_rendezvous_announcement(
             &identity,
-            vec!["127.0.0.1:17000".into()],
+            vec!["203.0.113.7:17000".into()],
             vec![content.clone()],
         )
         .unwrap();
