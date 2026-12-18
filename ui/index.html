@@ -45,8 +45,8 @@ h1,h2,h3,h4{font-weight:650;letter-spacing:-.01em}
 .topbar{grid-area:top;display:flex;align-items:center;gap:16px;padding:0 14px;
  background:var(--bg2);border-bottom:1px solid var(--line);z-index:30}
 .logo{display:flex;align-items:center;gap:9px;font-weight:700;font-size:15px;white-space:nowrap}
-.logo-mark{width:28px;height:28px;border-radius:6px;background:var(--accent);color:#fff;
- display:grid;place-items:center;font-size:12px;font-weight:800;letter-spacing:.02em}
+.logo-mark{width:28px;height:28px;border-radius:7px;overflow:hidden;flex:none}
+.logo-mark svg{width:100%;height:100%;display:block}
 .top-search{flex:0 1 460px;display:flex;align-items:center;gap:8px;background:#0d1015;
  border:1px solid var(--line);border-radius:6px;padding:0 10px}
 .top-search:focus-within{border-color:var(--accent)}
@@ -408,12 +408,59 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0d1015;border:1px so
 .profile-item img,.profile-item .ph{width:72px;height:44px;object-fit:cover;border-radius:5px;flex:none}
 .profile-item .ph{display:grid;place-items:center;color:#8fa0b8}
 .chat-head .avatar{vertical-align:-7px;margin-right:6px}
+
+/* ---------- pedidos, coleções, seguir, comentários, atualização ---------- */
+.content{display:flex;flex-direction:column}
+.screen{height:auto;flex:1;min-height:0}
+.update-banner{display:flex;align-items:center;gap:12px;flex-wrap:wrap;flex:none;
+ padding:9px 16px;background:#17301f;border-bottom:1px solid #245233;font-size:13px}
+.update-banner a{font-weight:700}
+.update-banner .ghost{margin-left:auto}
+.nav-badge{margin-left:auto;background:var(--accent);color:#fff;border-radius:99px;
+ min-width:20px;height:20px;padding:0 6px;display:inline-grid;place-items:center;
+ font-size:11.5px;font-weight:700}
+.community-layout{display:grid;grid-template-columns:1fr 330px;gap:18px;align-items:start}
+.community-side{display:grid;gap:16px}
+.req-card{background:var(--panel);border:1px solid var(--line);border-radius:8px;
+ padding:16px 18px;margin-bottom:14px}
+.req-card h3{margin:0;font-size:16px}
+.req-head{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.req-card p{color:var(--muted);font-size:13.5px;margin:7px 0}
+.status-badge{border-radius:99px;padding:1px 10px;font-size:11.5px;font-weight:700;white-space:nowrap}
+.status-badge.open{background:#17301f;color:#7fd79a;border:1px solid #245233}
+.status-badge.fulfilled{background:#2c4a63;color:#cfe3f5;border:1px solid #3a5f80}
+.status-badge.cancelled{background:var(--panel3);color:var(--muted);border:1px solid var(--line)}
+.fulfill-row{display:flex;align-items:center;gap:9px;flex-wrap:wrap;
+ border-top:1px solid var(--line);padding:9px 0;font-size:13.5px}
+.fulfill-form{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
+.fulfill-form select{flex:1;min-width:200px}
+.req-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
+.follow-row{display:flex;align-items:center;gap:9px;flex-wrap:wrap;padding:7px 0;
+ border-top:1px solid var(--line);font-size:13.5px}
+.follow-row:first-of-type{border-top:0}
+.check-list{max-height:240px;overflow-y:auto;border:1px solid var(--line);border-radius:6px;
+ background:#0d1015;padding:8px 12px;display:grid;gap:4px}
+.check-list label{display:flex;align-items:center;gap:9px;font-weight:400;font-size:13.5px;
+ padding:4px 2px;cursor:pointer;overflow-wrap:anywhere}
+.check-list input[type=checkbox]{accent-color:var(--accent);width:16px;height:16px;flex:none}
+.coll-card{cursor:pointer}
+.coll-card:hover{border-color:var(--line2)}
+.coll-item-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap;
+ border-top:1px solid var(--line);padding:10px 0;font-size:14px}
+.coll-item-row:first-of-type{border-top:0}
+.comment{border-top:1px solid var(--line);padding:11px 0}
+.comment:first-of-type{border-top:0}
+.comment-text{white-space:pre-wrap;overflow-wrap:anywhere;margin-top:2px;font-size:14px}
+.comment-form{display:grid;gap:9px;margin-top:14px}
+.comment-form textarea{width:100%}
+.comment-form-row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+@media(max-width:1020px){.community-layout{grid-template-columns:1fr}}
 </style>
 </head>
 <body>
 <div class="app">
  <header class="topbar">
-  <div class="logo"><span class="logo-mark">DB</span> DB Universal</div>
+  <div class="logo"><span class="logo-mark" aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><rect width="512" height="512" rx="112" fill="#0a0f1c"/><path d="M256 82 398 164v184L256 430 114 348V164L256 82Z" fill="none" stroke="#5ee7d1" stroke-width="24"/><path d="m114 164 142 82 142-82M256 246v184" fill="none" stroke="#76a7ff" stroke-width="20" stroke-linejoin="round"/><circle cx="256" cy="246" r="26" fill="#ffc46b"/></svg></span> DB Universal</div>
   <label class="top-search">
    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
    <input id="search" type="search" placeholder="Buscar na loja…" aria-label="Buscar arquivo">
@@ -434,6 +481,8 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0d1015;border:1px so
   <button type="button" class="nav-item" data-nav="adicionar"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg><span>Adicionar arquivo ou pasta</span></button>
   <div class="side-label">Comunidade</div>
   <button type="button" class="nav-item" data-nav="chat"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a8 8 0 0 1-8 8H4l2-3a8 8 0 1 1 15-5Z"/></svg><span>Chat</span></button>
+  <button type="button" class="nav-item" data-nav="pedidos"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="4" width="12" height="17" rx="2"/><path d="M9.5 4.5a2.5 2.5 0 0 1 5 0"/><path d="M12 11v6M9 14h6"/></svg><span>Pedidos</span><span class="nav-badge" id="pedidosBadge" hidden></span></button>
+  <button type="button" class="nav-item" data-nav="colecoes"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 3 8l9 5 9-5-9-5Z"/><path d="m3 13 9 5 9-5"/></svg><span>Coleções</span></button>
   <button type="button" class="nav-item" data-nav="administracao"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 3v5c0 5-3.5 8.5-7 10-3.5-1.5-7-5-7-10V6l7-3Z"/><path d="m9 12 2 2 4-4"/></svg><span>Administração</span></button>
   <button type="button" class="nav-item" data-nav="encontro"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M19 5l-2 2M7 17l-2 2"/></svg><span>Servidores de encontro</span></button>
   <div class="side-label">Você</div>
@@ -446,6 +495,11 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0d1015;border:1px so
  </aside>
 
  <main class="content">
+  <div class="update-banner" id="updateBanner" hidden>
+   <span id="updateBannerText"></span>
+   <a id="updateBannerLink" href="#" target="_blank" rel="noopener">Baixar a versão nova</a>
+   <button type="button" class="ghost" id="updateBannerClose" aria-label="Fechar aviso de atualização">Fechar</button>
+  </div>
   <section class="screen active" id="loja" data-screen="loja"><div class="screen-inner">
    <div class="notice" id="notice" role="status"></div>
    <div id="officialNotice" class="chat-notice" hidden></div>
@@ -517,6 +571,53 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0d1015;border:1px so
     <div id="chatModeration"></div>
   </div>
 </div></div></section>
+  <section class="screen" id="pedidos" data-screen="pedidos"><div class="screen-inner">
+   <div class="screen-head"><div><h2>Pedidos</h2><p>Peça um arquivo pra comunidade. Quem tiver pode atender e ganha crédito quando você confirmar.</p></div></div>
+   <div class="community-layout">
+    <div>
+     <div class="panel" style="margin-bottom:18px">
+      <h3>Fazer um pedido</h3>
+      <form class="admin-form" id="requestForm">
+       <label>O que você procura?<input id="requestTitle" maxlength="160" required placeholder="Ex.: filme tal, jogo tal, apostila de tal matéria"></label>
+       <label>Detalhes (opcional)<textarea id="requestDescription" rows="2" maxlength="1000" placeholder="Versão, ano, idioma… qualquer dica que ajude quem for procurar"></textarea></label>
+       <div><button class="primary" type="submit">Pedir</button></div>
+      </form>
+     </div>
+     <div id="requestsList"><div class="empty"><strong>Carregando pedidos…</strong>Procurando o que a comunidade está pedindo.</div></div>
+    </div>
+    <div class="community-side">
+     <div class="panel">
+      <h3>Novidades de quem você segue</h3>
+      <div id="followNews"><p class="meta">Nada novo por enquanto.</p></div>
+     </div>
+     <div class="panel">
+      <h3>Quem você segue</h3>
+      <div id="followList"><p class="meta">Você ainda não segue ninguém. Abra o perfil de alguém e aperte Seguir.</p></div>
+      <form id="followNickForm" style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px">
+       <input id="followNickInput" placeholder="Seguir pelo nick" aria-label="Seguir pelo nick" maxlength="40" autocomplete="off" style="flex:1;min-width:150px">
+       <button type="submit">Seguir</button>
+      </form>
+     </div>
+    </div>
+   </div>
+  </div></section>
+  <section class="screen" id="colecoes" data-screen="colecoes"><div class="screen-inner">
+   <div class="screen-head"><div><h2>Coleções</h2><p>Listas de arquivos montadas pela comunidade: monte a sua e compartilhe com todo mundo.</p></div></div>
+   <div class="panel" style="margin-bottom:18px">
+    <h3 id="collectionFormTitle">Criar uma coleção</h3>
+    <form class="admin-form" id="collectionForm">
+     <label>Nome da coleção<input id="collectionTitle" maxlength="160" required placeholder="Ex.: Jogos pra jogar com amigos"></label>
+     <label>Descrição (opcional)<textarea id="collectionDescription" rows="2" maxlength="1000" placeholder="Pra quem é essa lista? O que tem nela?"></textarea></label>
+     <label>Itens da coleção<input id="collectionSearch" type="search" placeholder="Buscar item pelo nome…" aria-label="Buscar item pra coleção"></label>
+     <div class="check-list" id="collectionItems"><p class="meta">Carregando itens…</p></div>
+     <div style="display:flex;gap:8px;flex-wrap:wrap">
+      <button class="primary" type="submit" id="collectionSaveBtn">Salvar coleção</button>
+      <button type="button" class="ghost" id="collectionCancelEdit" hidden>Cancelar edição</button>
+     </div>
+    </form>
+   </div>
+   <div id="collectionsArea"><div class="empty"><strong>Carregando coleções…</strong>Procurando as listas da comunidade.</div></div>
+  </div></section>
   <section class="screen" id="administracao" data-screen="administracao"><div class="screen-inner"><div class="settings" style="max-width:920px"><div class="screen-head"><div><h2>Administração</h2><p>Quem cuida da rede, o que está em votação e o que já foi decidido. Todo mundo pode ver; só ADM vota.</p></div></div>
     <div id="adminArea"><div class="empty"><strong>Carregando…</strong>Procurando quem são os ADMs.</div></div></div></div></section>
   <section class="screen" id="encontro" data-screen="encontro"><div class="screen-inner"><div class="settings"><div class="screen-head"><div><h2>Servidores de encontro</h2><p>É assim que os computadores se acham pela internet.</p></div></div>
@@ -599,6 +700,14 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0d1015;border:1px so
         <input id="restorePassword" type="password" placeholder="Senha master do backup" aria-label="Senha master do backup" autocomplete="current-password" style="flex:1;min-width:200px">
         <button type="submit">Restaurar conta</button>
       </form>
+    </div>
+    <div class="panel">
+      <h3 style="margin-top:0">Versão do programa</h3>
+      <p>Você está usando a versão <b id="programVersion">—</b>. Quando sair uma nova, a gente avisa aqui e no topo da tela — baixar e instalar é sempre você quem decide.</p>
+      <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+        <button id="checkUpdateBtn" type="button">Verificar atualização</button>
+        <span class="meta" id="updateCheckResult"></span>
+      </div>
     </div><details id="advanced">
     <summary>Avançado (só para quem gosta de detalhes)</summary>
     <div class="inside">
@@ -688,6 +797,16 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0d1015;border:1px so
     <div class="dialog-actions" style="margin-top:18px">
       <button class="ghost" id="editMetaCancel" type="button">Cancelar</button>
       <button class="primary" id="editMetaSave" type="button">Salvar capa e descrição</button>
+    </div>
+  </div>
+</div>
+<div class="modal" id="confirmModal" role="dialog" aria-modal="true" aria-labelledby="confirmTitle">
+  <div class="dialog">
+    <h2 id="confirmTitle">Tem certeza?</h2>
+    <p id="confirmText"></p>
+    <div class="dialog-actions" style="margin-top:18px">
+      <button class="ghost" id="confirmCancel" type="button">Voltar</button>
+      <button class="danger" id="confirmOk" type="button">Apagar</button>
     </div>
   </div>
 </div>
@@ -795,10 +914,13 @@ function bindActions(){
 }
 let selectedLibrary=null,detailHash=null;
 function openDetail(hash){
- detailHash=hash;drawDetail();showScreen("detalhe");
+ detailHash=hash;drawDetail();showScreen("detalhe");loadComments(hash);
 }
 function drawDetail(){
  const item=items.find(x=>x.content_hash===detailHash);const area=$("#detailArea");
+ const draftEl=$("#commentText"),draftStars=$("#commentStars");
+ const commentDraft=commentsFor===detailHash&&draftEl?draftEl.value:"";
+ const commentStarsDraft=commentsFor===detailHash&&draftStars?draftStars.value:"";
  if(!item){area.innerHTML=`<div class="empty"><strong>Item não encontrado</strong>Ele pode ter sido despublicado.</div>`;return}
  const k=itemKind(item),ready=item.availability_percent>=100;
  area.innerHTML=`
@@ -827,8 +949,35 @@ function drawDetail(){
      <dt>Disponibilidade</dt><dd>${Math.round(item.availability_percent)}%</dd>
     </dl></div>
    </div>
+  </div>
+  <div class="panel" style="margin-top:22px"><h3>Comentários</h3>
+   <div id="commentsList">${commentsHtml()}</div>
+   <form class="comment-form" id="commentForm">
+    <textarea id="commentText" rows="3" maxlength="1000" placeholder="Escreva seu comentário…" aria-label="Seu comentário"></textarea>
+    <div class="comment-form-row">
+     <select id="commentStars" aria-label="Sua nota (opcional)">
+      <option value="">Sem nota</option><option value="1">1 estrela</option><option value="2">2 estrelas</option>
+      <option value="3">3 estrelas</option><option value="4">4 estrelas</option><option value="5">5 estrelas</option>
+     </select>
+     <button class="primary" type="submit">Comentar</button>
+    </div>
+   </form>
   </div>`;
  bindActions();
+ if(commentDraft)$("#commentText").value=commentDraft;
+ if(commentStarsDraft)$("#commentStars").value=commentStarsDraft;
+ $("#commentForm").onsubmit=async e=>{
+  e.preventDefault();
+  const body=$("#commentText").value.trim();
+  if(!body){toast("Escreva o comentário primeiro.");return}
+  const payload={content_hash:detailHash,body};
+  const stars=$("#commentStars").value;
+  if(stars)payload.stars=Number(stars);
+  try{await localPost("/local/v1/comments",payload);
+   $("#commentText").value="";$("#commentStars").value="";
+   toast("Comentário publicado ✓");loadComments(detailHash);refresh();
+  }catch(err){toast("Não consegui comentar: "+err.message)}
+ };
 }
 function drawLibrary(){
  const libItems=items.filter(x=>!x.remote);
@@ -856,7 +1005,7 @@ function drawLibrary(){
 }
 function drawStoreExtras(list,searching){
  const featured=$("#featured"),rows=$("#storeRows"),allHead=$("#allHead");
- if(searching||!items.length){featured.innerHTML="";rows.innerHTML="";allHead.innerHTML=`<h3>${searching?"Resultados da busca":"Todos os itens"}</h3>`;return}
+ if(searching||!items.length){featured.innerHTML="";rows.innerHTML=searching?"":collectionsRowHtml();allHead.innerHTML=`<h3>${searching?"Resultados da busca":"Todos os itens"}</h3>`;return}
  const byDownloads=[...items].sort((a,b)=>(b.downloads||0)-(a.downloads||0));
  const top=byDownloads.find(x=>x.cover_url)||byDownloads[0];
  const k=itemKind(top);
@@ -876,7 +1025,7 @@ function drawStoreExtras(list,searching){
  ];
  rows.innerHTML=rowDefs.filter(([,l])=>l.length>1).map(([title,l])=>`
   <div class="row-block"><div class="row-head"><h3>${title}</h3><span>${l.length} item(ns)</span></div>
-  <div class="row-scroll">${l.slice(0,12).map(x=>cardHtml(x)).join("")}</div></div>`).join("");
+  <div class="row-scroll">${l.slice(0,12).map(x=>cardHtml(x)).join("")}</div></div>`).join("")+collectionsRowHtml();
  allHead.innerHTML=`<h3>Todos os itens</h3><span>${list.length} item(ns)</span>`;
 }
 function draw(){
@@ -1251,11 +1400,12 @@ $("#proLeave").onclick=async()=>{
 
 async function refresh(showError=false){
  try{
-  const [catalog,status,credits,admin,chat]=await Promise.all([getJson("/api/v1/catalog"),getJson("/local/v1/status"),getJson("/local/v1/credits").catch(()=>null),getJson("/local/v1/admin").catch(()=>null),getJson("/local/v1/chat").catch(()=>null)]);
+  const [catalog,status,credits,admin,chat,community]=await Promise.all([getJson("/api/v1/catalog"),getJson("/local/v1/status"),getJson("/local/v1/credits").catch(()=>null),getJson("/local/v1/admin").catch(()=>null),getJson("/local/v1/chat").catch(()=>null),getJson("/local/v1/community").catch(()=>null)]);
   if(chat){chatData=chat;drawChat()}
   adminData=admin;drawAdmin();loadReplication();loadPro();
   items=Array.isArray(catalog.items)?catalog.items:[];localStatus=status;
-  draw();drawStatus();hideNotice();
+  if(community)communityData=community;
+  draw();drawStatus();drawCommunity();hideNotice();
   if(credits){
    $("#creditBalance").textContent=credits.balance;
    if(credits.pro){proData=credits.pro;drawPro()}
@@ -1851,6 +2001,8 @@ function drawProfile(){
        <button type="submit">Salvar nick</button>
      </form>
    </div>`:""}
+   ${p.is_me?"":`<div><button type="button" id="profileFollowBtn" class="${isFollowing(p.public_key||profileKey)?"":"primary"}">${isFollowing(p.public_key||profileKey)?"Deixar de seguir":"Seguir"}</button>
+    <p class="meta" style="margin:7px 0 0">Seguindo, você fica sabendo quando esta pessoa publicar algo novo.</p></div>`}
   </div>
   <div class="profile-stats">
    ${stat("Pedaços entregues",s.chunks_served)}${stat("Pessoas ajudadas",s.receivers)}
@@ -1873,7 +2025,8 @@ function drawProfile(){
   <div class="screen-head" style="margin-top:26px"><div><h2>Publicou originalmente</h2><p>Itens que entraram na rede por esta pessoa.</p></div></div>
   <div class="profile-items">${p.published_items?.length?p.published_items.map(itemHtml).join(""):`<div class="empty"><strong>Nada publicado ainda</strong>Quando esta pessoa publicar um item, ele aparece aqui.</div>`}</div>
   <div class="screen-head" style="margin-top:26px"><div><h2>Ajuda a guardar</h2><p>Cópias que este computador mantém pra rede não perder os itens.</p></div></div>
-  <div class="profile-items">${p.helping_items?.length?p.helping_items.map(itemHtml).join(""):`<div class="empty"><strong>Nenhuma cópia de ajuda ainda</strong>Guardar cópias rende créditos, XP e conquistas.</div>`}</div>`;
+  <div class="profile-items">${p.helping_items?.length?p.helping_items.map(itemHtml).join(""):`<div class="empty"><strong>Nenhuma cópia de ajuda ainda</strong>Guardar cópias rende créditos, XP e conquistas.</div>`}</div>
+  ${profileCollectionsHtml(p)}`;
  const drawAch=()=>{
   const q=($("#achSearch").value||"").toLowerCase(),filter=$("#achFilter").value,family=$("#achFamily").value;
   let list=(p.achievements||[]).filter(a=>
@@ -1888,6 +2041,8 @@ function drawProfile(){
  };
  ["achSearch","achFilter","achFamily"].forEach(id=>$("#"+id).addEventListener("input",drawAch));
  drawAch();bindActions();
+ const followBtn=$("#profileFollowBtn");
+ if(followBtn)followBtn.onclick=()=>toggleFollow(p.public_key||profileKey,p.nick);
  if(p.is_me){
   $("#chooseAvatar").onclick=()=>$("#avatarInput").click();
   $("#avatarInput").onchange=async()=>{
@@ -1941,6 +2096,389 @@ document.addEventListener("click",e=>{
  if(b){e.stopPropagation();openProfile(b.dataset.openProfile)}
 });
 
+
+// Pedidos, coleções, seguir pessoas, comentários e aviso de atualização.
+// Tudo vem de /local/v1/community e rotas irmãs; se falhar, as telas
+// mostram vazio discreto e o resto do programa segue normal.
+let communityData=null,collectionOpenId=null,editingCollectionId=null;
+let collectionChecked=new Set(),collectionPickerSig="";
+let commentsData=null,commentsFor=null,commentsError=false;
+let updateInfo=null,updateBannerDismissed=false;
+
+function commDate(ts){
+ if(!ts)return"";
+ const d=new Date(Number(ts)*1000);
+ return isNaN(d)?"":d.toLocaleString("pt-BR",{day:"2-digit",month:"2-digit",year:"numeric",hour:"2-digit",minute:"2-digit"});
+}
+function myPublicKey(){return communityData?communityData.my_public_key:null}
+function isFollowing(publicKey){
+ return !!(publicKey&&communityData&&(communityData.follows||[]).some(f=>f.public_key===publicKey));
+}
+function nickLinkHtml(publicKey,nick){
+ return publicKey?`<button type="button" class="nick-link" data-open-profile="${esc(publicKey)}">${esc(nick||"ver perfil")}</button>`:esc(nick||"alguém");
+}
+function itemTitleLinkHtml(hash,title){
+ const known=items.some(x=>x.content_hash===hash);
+ return known?`<button type="button" class="nick-link" data-open-item="${esc(hash)}">${esc(title||"ver item")}</button>`:esc(title||"item");
+}
+async function loadCommunity(){
+ try{communityData=await getJson("/local/v1/community")}catch{if(!communityData)communityData=null}
+ drawCommunity();
+}
+function drawCommunity(){
+ drawRequests();drawFollowsPanel();drawCollections();
+}
+
+const requestStatusLabel={open:"Aberto",fulfilled:"Atendido",cancelled:"Cancelado"};
+function requestHtml(r){
+ const mine=r.author&&r.author===myPublicKey();
+ const fulfillments=r.fulfillments||[];
+ const fulfillList=fulfillments.length?fulfillments.map(f=>`<div class="fulfill-row">
+   <span>${nickLinkHtml(f.fulfiller,f.fulfiller_nick)} atendeu com ${itemTitleLinkHtml(f.content_hash,f.item_title)}</span>
+   <span class="meta">${commDate(f.created_at)}</span><span class="spacer"></span>
+   ${mine&&r.status==="open"?`<button type="button" class="primary" data-confirm-fulfill="${esc(r.id)}" data-content-hash="${esc(f.content_hash)}" data-fulfilled-by="${esc(f.fulfiller)}">Confirmar — era isso</button>`:""}
+  </div>`).join(""):"";
+ let action="";
+ if(r.status==="fulfilled"){
+  const done=fulfillments.find(f=>f.content_hash===r.fulfilled_item_hash)||fulfillments[0];
+  action=`<p>Atendido${done?` com ${itemTitleLinkHtml(done.content_hash,done.item_title)}, por ${nickLinkHtml(done.fulfiller||r.fulfilled_by,done.fulfiller_nick)}`:""} ✓</p>`;
+ }else if(r.status==="open"&&mine){
+  action=`<div class="req-actions"><button type="button" class="danger" data-cancel-request="${esc(r.id)}">Cancelar pedido</button></div>`;
+ }else if(r.status==="open"){
+  const mine2=items.filter(x=>!x.remote);
+  action=mine2.length?`<div class="fulfill-form">
+    <select data-fulfill-select="${esc(r.id)}" aria-label="Seu item pra atender este pedido">${mine2.map(x=>`<option value="${esc(x.content_hash)}">${esc(prettyName(x.title))}</option>`).join("")}</select>
+    <button type="button" class="primary" data-fulfill="${esc(r.id)}">Atender com este item</button>
+   </div>`
+   :`<p>Você ainda não tem itens pra atender — suba um arquivo em Adicionar.</p>`;
+ }
+ return `<article class="req-card">
+  <div class="req-head"><h3>${esc(r.title)}</h3>
+   <span class="status-badge ${esc(r.status)}">${esc(requestStatusLabel[r.status]||r.status)}</span></div>
+  <p class="meta">Pedido de ${nickLinkHtml(r.author,r.author_nick)}${mine?" (você)":""} · ${commDate(r.created_at)}</p>
+  ${r.description?`<p>${esc(r.description)}</p>`:""}
+  ${fulfillList}${action}
+ </article>`;
+}
+function drawRequests(){
+ const box=$("#requestsList");if(!box)return;
+ if(box.contains(document.activeElement)&&document.activeElement.tagName==="SELECT")return;
+ // Preserva o item escolhido em cada seletor entre um refresh e outro.
+ const chosen={};
+ box.querySelectorAll("[data-fulfill-select]").forEach(sel=>chosen[sel.dataset.fulfillSelect]=sel.value);
+ const list=communityData?(communityData.requests||[]):[];
+ if(!list.length){
+  box.innerHTML=`<div class="empty"><strong>Nenhum pedido ainda</strong>Peça um arquivo acima, ou volte depois pra ver o que a comunidade está procurando.</div>`;
+  return;
+ }
+ const order={open:0,fulfilled:1,cancelled:2};
+ const sorted=[...list].sort((a,b)=>(order[a.status]??3)-(order[b.status]??3));
+ box.innerHTML=sorted.map(requestHtml).join("");
+ box.querySelectorAll("[data-fulfill-select]").forEach(sel=>{
+  if(chosen[sel.dataset.fulfillSelect])sel.value=chosen[sel.dataset.fulfillSelect];
+ });
+ box.querySelectorAll("[data-fulfill]").forEach(b=>b.onclick=async()=>{
+  const sel=box.querySelector(`[data-fulfill-select="${CSS.escape(b.dataset.fulfill)}"]`);
+  if(!sel||!sel.value)return;
+  b.disabled=true;
+  try{await localPost("/local/v1/requests/fulfill",{request_id:b.dataset.fulfill,content_hash:sel.value});
+   toast("Pedido atendido ✓ Se a pessoa confirmar, você ganha crédito.");loadCommunity();
+  }catch(e){toast("Não consegui atender: "+e.message);b.disabled=false}
+ });
+ box.querySelectorAll("[data-cancel-request]").forEach(b=>b.onclick=async()=>{
+  b.disabled=true;
+  try{await localPost("/local/v1/requests/update",{id:b.dataset.cancelRequest,action:"cancel"});
+   toast("Pedido cancelado.");loadCommunity();
+  }catch(e){toast("Não consegui cancelar: "+e.message);b.disabled=false}
+ });
+ box.querySelectorAll("[data-confirm-fulfill]").forEach(b=>b.onclick=async()=>{
+  b.disabled=true;
+  try{await localPost("/local/v1/requests/update",{id:b.dataset.confirmFulfill,action:"confirm",content_hash:b.dataset.contentHash,fulfilled_by:b.dataset.fulfilledBy});
+   toast("Confirmado ✓ Quem atendeu ganhou o crédito.");loadCommunity();
+  }catch(e){toast("Não consegui confirmar: "+e.message);b.disabled=false}
+ });
+ bindActions();
+}
+$("#requestForm").onsubmit=async e=>{
+ e.preventDefault();
+ const title=$("#requestTitle").value.trim();
+ if(!title){toast("Escreva o que você procura primeiro.");return}
+ try{await localPost("/local/v1/requests",{title,description:$("#requestDescription").value.trim()});
+  $("#requestTitle").value="";$("#requestDescription").value="";
+  toast("Pedido publicado ✓ Quem tiver o arquivo pode atender.");loadCommunity();
+ }catch(err){toast("Não consegui publicar o pedido: "+err.message)}
+};
+
+function drawFollowsPanel(){
+ const newsBox=$("#followNews"),listBox=$("#followList"),badge=$("#pedidosBadge");
+ const follows=communityData?(communityData.follows||[]):[];
+ const news=communityData?(communityData.notifications||[]):[];
+ if(badge){badge.hidden=!news.length;badge.textContent=news.length}
+ if(newsBox){
+  newsBox.innerHTML=news.length?news.map(n=>`<div class="follow-row">
+    <span>${itemTitleLinkHtml(n.content_hash,n.title)}<br><span class="meta">publicado por ${nickLinkHtml(n.publisher,n.nick)} · ${commDate(n.updated_at)}</span></span>
+   </div>`).join("")+`<div style="margin-top:10px"><button type="button" id="seenNewsBtn">Marcar como vistas</button></div>`
+   :`<p class="meta">Nada novo por enquanto. Quando alguém que você segue publicar um arquivo, ele aparece aqui.</p>`;
+  const seen=$("#seenNewsBtn");
+  if(seen)seen.onclick=async()=>{
+   try{const r=await localPost("/local/v1/follows",{action:"seen"});
+    if(communityData){communityData.follows=r.follows||communityData.follows;communityData.notifications=r.notifications||[]}
+    drawFollowsPanel();toast("Novidades marcadas como vistas ✓");
+   }catch(e){toast("Não consegui marcar: "+e.message)}
+  };
+ }
+ if(listBox){
+  listBox.innerHTML=follows.length?follows.map(f=>`<div class="follow-row">
+    <span>${nickLinkHtml(f.public_key,f.nick)}</span><span class="spacer"></span>
+    <button type="button" class="ghost" data-unfollow="${esc(f.public_key)}">Deixar de seguir</button>
+   </div>`).join("")
+   :`<p class="meta">Você ainda não segue ninguém. Abra o perfil de alguém e aperte Seguir.</p>`;
+  listBox.querySelectorAll("[data-unfollow]").forEach(b=>b.onclick=()=>toggleFollow(b.dataset.unfollow));
+ }
+ bindActions();
+}
+async function toggleFollow(publicKey,nick){
+ if(!publicKey)return;
+ const following=isFollowing(publicKey);
+ try{
+  const r=await localPost("/local/v1/follows",{action:following?"unfollow":"follow",public_key:publicKey,nick:nick||undefined});
+  if(communityData){communityData.follows=r.follows||[];communityData.notifications=r.notifications||communityData.notifications}
+  else await loadCommunity();
+  drawFollowsPanel();
+  const btn=$("#profileFollowBtn");
+  if(btn&&profileKey===publicKey){
+   btn.textContent=isFollowing(publicKey)?"Deixar de seguir":"Seguir";
+   btn.className=isFollowing(publicKey)?"":"primary";
+  }
+  toast(following?"Você deixou de seguir esta pessoa.":"Agora você segue esta pessoa ✓ As novidades dela aparecem em Pedidos.");
+ }catch(e){toast("Não consegui "+(following?"deixar de seguir":"seguir")+": "+e.message)}
+}
+$("#followNickForm").onsubmit=async e=>{
+ e.preventDefault();
+ const nick=$("#followNickInput").value.trim();
+ if(!nick){toast("Escreva o nick da pessoa primeiro.");return}
+ try{
+  const r=await localPost("/local/v1/follows",{action:"follow",nick});
+  if(communityData){communityData.follows=r.follows||[];communityData.notifications=r.notifications||communityData.notifications}
+  else await loadCommunity();
+  $("#followNickInput").value="";drawFollowsPanel();
+  toast("Agora você segue "+nick+" ✓");
+ }catch(err){toast("Não consegui seguir: "+err.message)}
+};
+
+function collectionCount(c){return c.item_count!=null?c.item_count:(c.items||[]).length}
+function collectionsRowHtml(){
+ const list=communityData?(communityData.collections||[]):[];
+ if(!list.length)return"";
+ return `<div class="row-block"><div class="row-head"><h3>Coleções da comunidade</h3><span>${list.length} coleção(ões)</span></div>
+  <div class="row-scroll">${list.slice(0,12).map(c=>`<article class="card" data-open-collection="${esc(c.id)}" tabindex="0" role="button" aria-label="Abrir a coleção ${esc(c.title)}">
+   <div class="cover"><div class="ph" style="background:#22332e"><svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 3 8l9 5 9-5-9-5Z"/><path d="m3 13 9 5 9-5"/></svg><span class="ph-title">${esc(c.title)}</span></div><span class="kind">Coleção</span></div>
+   <div class="card-body"><h3>${esc(c.title)}</h3>
+   ${c.description?`<div class="desc">${esc(c.description)}</div>`:""}
+   <div class="meta">por ${esc(c.author_nick||"alguém")} · ${collectionCount(c)} item(ns)</div>
+   </div></article>`).join("")}</div></div>`;
+}
+function profileCollectionsHtml(p){
+ const key=p.public_key||profileKey;
+ const list=(communityData?(communityData.collections||[]):[]).filter(c=>c.author===key);
+ if(!list.length)return"";
+ return `<div class="screen-head" style="margin-top:26px"><div><h2>Coleções</h2><p>Listas que esta pessoa montou pra comunidade.</p></div></div>
+  <div class="profile-items">${list.map(c=>`<button type="button" class="profile-item" data-open-collection="${esc(c.id)}">
+   <span class="ph"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 3 8l9 5 9-5-9-5Z"/><path d="m3 13 9 5 9-5"/></svg></span>
+   <span><b>${esc(c.title)}</b><br><span class="meta">${collectionCount(c)} item(ns)</span></span></button>`).join("")}</div>`;
+}
+function openCollection(id){
+ collectionOpenId=id;showScreen("colecoes");drawCollections();
+ const el=document.querySelector('[data-screen="colecoes"]');
+ if(el)el.scrollTop=0;
+}
+document.addEventListener("click",e=>{
+ if(e.target.closest("[data-open-profile],[data-edit-collection],[data-delete-collection]"))return;
+ const card=e.target.closest("[data-open-collection]");
+ if(card)openCollection(card.dataset.openCollection);
+});
+document.addEventListener("keydown",e=>{
+ const card=e.target.closest&&e.target.closest("[data-open-collection]");
+ if(card&&(e.key==="Enter"||e.key===" ")&&e.target===card){e.preventDefault();openCollection(card.dataset.openCollection)}
+});
+
+function drawCollectionPicker(force=false){
+ const box=$("#collectionItems");if(!box)return;
+ const q=($("#collectionSearch").value||"").trim().toLowerCase();
+ const sig=q+"|"+items.map(x=>x.content_hash+":"+x.title).join(",");
+ if(!force&&sig===collectionPickerSig)return;
+ collectionPickerSig=sig;
+ const list=items.filter(x=>!q||x.title.toLowerCase().includes(q));
+ box.innerHTML=list.length?list.map(x=>`<label><input type="checkbox" data-coll-item="${esc(x.content_hash)}" ${collectionChecked.has(x.content_hash)?"checked":""}><span>${esc(prettyName(x.title))} <span class="meta">· ${bytes(x.size)}${x.remote?" · na rede":""}</span></span></label>`).join("")
+  :`<p class="meta">${items.length?"Nenhum item com esse nome.":"Nenhum item no catálogo ainda — adicione um arquivo primeiro."}</p>`;
+ box.querySelectorAll("[data-coll-item]").forEach(cb=>cb.onchange=()=>{
+  if(cb.checked)collectionChecked.add(cb.dataset.collItem);else collectionChecked.delete(cb.dataset.collItem);
+ });
+}
+$("#collectionSearch").addEventListener("input",()=>drawCollectionPicker(true));
+
+function resetCollectionForm(){
+ editingCollectionId=null;collectionChecked=new Set();
+ $("#collectionTitle").value="";$("#collectionDescription").value="";$("#collectionSearch").value="";
+ $("#collectionFormTitle").textContent="Criar uma coleção";
+ $("#collectionSaveBtn").textContent="Salvar coleção";
+ $("#collectionCancelEdit").hidden=true;
+ drawCollectionPicker(true);
+}
+function startEditCollection(id){
+ const c=(communityData?(communityData.collections||[]):[]).find(x=>x.id===id);
+ if(!c)return;
+ editingCollectionId=id;collectionChecked=new Set(c.items||[]);
+ $("#collectionTitle").value=c.title||"";
+ $("#collectionDescription").value=c.description||"";
+ $("#collectionFormTitle").textContent="Editar coleção";
+ $("#collectionSaveBtn").textContent="Salvar alterações";
+ $("#collectionCancelEdit").hidden=false;
+ drawCollectionPicker(true);
+ showScreen("colecoes");
+ const el=document.querySelector('[data-screen="colecoes"]');
+ if(el)el.scrollTop=0;
+ $("#collectionTitle").focus();
+}
+$("#collectionCancelEdit").onclick=resetCollectionForm;
+$("#collectionForm").onsubmit=async e=>{
+ e.preventDefault();
+ const title=$("#collectionTitle").value.trim();
+ if(!title){toast("Dê um nome pra coleção primeiro.");return}
+ const body={title,description:$("#collectionDescription").value.trim(),items:[...collectionChecked]};
+ if(editingCollectionId)body.id=editingCollectionId;
+ try{await localPost("/local/v1/collections",body);
+  toast(editingCollectionId?"Coleção atualizada ✓":"Coleção criada ✓ Ela já aparece pra comunidade.");
+  resetCollectionForm();loadCommunity();
+ }catch(err){toast("Não consegui salvar a coleção: "+err.message)}
+};
+
+let confirmResolve=null;
+function showConfirm(title,text,okLabel){
+ $("#confirmTitle").textContent=title;
+ $("#confirmText").textContent=text;
+ $("#confirmOk").textContent=okLabel||"Apagar";
+ $("#confirmModal").classList.add("show");
+ return new Promise(res=>confirmResolve=res);
+}
+function closeConfirm(answer){
+ $("#confirmModal").classList.remove("show");
+ if(confirmResolve){confirmResolve(answer);confirmResolve=null}
+}
+$("#confirmCancel").onclick=()=>closeConfirm(false);
+$("#confirmOk").onclick=()=>closeConfirm(true);
+$("#confirmModal").addEventListener("click",e=>{if(e.target.id==="confirmModal")closeConfirm(false)});
+
+function drawCollections(){
+ drawCollectionPicker();
+ const box=$("#collectionsArea");if(!box)return;
+ const list=communityData?(communityData.collections||[]):[];
+ const open=collectionOpenId?list.find(c=>c.id===collectionOpenId):null;
+ if(collectionOpenId&&!open)collectionOpenId=null;
+ if(open){
+  const mine=open.author&&open.author===myPublicKey();
+  const rows=(open.items||[]).map(hash=>{
+   const item=items.find(x=>x.content_hash===hash);
+   if(!item)return `<div class="coll-item-row"><span>Item ainda não chegou neste computador</span><span class="meta">${esc(String(hash).slice(0,10))}…</span></div>`;
+   return `<div class="coll-item-row"><span><b>${esc(prettyName(item.title))}</b><br><span class="meta">${bytes(item.size)} · ${itemKind(item).label}</span></span>
+    <span class="spacer"></span>${progressHtml(item)}
+    <button type="button" data-open-item="${esc(item.content_hash)}">Abrir</button>${downloadAction(item)}</div>`;
+  }).join("");
+  box.innerHTML=`<button type="button" class="back-link" id="collectionBack">← Voltar pras coleções</button>
+   <div class="panel"><h3 style="font-size:19px">${esc(open.title)}</h3>
+    <p class="meta">Coleção de ${nickLinkHtml(open.author,open.author_nick)}${mine?" (você)":""} · ${collectionCount(open)} item(ns) · ${commDate(open.created_at)}</p>
+    ${open.description?`<p>${esc(open.description)}</p>`:""}
+    ${mine?`<div class="req-actions"><button type="button" data-edit-collection="${esc(open.id)}">Editar</button><button type="button" class="danger" data-delete-collection="${esc(open.id)}">Apagar coleção</button></div>`:""}
+    <div style="margin-top:10px">${rows||`<p class="meta">Esta coleção ainda não tem itens.</p>`}</div>
+   </div>`;
+ }else{
+  box.innerHTML=list.length?`<div class="grid">${list.map(c=>{
+   const mine=c.author&&c.author===myPublicKey();
+   return `<article class="card coll-card" data-open-collection="${esc(c.id)}" tabindex="0" role="button" aria-label="Abrir a coleção ${esc(c.title)}">
+    <div class="card-body"><h3>${esc(c.title)}</h3>
+    ${c.description?`<div class="desc">${esc(c.description)}</div>`:""}
+    <div class="meta">por ${nickLinkHtml(c.author,c.author_nick)}${mine?" (você)":""} · ${collectionCount(c)} item(ns)</div>
+    <div class="grow"></div>
+    ${mine?`<div class="card-actions"><button type="button" data-edit-collection="${esc(c.id)}">Editar</button><button type="button" class="danger" data-delete-collection="${esc(c.id)}">Apagar</button></div>`:""}
+    </div></article>`;
+  }).join("")}</div>`
+  :`<div class="empty"><strong>Nenhuma coleção ainda</strong>Monte a primeira lista acima — por exemplo, seus arquivos favoritos pra indicar pra todo mundo.</div>`;
+ }
+ const back=$("#collectionBack");
+ if(back)back.onclick=()=>{collectionOpenId=null;drawCollections()};
+ box.querySelectorAll("[data-edit-collection]").forEach(b=>b.onclick=e=>{e.stopPropagation();startEditCollection(b.dataset.editCollection)});
+ box.querySelectorAll("[data-delete-collection]").forEach(b=>b.onclick=async e=>{
+  e.stopPropagation();
+  const c=list.find(x=>x.id===b.dataset.deleteCollection);
+  const ok=await showConfirm("Apagar esta coleção?",
+   "A coleção “"+(c?c.title:"")+"” some pra todo mundo. Os arquivos dela continuam na loja normalmente.","Apagar coleção");
+  if(!ok)return;
+  try{await localPost("/local/v1/collections/delete",{id:b.dataset.deleteCollection});
+   if(collectionOpenId===b.dataset.deleteCollection)collectionOpenId=null;
+   if(editingCollectionId===b.dataset.deleteCollection)resetCollectionForm();
+   toast("Coleção apagada.");loadCommunity();
+  }catch(err){toast("Não consegui apagar: "+err.message)}
+ });
+ bindActions();
+}
+
+function starsText(n){
+ const full=Math.max(0,Math.min(5,Math.round(Number(n)||0)));
+ return `<span class="stars">${"★".repeat(full)}<span class="off">${"☆".repeat(5-full)}</span></span>`;
+}
+function commentsHtml(){
+ if(commentsError)return `<p class="meta">Não consegui carregar os comentários agora. O resto da página continua normal.</p>`;
+ if(commentsData===null||commentsFor!==detailHash)return `<p class="meta">Carregando comentários…</p>`;
+ if(!commentsData.length)return `<p class="meta">Nenhum comentário ainda. Seja o primeiro.</p>`;
+ return commentsData.map(c=>`<div class="comment">
+  <div class="chat-head">${nickLinkHtml(c.author,c.author_nick)}${c.stars!=null?" "+starsText(c.stars):""} <span class="meta">${commDate(c.created_at)}</span></div>
+  <div class="comment-text">${esc(c.body)}</div>
+ </div>`).join("");
+}
+async function loadComments(hash){
+ commentsFor=hash;commentsData=null;commentsError=false;
+ try{
+  const r=await getJson("/local/v1/comments?content_hash="+encodeURIComponent(hash));
+  if(commentsFor!==hash)return;
+  commentsData=Array.isArray(r.comments)?r.comments:[];
+ }catch{
+  if(commentsFor!==hash)return;
+  commentsError=true;
+ }
+ const box=$("#commentsList");
+ if(box&&detailHash===hash)box.innerHTML=commentsHtml();
+}
+
+function showUpdateBanner(info){
+ const banner=$("#updateBanner");if(!banner)return;
+ $("#updateBannerText").textContent="Tem uma versão nova do DB Universal ("+(info.latest||"nova")+"). Você está na "+(info.current||"atual")+".";
+ const link=$("#updateBannerLink");
+ const url=info.download_url||info.url||"";
+ if(/^https?:\/\//.test(url)){link.href=url;link.hidden=false}else link.hidden=true;
+ banner.hidden=false;
+}
+$("#updateBannerClose").onclick=()=>{
+ updateBannerDismissed=true;$("#updateBanner").hidden=true;
+};
+async function checkUpdate(manual){
+ const result=$("#updateCheckResult");
+ try{
+  const info=await getJson("/local/v1/update-check");
+  updateInfo=info;
+  if(info.current)$("#programVersion").textContent=info.current;
+  if(info.update_available){
+   if(manual||!updateBannerDismissed)showUpdateBanner(info);
+   if(manual&&result)result.textContent="Tem uma versão nova ("+(info.latest||"")+"): use o aviso no topo da tela pra baixar.";
+  }else if(manual&&result){
+   result.textContent=info.checked===false?"Não consegui verificar agora. Tente de novo daqui a pouco."
+    :"Você já está na versão mais nova"+(info.current?" ("+info.current+")":"")+".";
+  }
+ }catch{
+  if(manual&&result)result.textContent="Não consegui verificar agora. Tente de novo daqui a pouco.";
+ }
+}
+$("#checkUpdateBtn").onclick=()=>checkUpdate(true);
+
 // Navegação do programa: uma tela por vez, sem rolar a página inteira.
 function showScreen(name){
  document.querySelectorAll(".screen").forEach(s=>s.classList.toggle("active",s.dataset.screen===name));
@@ -1966,6 +2504,7 @@ showScreen("loja");
 
 refresh(true);
 loadMyProfile();
+checkUpdate(false);
 maybeShowDonate();
 setInterval(()=>refresh(false),4000);
 </script>

@@ -26,6 +26,7 @@ use std::{
 };
 use zeroize::Zeroize;
 
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const CHUNK_SIZE: usize = 1024 * 1024;
 const WORKERS: usize = 4;
 const DISCOVERY_PORT: u16 = 7001;
@@ -651,6 +652,10 @@ const SYNC_MAX_CATALOG: usize = 200;
 const SYNC_MAX_PROPOSALS: usize = 200;
 const SYNC_MAX_RECEIPTS: usize = 1000;
 const SYNC_MAX_RATINGS: usize = 1000;
+const SYNC_MAX_REQUESTS: usize = 200;
+const SYNC_MAX_FULFILLMENTS: usize = 200;
+const SYNC_MAX_COLLECTIONS: usize = 100;
+const SYNC_MAX_COMMENTS: usize = 500;
 const SYNC_COVER_BUDGET_BYTES: usize = 4 * 1024 * 1024;
 // Upload pela tela vai em partes deste tamanho: nem o navegador nem o
 // núcleo precisam guardar o arquivo inteiro na memória, então não há
@@ -1983,6 +1988,580 @@ struct UploadSession {
     pending: Vec<u8>,
 }
 
+// ---------------------------------------------------------------------------
+// Comunidade: pedidos de arquivo, atendimentos, coleções e comentários.
+//
+// Tudo assinado pela identidade de quem criou (mesmo padrão do perfil:
+// payload canônico com prefixo de versão + JSON sem a assinatura) e
+// sincronizado no pacote db-sync/1 — a API pública continua somente
+// leitura. Pedido/coleção têm revisão: só o autor, com revisão maior,
+// substitui; revisão velha é ignorada sem contar como inválida.
+// Atendimento e comentário são imutáveis e deduplicados pelo id
+// determinístico (hash do payload sem id e sem assinatura).
+// Nenhum registro carrega endereço/IP: só chave pública e node_id.
+// Banido da rede não entra; comentário de quem estava banido/silenciado
+// no chat na hora de comentar também não (mesma moderação do chat).
+// ---------------------------------------------------------------------------
+
+const COMMUNITY_FILE: &str = "community.json";
+const FOLLOWS_FILE: &str = "follows.json";
+// Tetos do que fica guardado neste computador (mais recentes vencem).
+const COMMUNITY_MAX_REQUESTS: usize = 500;
+const COMMUNITY_MAX_FULFILLMENTS: usize = 1000;
+const COMMUNITY_MAX_COLLECTIONS: usize = 300;
+const COMMUNITY_MAX_COMMENTS: usize = 2000;
+const FOLLOWS_MAX_SEEN_ITEMS: usize = 5000;
+// Crédito de quem atende um pedido quando quem pediu confirma
+// (a prova é a assinatura do autor na revisão "fulfilled").
+const REQUEST_FULFILLED_CREDIT: u64 = 10;
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+struct FileRequest {
+    version: String,
+    id: String,
+    author: String,
+    node_id: String,
+    title: String,
+    description: String,
+    created_at: u64,
+    updated_at: u64,
+    revision: u64,
+    // "open" | "cancelled" | "fulfilled"
+    status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fulfilled_item_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fulfilled_by: Option<String>,
+    signature: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+struct RequestFulfillment {
+    version: String,
+    id: String,
+    request_id: String,
+    fulfiller: String,
+    node_id: String,
+    content_hash: String,
+    created_at: u64,
+    signature: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+struct Collection {
+    version: String,
+    id: String,
+    author: String,
+    node_id: String,
+    title: String,
+    description: String,
+    items: Vec<String>,
+    created_at: u64,
+    updated_at: u64,
+    revision: u64,
+    #[serde(default)]
+    deleted: bool,
+    signature: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+struct ItemComment {
+    version: String,
+    id: String,
+    content_hash: String,
+    author: String,
+    node_id: String,
+    body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stars: Option<u8>,
+    created_at: u64,
+    signature: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
+struct CommunityStore {
+    #[serde(default)]
+    requests: Vec<FileRequest>,
+    #[serde(default)]
+    fulfillments: Vec<RequestFulfillment>,
+    #[serde(default)]
+    collections: Vec<Collection>,
+    #[serde(default)]
+    comments: Vec<ItemComment>,
+}
+
+/// Seguir pessoas é escolha só deste computador: nunca sincroniza.
+/// `seen_items` guarda os hashes já vistos/avisados pra notificação
+/// não repetir nem avisar item antigo de antes de seguir.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+struct FollowEntry {
+    public_key: String,
+    nick: String,
+    followed_at: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
+struct FollowStore {
+    #[serde(default)]
+    follows: Vec<FollowEntry>,
+    #[serde(default)]
+    seen_items: Vec<String>,
+}
+
+fn community_text_ok(value: &str, min_chars: usize, max_chars: usize) -> bool {
+    let trimmed = value.trim();
+    let count = trimmed.chars().count();
+    count >= min_chars
+        && count <= max_chars
+        && !trimmed
+            .chars()
+            .any(|c| c.is_control() && c != '\n' && c != '\t')
+}
+
+fn community_identity_ok(public_key: &str, node_id: &str) -> Result<()> {
+    let key = decode_hash(public_key, "public_key")?;
+    if hex_hash(hash(&key)) != node_id {
+        bail!("registro da comunidade com identidade inconsistente");
+    }
+    Ok(())
+}
+
+fn community_clock_ok(at: u64, now: u64) -> bool {
+    // Mesmo relógio do chat: um pouco de futuro passa, absurdo não.
+    at <= now.saturating_add(300)
+}
+
+fn file_request_payload(record: &FileRequest) -> Vec<u8> {
+    let mut unsigned = record.clone();
+    unsigned.signature.clear();
+    let mut payload = b"db-file-request/1\n".to_vec();
+    payload.extend_from_slice(&serde_json::to_vec(&unsigned).expect("pedido serializável"));
+    payload
+}
+
+/// Id determinístico da criação: hash do payload sem id e sem
+/// assinatura. Revisões seguintes mantêm o id (não recalculam).
+fn file_request_id(record: &FileRequest) -> String {
+    let mut unsigned = record.clone();
+    unsigned.id.clear();
+    unsigned.signature.clear();
+    hex_hash(hash(
+        &serde_json::to_vec(&unsigned).expect("pedido serializável"),
+    ))
+}
+
+fn sign_file_request(mut record: FileRequest, secret: &str) -> Result<FileRequest> {
+    if record.revision <= 1 {
+        record.id = file_request_id(&record);
+    }
+    record.signature = sign_with(secret, &file_request_payload(&record))?;
+    validate_file_request(&record, now_secs())?;
+    Ok(record)
+}
+
+fn validate_file_request(record: &FileRequest, now: u64) -> Result<()> {
+    if record.version != "db-file-request/1"
+        || record.revision == 0
+        || !community_text_ok(&record.title, 3, 120)
+        || !community_text_ok(&record.description, 0, 1000)
+        || record.created_at > record.updated_at
+        || !community_clock_ok(record.updated_at, now)
+        || !matches!(record.status.as_str(), "open" | "cancelled" | "fulfilled")
+    {
+        bail!("pedido de arquivo fora do formato");
+    }
+    decode_hash(&record.id, "id")?;
+    // Na criação o id é determinístico; revisão seguinte mantém o id.
+    if record.revision == 1 && record.id != file_request_id(record) {
+        bail!("pedido com id fora do formato");
+    }
+    community_identity_ok(&record.author, &record.node_id)?;
+    match (
+        record.status.as_str(),
+        &record.fulfilled_item_hash,
+        &record.fulfilled_by,
+    ) {
+        ("fulfilled", Some(item_hash), Some(fulfiller)) => {
+            decode_hash(item_hash, "fulfilled_item_hash")?;
+            decode_hash(fulfiller, "fulfilled_by")?;
+            if fulfiller == &record.author {
+                bail!("pedido não pode ser confirmado como atendido pelo próprio autor");
+            }
+        }
+        ("fulfilled", _, _) => {
+            bail!("pedido atendido precisa dizer qual item e quem atendeu")
+        }
+        (_, None, None) => {}
+        _ => bail!("pedido aberto/cancelado não leva item de atendimento"),
+    }
+    verify_signed(
+        &record.author,
+        &file_request_payload(record),
+        &record.signature,
+    )
+}
+
+fn request_fulfillment_payload(record: &RequestFulfillment) -> Vec<u8> {
+    let mut unsigned = record.clone();
+    unsigned.signature.clear();
+    let mut payload = b"db-request-fulfillment/1\n".to_vec();
+    payload.extend_from_slice(&serde_json::to_vec(&unsigned).expect("atendimento serializável"));
+    payload
+}
+
+fn request_fulfillment_id(record: &RequestFulfillment) -> String {
+    let mut unsigned = record.clone();
+    unsigned.id.clear();
+    unsigned.signature.clear();
+    hex_hash(hash(
+        &serde_json::to_vec(&unsigned).expect("atendimento serializável"),
+    ))
+}
+
+fn sign_request_fulfillment(
+    mut record: RequestFulfillment,
+    secret: &str,
+) -> Result<RequestFulfillment> {
+    record.id = request_fulfillment_id(&record);
+    record.signature = sign_with(secret, &request_fulfillment_payload(&record))?;
+    validate_request_fulfillment(&record, now_secs())?;
+    Ok(record)
+}
+
+fn validate_request_fulfillment(record: &RequestFulfillment, now: u64) -> Result<()> {
+    if record.version != "db-request-fulfillment/1"
+        || !community_clock_ok(record.created_at, now)
+        || record.id != request_fulfillment_id(record)
+    {
+        bail!("atendimento de pedido fora do formato");
+    }
+    decode_hash(&record.request_id, "request_id")?;
+    decode_hash(&record.content_hash, "content_hash")?;
+    community_identity_ok(&record.fulfiller, &record.node_id)?;
+    verify_signed(
+        &record.fulfiller,
+        &request_fulfillment_payload(record),
+        &record.signature,
+    )
+}
+
+fn collection_payload(record: &Collection) -> Vec<u8> {
+    let mut unsigned = record.clone();
+    unsigned.signature.clear();
+    let mut payload = b"db-collection/1\n".to_vec();
+    payload.extend_from_slice(&serde_json::to_vec(&unsigned).expect("coleção serializável"));
+    payload
+}
+
+fn collection_id(record: &Collection) -> String {
+    let mut unsigned = record.clone();
+    unsigned.id.clear();
+    unsigned.signature.clear();
+    hex_hash(hash(
+        &serde_json::to_vec(&unsigned).expect("coleção serializável"),
+    ))
+}
+
+fn sign_collection(mut record: Collection, secret: &str) -> Result<Collection> {
+    if record.revision <= 1 {
+        record.id = collection_id(&record);
+    }
+    record.signature = sign_with(secret, &collection_payload(&record))?;
+    validate_collection(&record, now_secs())?;
+    Ok(record)
+}
+
+fn validate_collection(record: &Collection, now: u64) -> Result<()> {
+    if record.version != "db-collection/1"
+        || record.revision == 0
+        || !community_text_ok(&record.title, 3, 120)
+        || !community_text_ok(&record.description, 0, 1000)
+        || record.items.len() > 200
+        || record.created_at > record.updated_at
+        || !community_clock_ok(record.updated_at, now)
+    {
+        bail!("coleção fora do formato");
+    }
+    decode_hash(&record.id, "id")?;
+    if record.revision == 1 && record.id != collection_id(record) {
+        bail!("coleção com id fora do formato");
+    }
+    community_identity_ok(&record.author, &record.node_id)?;
+    let mut seen = std::collections::HashSet::new();
+    for item in &record.items {
+        decode_hash(item, "items")?;
+        if !seen.insert(item.as_str()) {
+            bail!("coleção com item repetido");
+        }
+    }
+    verify_signed(
+        &record.author,
+        &collection_payload(record),
+        &record.signature,
+    )
+}
+
+fn item_comment_payload(record: &ItemComment) -> Vec<u8> {
+    let mut unsigned = record.clone();
+    unsigned.signature.clear();
+    let mut payload = b"db-item-comment/1\n".to_vec();
+    payload.extend_from_slice(&serde_json::to_vec(&unsigned).expect("comentário serializável"));
+    payload
+}
+
+fn item_comment_id(record: &ItemComment) -> String {
+    let mut unsigned = record.clone();
+    unsigned.id.clear();
+    unsigned.signature.clear();
+    hex_hash(hash(
+        &serde_json::to_vec(&unsigned).expect("comentário serializável"),
+    ))
+}
+
+fn sign_item_comment(mut record: ItemComment, secret: &str) -> Result<ItemComment> {
+    record.id = item_comment_id(&record);
+    record.signature = sign_with(secret, &item_comment_payload(&record))?;
+    validate_item_comment(&record, now_secs())?;
+    Ok(record)
+}
+
+fn validate_item_comment(record: &ItemComment, now: u64) -> Result<()> {
+    if record.version != "db-item-comment/1"
+        || !community_text_ok(&record.body, 1, 1000)
+        || !community_clock_ok(record.created_at, now)
+        || record.id != item_comment_id(record)
+        || record.stars.is_some_and(|stars| !(1..=5).contains(&stars))
+    {
+        bail!("comentário fora do formato");
+    }
+    decode_hash(&record.content_hash, "content_hash")?;
+    community_identity_ok(&record.author, &record.node_id)?;
+    verify_signed(
+        &record.author,
+        &item_comment_payload(record),
+        &record.signature,
+    )
+}
+
+/// Junta um pedido/coleção por revisão. Ok(true) = entrou ou substituiu,
+/// Ok(false) = revisão velha/igual ignorada (não é inválida),
+/// Err = mesmo id de outro autor ou created_at trocado.
+fn merge_file_request(store: &mut CommunityStore, record: FileRequest) -> Result<bool> {
+    match store.requests.iter_mut().find(|item| item.id == record.id) {
+        None => {
+            store.requests.push(record);
+            Ok(true)
+        }
+        Some(existing) => {
+            if existing.author != record.author || existing.created_at != record.created_at {
+                bail!("pedido com id de outro autor");
+            }
+            if record.revision <= existing.revision {
+                return Ok(false);
+            }
+            *existing = record;
+            Ok(true)
+        }
+    }
+}
+
+fn merge_collection(store: &mut CommunityStore, record: Collection) -> Result<bool> {
+    match store
+        .collections
+        .iter_mut()
+        .find(|item| item.id == record.id)
+    {
+        None => {
+            store.collections.push(record);
+            Ok(true)
+        }
+        Some(existing) => {
+            if existing.author != record.author || existing.created_at != record.created_at {
+                bail!("coleção com id de outro autor");
+            }
+            if record.revision <= existing.revision {
+                return Ok(false);
+            }
+            *existing = record;
+            Ok(true)
+        }
+    }
+}
+
+fn merge_request_fulfillment(
+    store: &mut CommunityStore,
+    record: RequestFulfillment,
+) -> Result<bool> {
+    if store.fulfillments.iter().any(|item| item.id == record.id) {
+        return Ok(false);
+    }
+    store.fulfillments.push(record);
+    Ok(true)
+}
+
+fn merge_item_comment(store: &mut CommunityStore, record: ItemComment) -> Result<bool> {
+    if store.comments.iter().any(|item| item.id == record.id) {
+        return Ok(false);
+    }
+    store.comments.push(record);
+    Ok(true)
+}
+
+/// Tetos locais: mantém os mais recentes de cada tipo.
+fn trim_community_store(store: &mut CommunityStore) {
+    store
+        .requests
+        .sort_by(|a, b| (a.updated_at, &a.id).cmp(&(b.updated_at, &b.id)));
+    if store.requests.len() > COMMUNITY_MAX_REQUESTS {
+        let excess = store.requests.len() - COMMUNITY_MAX_REQUESTS;
+        store.requests.drain(..excess);
+    }
+    store
+        .fulfillments
+        .sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
+    if store.fulfillments.len() > COMMUNITY_MAX_FULFILLMENTS {
+        let excess = store.fulfillments.len() - COMMUNITY_MAX_FULFILLMENTS;
+        store.fulfillments.drain(..excess);
+    }
+    store
+        .collections
+        .sort_by(|a, b| (a.updated_at, &a.id).cmp(&(b.updated_at, &b.id)));
+    if store.collections.len() > COMMUNITY_MAX_COLLECTIONS {
+        let excess = store.collections.len() - COMMUNITY_MAX_COLLECTIONS;
+        store.collections.drain(..excess);
+    }
+    store
+        .comments
+        .sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
+    if store.comments.len() > COMMUNITY_MAX_COMMENTS {
+        let excess = store.comments.len() - COMMUNITY_MAX_COMMENTS;
+        store.comments.drain(..excess);
+    }
+}
+
+fn trim_follow_store(store: &mut FollowStore) {
+    // seen_items em ordem de entrada: descarta os mais antigos.
+    if store.seen_items.len() > FOLLOWS_MAX_SEEN_ITEMS {
+        let excess = store.seen_items.len() - FOLLOWS_MAX_SEEN_ITEMS;
+        store.seen_items.drain(..excess);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Aviso de versão nova (só avisa; nunca baixa nem instala sozinho).
+// ---------------------------------------------------------------------------
+
+/// "0.3.0" / "v0.3.0" -> (0,3,0). Qualquer outra coisa -> None.
+fn parse_version(value: &str) -> Option<(u64, u64, u64)> {
+    let clean = value.trim();
+    let clean = clean
+        .strip_prefix('v')
+        .or_else(|| clean.strip_prefix('V'))
+        .unwrap_or(clean);
+    let parts: Vec<&str> = clean.split('.').collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let mut numbers = [0_u64; 3];
+    for (index, part) in parts.iter().enumerate() {
+        if part.is_empty() || !part.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        numbers[index] = part.parse().ok()?;
+    }
+    Some((numbers[0], numbers[1], numbers[2]))
+}
+
+fn version_newer(latest: &str, current: &str) -> bool {
+    match (parse_version(latest), parse_version(current)) {
+        (Some(latest), Some(current)) => latest > current,
+        _ => false,
+    }
+}
+
+/// Monta a resposta do /local/v1/update-check a partir do JSON da
+/// release (GitHub). Sem rede aqui: função pura, testável.
+/// `os` é std::env::consts::OS ("windows", "linux", ...); só
+/// windows/linux têm arquivo pra baixar, o resto fica sem download_url.
+fn update_info_from_json(json: &serde_json::Value, current: &str, os: &str) -> serde_json::Value {
+    let tag = json.get("tag_name").and_then(|value| value.as_str());
+    let Some(latest) = tag.filter(|tag| parse_version(tag).is_some()) else {
+        return serde_json::json!({
+            "current": current,
+            "latest": null,
+            "update_available": false,
+            "url": null,
+            "download_url": null,
+            "checked": false,
+        });
+    };
+    let latest_clean = latest
+        .trim()
+        .strip_prefix('v')
+        .or_else(|| latest.trim().strip_prefix('V'))
+        .unwrap_or(latest.trim())
+        .to_string();
+    let download_url = if matches!(os, "windows" | "linux") {
+        json.get("assets")
+            .and_then(|value| value.as_array())
+            .and_then(|assets| {
+                assets.iter().find(|asset| {
+                    asset
+                        .get("name")
+                        .and_then(|value| value.as_str())
+                        .map(|name| name.to_lowercase().contains(os))
+                        .unwrap_or(false)
+                })
+            })
+            .and_then(|asset| asset.get("browser_download_url"))
+            .and_then(|value| value.as_str())
+            .map(str::to_string)
+    } else {
+        None
+    };
+    serde_json::json!({
+        "current": current,
+        "latest": latest_clean,
+        "update_available": version_newer(latest, current),
+        "url": json.get("html_url").and_then(|value| value.as_str()),
+        "download_url": download_url,
+        "checked": true,
+    })
+}
+
+/// Confere a última release publicada. Qualquer falha (sem internet,
+/// resposta estranha) vira checked:false em silêncio — aviso de
+/// versão nunca pode virar erro na tela.
+fn check_for_update() -> serde_json::Value {
+    let url = std::env::var("DB_UNIVERSAL_UPDATE_URL")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| {
+            "https://api.github.com/repos/462Juvino/db-universal/releases/latest".to_string()
+        });
+    let fetched = ureq::get(&url)
+        .timeout(std::time::Duration::from_secs(6))
+        .set("User-Agent", "DB-Universal")
+        .set("Accept", "application/vnd.github+json")
+        .call()
+        .and_then(|response| response.into_string().map_err(ureq::Error::from))
+        .and_then(|body| {
+            serde_json::from_str::<serde_json::Value>(&body)
+                .map_err(|error| ureq::Error::from(std::io::Error::other(error)))
+        });
+    match fetched {
+        Ok(json) => update_info_from_json(&json, APP_VERSION, std::env::consts::OS),
+        Err(_) => serde_json::json!({
+            "current": APP_VERSION,
+            "latest": null,
+            "update_available": false,
+            "url": null,
+            "download_url": null,
+            "checked": false,
+        }),
+    }
+}
+
 struct LocalControl {
     paused: AtomicBool,
     disk_limit_bytes: AtomicU64,
@@ -2030,6 +2609,10 @@ struct LocalControl {
     identity_path: Mutex<PathBuf>,
     profiles_path: PathBuf,
     profiles: Mutex<std::collections::HashMap<String, ProfileRecord>>,
+    community_path: PathBuf,
+    community: Mutex<CommunityStore>,
+    follows_path: PathBuf,
+    follows: Mutex<FollowStore>,
 }
 
 /// Meta de cópias na rede: item raro mira 3 computadores guardando;
@@ -2268,6 +2851,53 @@ impl LocalControl {
                 }
             }
         }
+        // Comunidade (pedidos/atendimentos/coleções/comentários
+        // assinados): registro adulterado é descartado na leitura,
+        // duplicado/revisão velha no arquivo não volta atrás.
+        let community_path = data_directory.join(COMMUNITY_FILE);
+        let saved_community: CommunityStore = fs::read(&community_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        let mut community = CommunityStore::default();
+        for record in saved_community.requests {
+            if validate_file_request(&record, now_secs()).is_ok() {
+                let _ = merge_file_request(&mut community, record);
+            }
+        }
+        for record in saved_community.fulfillments {
+            if validate_request_fulfillment(&record, now_secs()).is_ok() {
+                let _ = merge_request_fulfillment(&mut community, record);
+            }
+        }
+        for record in saved_community.collections {
+            if validate_collection(&record, now_secs()).is_ok() {
+                let _ = merge_collection(&mut community, record);
+            }
+        }
+        for record in saved_community.comments {
+            if validate_item_comment(&record, now_secs()).is_ok() {
+                let _ = merge_item_comment(&mut community, record);
+            }
+        }
+        trim_community_store(&mut community);
+        // Seguir pessoas (só local): chave inválida/duplicada e seguir
+        // a si mesmo são descartados na leitura.
+        let follows_path = data_directory.join(FOLLOWS_FILE);
+        let mut follows: FollowStore = fs::read(&follows_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        let mut seen_follow_keys = std::collections::HashSet::new();
+        follows.follows.retain(|entry| {
+            decode_hash(&entry.public_key, "public_key").is_ok()
+                && entry.public_key != public_key
+                && seen_follow_keys.insert(entry.public_key.clone())
+        });
+        follows
+            .seen_items
+            .retain(|item| decode_hash(item, "content_hash").is_ok());
+        trim_follow_store(&mut follows);
         let auto_replicas_path = data_directory.join(AUTO_REPLICAS_FILE);
         let auto_replicas: std::collections::HashSet<String> = fs::read(&auto_replicas_path)
             .ok()
@@ -2317,6 +2947,10 @@ impl LocalControl {
             identity_path: Mutex::new(PathBuf::from("node-identity.json")),
             profiles_path,
             profiles: Mutex::new(profiles),
+            community_path,
+            community: Mutex::new(community),
+            follows_path,
+            follows: Mutex::new(follows),
         })
     }
 
@@ -10532,6 +11166,866 @@ struct SyncProfile {
     avatar_base64: Option<String>,
 }
 
+impl LocalControl {
+    fn persist_community(&self) {
+        if let Ok(store) = self.community.lock() {
+            if let Some(parent) = self.community_path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = write_json_atomic(&*store, &self.community_path);
+        }
+    }
+
+    fn persist_follows(&self) {
+        if let Ok(store) = self.follows.lock() {
+            if let Some(parent) = self.follows_path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = write_json_atomic(&*store, &self.follows_path);
+        }
+    }
+
+    /// Nick pra mostrar: perfil conhecido, senão começo da chave.
+    fn community_nick(&self, public_key: &str) -> String {
+        self.profile_record(public_key)
+            .map(|record| record.nick)
+            .filter(|nick| !nick.is_empty())
+            .unwrap_or_else(|| format!("{}…", &public_key[..10.min(public_key.len())]))
+    }
+
+    fn item_title_known(&self, content_hash: &str) -> String {
+        if let Ok(records) = self.catalog_records.lock() {
+            if let Some(item) = records
+                .iter()
+                .find(|item| item.record.content_hash == content_hash)
+            {
+                return item.record.title.clone();
+            }
+        }
+        self.package_for_hash(Some(content_hash))
+            .map(|package| package.manifest.name)
+            .unwrap_or_default()
+    }
+
+    fn item_known_local_or_catalog(&self, content_hash: &str) -> bool {
+        self.package_for_hash(Some(content_hash))
+            .map(|package| package.manifest.kind != "cover")
+            .unwrap_or(false)
+            || self.known_catalog_item(content_hash).is_some()
+    }
+
+    // -- Ingest (sync): valida, recusa banido, junta por revisão/id. --
+
+    fn ingest_file_request(&self, record: FileRequest, secret: &str) -> Result<bool> {
+        validate_file_request(&record, now_secs())?;
+        if self.banned_node_ids().contains(&record.node_id) {
+            bail!("pedido de computador banido foi ignorado");
+        }
+        let (changed, stored) = {
+            let mut store = self
+                .community
+                .lock()
+                .map_err(|_| anyhow::anyhow!("comunidade bloqueada"))?;
+            let changed = merge_file_request(&mut store, record.clone())?;
+            if changed {
+                trim_community_store(&mut store);
+            }
+            let stored = store
+                .requests
+                .iter()
+                .find(|item| item.id == record.id)
+                .cloned();
+            (changed, stored)
+        };
+        if changed {
+            self.persist_community();
+        }
+        // Crédito de quem atendeu: a prova é a assinatura de quem
+        // pediu confirmando (revisão fulfilled com meu nome). Vale o
+        // estado guardado (revisão velha reenviada não paga de novo
+        // se o autor já cancelou depois) e earn_credit dedupa pelo
+        // id, então reingerir não duplica o saldo.
+        if let Some(stored) = stored {
+            if stored.status == "fulfilled"
+                && stored.fulfilled_by.as_deref() == Some(self.public_key.as_str())
+                && stored.author != self.public_key
+            {
+                if let Some(item_hash) = &stored.fulfilled_item_hash {
+                    self.earn_credit(
+                        format!("earn:request:{}", stored.id),
+                        REQUEST_FULFILLED_CREDIT,
+                        "Pedido de arquivo atendido e confirmado por quem pediu",
+                        item_hash,
+                        secret,
+                    );
+                }
+            }
+        }
+        Ok(changed)
+    }
+
+    fn ingest_request_fulfillment(&self, record: RequestFulfillment) -> Result<bool> {
+        validate_request_fulfillment(&record, now_secs())?;
+        if self.banned_node_ids().contains(&record.node_id) {
+            bail!("atendimento de computador banido foi ignorado");
+        }
+        let changed = {
+            let mut store = self
+                .community
+                .lock()
+                .map_err(|_| anyhow::anyhow!("comunidade bloqueada"))?;
+            let changed = merge_request_fulfillment(&mut store, record)?;
+            if changed {
+                trim_community_store(&mut store);
+            }
+            changed
+        };
+        if changed {
+            self.persist_community();
+        }
+        Ok(changed)
+    }
+
+    fn ingest_collection(&self, record: Collection) -> Result<bool> {
+        validate_collection(&record, now_secs())?;
+        if self.banned_node_ids().contains(&record.node_id) {
+            bail!("coleção de computador banido foi ignorada");
+        }
+        let changed = {
+            let mut store = self
+                .community
+                .lock()
+                .map_err(|_| anyhow::anyhow!("comunidade bloqueada"))?;
+            let changed = merge_collection(&mut store, record)?;
+            if changed {
+                trim_community_store(&mut store);
+            }
+            changed
+        };
+        if changed {
+            self.persist_community();
+        }
+        Ok(changed)
+    }
+
+    fn ingest_item_comment(
+        &self,
+        record: ItemComment,
+        governance: Option<&NetworkGovernance>,
+    ) -> Result<bool> {
+        validate_item_comment(&record, now_secs())?;
+        if self.banned_node_ids().contains(&record.node_id) {
+            bail!("comentário de computador banido foi ignorado");
+        }
+        // Mesma moderação do chat: quem estava banido/silenciado na
+        // hora de comentar não entra (comentário antigo, de antes da
+        // punição, continua valendo).
+        if let Some(governance) = governance {
+            let blocked = self.chat.lock().ok().and_then(|store| {
+                self.chat_user_blocked_at(
+                    &store,
+                    governance,
+                    &record.author,
+                    &record.node_id,
+                    record.created_at,
+                )
+            });
+            if blocked.is_some() {
+                bail!("comentário de quem estava banido/silenciado foi ignorado");
+            }
+        }
+        let changed = {
+            let mut store = self
+                .community
+                .lock()
+                .map_err(|_| anyhow::anyhow!("comunidade bloqueada"))?;
+            let changed = merge_item_comment(&mut store, record)?;
+            if changed {
+                trim_community_store(&mut store);
+            }
+            changed
+        };
+        if changed {
+            self.persist_community();
+        }
+        Ok(changed)
+    }
+
+    // -- Criação/edição local (minha identidade assina). --
+
+    fn create_file_request(
+        &self,
+        title: &str,
+        description: &str,
+        secret: &str,
+    ) -> Result<FileRequest> {
+        let now = now_secs();
+        let record = sign_file_request(
+            FileRequest {
+                version: "db-file-request/1".into(),
+                id: String::new(),
+                author: self.public_key.clone(),
+                node_id: self.node_id.clone(),
+                title: title.trim().to_string(),
+                description: description.trim().to_string(),
+                created_at: now,
+                updated_at: now,
+                revision: 1,
+                status: "open".into(),
+                fulfilled_item_hash: None,
+                fulfilled_by: None,
+                signature: String::new(),
+            },
+            secret,
+        )
+        .map_err(|_| {
+            anyhow::anyhow!("pedido inválido: título de 3 a 120 caracteres e descrição de até 1000")
+        })?;
+        {
+            let mut store = self
+                .community
+                .lock()
+                .map_err(|_| anyhow::anyhow!("comunidade bloqueada"))?;
+            // Mesmo pedido no mesmo segundo = mesmo id: devolve o que já tem.
+            if let Some(existing) = store.requests.iter().find(|item| item.id == record.id) {
+                return Ok(existing.clone());
+            }
+            merge_file_request(&mut store, record.clone())?;
+            trim_community_store(&mut store);
+        }
+        self.persist_community();
+        Ok(record)
+    }
+
+    fn update_file_request(
+        &self,
+        id: &str,
+        action: &str,
+        content_hash: Option<&str>,
+        fulfilled_by: Option<&str>,
+        secret: &str,
+    ) -> Result<FileRequest> {
+        let existing = self
+            .community
+            .lock()
+            .ok()
+            .and_then(|store| store.requests.iter().find(|item| item.id == id).cloned())
+            .context("pedido não encontrado neste computador")?;
+        if existing.author != self.public_key {
+            bail!("só quem pediu pode cancelar ou confirmar o atendimento");
+        }
+        if existing.status != "open" {
+            bail!("este pedido já foi encerrado");
+        }
+        let mut record = existing.clone();
+        record.revision = existing.revision + 1;
+        record.updated_at = now_secs().max(existing.updated_at);
+        match action {
+            "cancel" => {
+                record.status = "cancelled".into();
+                record.fulfilled_item_hash = None;
+                record.fulfilled_by = None;
+            }
+            "confirm" => {
+                let content_hash = content_hash
+                    .filter(|value| !value.trim().is_empty())
+                    .context("confirme dizendo qual item atendeu o pedido")?;
+                let fulfilled_by = fulfilled_by
+                    .filter(|value| !value.trim().is_empty())
+                    .context("confirme dizendo quem atendeu o pedido")?;
+                // Confirmação exige o atendimento assinado de quem
+                // atendeu, com o mesmo item: ninguém confirma no vazio.
+                let fulfillment_exists = self
+                    .community
+                    .lock()
+                    .map(|store| {
+                        store.fulfillments.iter().any(|item| {
+                            item.request_id == id
+                                && item.fulfiller == fulfilled_by
+                                && item.content_hash == content_hash
+                        })
+                    })
+                    .unwrap_or(false);
+                if !fulfillment_exists {
+                    bail!(
+                        "ainda não chegou aqui o atendimento dessa pessoa com esse item; sincronize e tente de novo"
+                    );
+                }
+                record.status = "fulfilled".into();
+                record.fulfilled_item_hash = Some(content_hash.to_string());
+                record.fulfilled_by = Some(fulfilled_by.to_string());
+            }
+            _ => bail!("ação desconhecida para o pedido"),
+        }
+        let record = sign_file_request(record, secret)?;
+        {
+            let mut store = self
+                .community
+                .lock()
+                .map_err(|_| anyhow::anyhow!("comunidade bloqueada"))?;
+            merge_file_request(&mut store, record.clone())?;
+            trim_community_store(&mut store);
+        }
+        self.persist_community();
+        Ok(record)
+    }
+
+    fn create_request_fulfillment(
+        &self,
+        request_id: &str,
+        content_hash: &str,
+        secret: &str,
+    ) -> Result<RequestFulfillment> {
+        let request = self
+            .community
+            .lock()
+            .ok()
+            .and_then(|store| {
+                store
+                    .requests
+                    .iter()
+                    .find(|item| item.id == request_id)
+                    .cloned()
+            })
+            .context("pedido não encontrado neste computador; sincronize pra ver os pedidos")?;
+        if request.author == self.public_key {
+            bail!("você não pode atender o seu próprio pedido");
+        }
+        if request.status != "open" {
+            bail!("este pedido já foi encerrado");
+        }
+        if !self.item_known_local_or_catalog(content_hash) {
+            bail!("suba o arquivo primeiro ou escolha um item da loja");
+        }
+        // Atender de novo com o mesmo item devolve o atendimento que já tem.
+        if let Ok(store) = self.community.lock() {
+            if let Some(existing) = store.fulfillments.iter().find(|item| {
+                item.request_id == request_id
+                    && item.fulfiller == self.public_key
+                    && item.content_hash == content_hash
+            }) {
+                return Ok(existing.clone());
+            }
+        }
+        let record = sign_request_fulfillment(
+            RequestFulfillment {
+                version: "db-request-fulfillment/1".into(),
+                id: String::new(),
+                request_id: request_id.to_string(),
+                fulfiller: self.public_key.clone(),
+                node_id: self.node_id.clone(),
+                content_hash: content_hash.to_string(),
+                created_at: now_secs(),
+                signature: String::new(),
+            },
+            secret,
+        )?;
+        {
+            let mut store = self
+                .community
+                .lock()
+                .map_err(|_| anyhow::anyhow!("comunidade bloqueada"))?;
+            merge_request_fulfillment(&mut store, record.clone())?;
+            trim_community_store(&mut store);
+        }
+        self.persist_community();
+        Ok(record)
+    }
+
+    fn save_collection(
+        &self,
+        id: Option<&str>,
+        title: &str,
+        description: &str,
+        items: Vec<String>,
+        secret: &str,
+    ) -> Result<Collection> {
+        // Item repetido na tela vira um só; hash inválido é erro claro.
+        let mut clean_items: Vec<String> = Vec::new();
+        for item in items {
+            decode_hash(&item, "items")
+                .map_err(|_| anyhow::anyhow!("a coleção tem um item inválido"))?;
+            if !clean_items.contains(&item) {
+                clean_items.push(item);
+            }
+        }
+        if clean_items.len() > 200 {
+            bail!("coleção pode ter no máximo 200 itens");
+        }
+        let now = now_secs();
+        let record = match id.filter(|value| !value.trim().is_empty()) {
+            None => Collection {
+                version: "db-collection/1".into(),
+                id: String::new(),
+                author: self.public_key.clone(),
+                node_id: self.node_id.clone(),
+                title: title.trim().to_string(),
+                description: description.trim().to_string(),
+                items: clean_items,
+                created_at: now,
+                updated_at: now,
+                revision: 1,
+                deleted: false,
+                signature: String::new(),
+            },
+            Some(id) => {
+                let existing = self
+                    .community
+                    .lock()
+                    .ok()
+                    .and_then(|store| store.collections.iter().find(|item| item.id == id).cloned())
+                    .context("coleção não encontrada neste computador")?;
+                if existing.author != self.public_key {
+                    bail!("só quem criou a coleção pode editar");
+                }
+                if existing.deleted {
+                    bail!("esta coleção já foi apagada");
+                }
+                Collection {
+                    title: title.trim().to_string(),
+                    description: description.trim().to_string(),
+                    items: clean_items,
+                    updated_at: now.max(existing.updated_at),
+                    revision: existing.revision + 1,
+                    ..existing
+                }
+            }
+        };
+        let record = sign_collection(record, secret).map_err(|_| {
+            anyhow::anyhow!(
+                "coleção inválida: título de 3 a 120 caracteres, descrição de até 1000 e até 200 itens"
+            )
+        })?;
+        {
+            let mut store = self
+                .community
+                .lock()
+                .map_err(|_| anyhow::anyhow!("comunidade bloqueada"))?;
+            if record.revision == 1 {
+                if let Some(existing) = store.collections.iter().find(|item| item.id == record.id) {
+                    return Ok(existing.clone());
+                }
+            }
+            merge_collection(&mut store, record.clone())?;
+            trim_community_store(&mut store);
+        }
+        self.persist_community();
+        Ok(record)
+    }
+
+    fn delete_collection(&self, id: &str, secret: &str) -> Result<Collection> {
+        let existing = self
+            .community
+            .lock()
+            .ok()
+            .and_then(|store| store.collections.iter().find(|item| item.id == id).cloned())
+            .context("coleção não encontrada neste computador")?;
+        if existing.author != self.public_key {
+            bail!("só quem criou a coleção pode apagar");
+        }
+        if existing.deleted {
+            return Ok(existing);
+        }
+        let record = sign_collection(
+            Collection {
+                updated_at: now_secs().max(existing.updated_at),
+                revision: existing.revision + 1,
+                deleted: true,
+                ..existing
+            },
+            secret,
+        )?;
+        {
+            let mut store = self
+                .community
+                .lock()
+                .map_err(|_| anyhow::anyhow!("comunidade bloqueada"))?;
+            merge_collection(&mut store, record.clone())?;
+            trim_community_store(&mut store);
+        }
+        self.persist_community();
+        Ok(record)
+    }
+
+    fn create_item_comment(
+        &self,
+        content_hash: &str,
+        body: &str,
+        stars: Option<u8>,
+        secret: &str,
+    ) -> Result<ItemComment> {
+        if stars.is_some_and(|value| !(1..=5).contains(&value)) {
+            bail!("a nota precisa ser de 1 a 5 estrelas");
+        }
+        if !self.item_known_local_or_catalog(content_hash) {
+            bail!("item não encontrado neste computador nem na loja");
+        }
+        // Silenciado/banido do chat não comenta agora (mesma regra do chat).
+        let now = now_secs();
+        if self.banned_node_ids().contains(&self.node_id) {
+            bail!("você está banido da rede e não pode comentar agora");
+        }
+        if let Ok(governance) = self.chat_governance(secret) {
+            let blocked = self.chat.lock().ok().and_then(|store| {
+                self.chat_user_blocked_at(&store, &governance, &self.public_key, &self.node_id, now)
+            });
+            if let Some(reason) = blocked {
+                bail!("você está {reason} e não pode comentar agora");
+            }
+        }
+        let record = sign_item_comment(
+            ItemComment {
+                version: "db-item-comment/1".into(),
+                id: String::new(),
+                content_hash: content_hash.to_string(),
+                author: self.public_key.clone(),
+                node_id: self.node_id.clone(),
+                body: body.trim().to_string(),
+                stars,
+                created_at: now,
+                signature: String::new(),
+            },
+            secret,
+        )
+        .map_err(|_| anyhow::anyhow!("comentário precisa ter de 1 a 1000 caracteres"))?;
+        {
+            let mut store = self
+                .community
+                .lock()
+                .map_err(|_| anyhow::anyhow!("comunidade bloqueada"))?;
+            if let Some(existing) = store.comments.iter().find(|item| item.id == record.id) {
+                let existing = existing.clone();
+                drop(store);
+                if let Some(stars) = stars {
+                    let _ = self.rate(content_hash, stars, secret);
+                }
+                return Ok(existing);
+            }
+            merge_item_comment(&mut store, record.clone())?;
+            trim_community_store(&mut store);
+        }
+        self.persist_community();
+        // Nota junto do comentário também vale como avaliação da loja.
+        if let Some(stars) = stars {
+            let _ = self.rate(content_hash, stars, secret);
+        }
+        Ok(record)
+    }
+
+    fn comments_view(&self, content_hash: &str) -> serde_json::Value {
+        let mut comments: Vec<ItemComment> = self
+            .community
+            .lock()
+            .map(|store| {
+                store
+                    .comments
+                    .iter()
+                    .filter(|item| item.content_hash == content_hash)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        comments.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
+        let comments: Vec<serde_json::Value> = comments
+            .iter()
+            .map(|record| {
+                let mut value = serde_json::to_value(record).unwrap_or(serde_json::Value::Null);
+                value["author_nick"] = serde_json::json!(self.community_nick(&record.author));
+                value
+            })
+            .collect();
+        serde_json::json!({ "ok": true, "content_hash": content_hash, "comments": comments })
+    }
+
+    // -- Seguir pessoas (só local). --
+
+    fn resolve_follow_target(
+        &self,
+        public_key: Option<&str>,
+        nick: Option<&str>,
+    ) -> Result<String> {
+        if let Some(key) = public_key.filter(|value| !value.trim().is_empty()) {
+            let key = key.trim();
+            decode_hash(key, "public_key")
+                .map_err(|_| anyhow::anyhow!("chave da pessoa inválida"))?;
+            return Ok(key.to_string());
+        }
+        let nick = nick
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .context("diga quem seguir (pelo perfil da pessoa ou pelo nick)")?;
+        let matches: Vec<String> = self
+            .profiles
+            .lock()
+            .map(|profiles| {
+                profiles
+                    .values()
+                    .filter(|record| {
+                        verify_profile(record).is_ok() && record.nick.eq_ignore_ascii_case(nick)
+                    })
+                    .map(|record| record.public_key.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        match matches.len() {
+            1 => Ok(matches[0].clone()),
+            0 => bail!(
+                "não conheço ninguém com esse nick ainda; siga pelo perfil da pessoa na loja ou no chat"
+            ),
+            _ => bail!(
+                "tem mais de uma pessoa com esse nick; siga pelo perfil da pessoa pra não errar"
+            ),
+        }
+    }
+
+    fn follow_person(&self, public_key: Option<&str>, nick: Option<&str>) -> Result<FollowEntry> {
+        let key = self.resolve_follow_target(public_key, nick)?;
+        if key == self.public_key {
+            bail!("você não precisa seguir você mesmo");
+        }
+        let entry = FollowEntry {
+            nick: self.community_nick(&key),
+            public_key: key.clone(),
+            followed_at: now_secs(),
+        };
+        {
+            let mut store = self
+                .follows
+                .lock()
+                .map_err(|_| anyhow::anyhow!("seguir bloqueado"))?;
+            if let Some(existing) = store.follows.iter().find(|item| item.public_key == key) {
+                return Ok(existing.clone());
+            }
+            // Item que a pessoa já tinha não vira aviso: marca o
+            // catálogo atual dela como já visto.
+            if let Ok(records) = self.catalog_records.lock() {
+                for item in records.iter().filter(|item| item.record.publisher == key) {
+                    if !store.seen_items.contains(&item.record.content_hash) {
+                        store.seen_items.push(item.record.content_hash.clone());
+                    }
+                }
+            }
+            store.follows.push(entry.clone());
+            trim_follow_store(&mut store);
+        }
+        self.persist_follows();
+        Ok(entry)
+    }
+
+    fn unfollow_person(&self, public_key: Option<&str>, nick: Option<&str>) -> Result<()> {
+        // Desfazer pelo nick olha primeiro quem já sigo (nick guardado
+        // ou perfil atual); sem match, cai na resolução normal.
+        let key = match public_key.filter(|value| !value.trim().is_empty()) {
+            Some(key) => key.trim().to_string(),
+            None => {
+                let nick = nick.map(str::trim).unwrap_or_default();
+                let followed: Vec<String> = self
+                    .follows
+                    .lock()
+                    .map(|store| {
+                        store
+                            .follows
+                            .iter()
+                            .filter(|entry| {
+                                entry.nick.eq_ignore_ascii_case(nick)
+                                    || self
+                                        .profile_record(&entry.public_key)
+                                        .map(|record| record.nick.eq_ignore_ascii_case(nick))
+                                        .unwrap_or(false)
+                            })
+                            .map(|entry| entry.public_key.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                match followed.len() {
+                    1 => followed[0].clone(),
+                    0 => self.resolve_follow_target(None, Some(nick))?,
+                    _ => bail!(
+                        "tem mais de uma pessoa seguida com esse nick; deixe de seguir pelo perfil"
+                    ),
+                }
+            }
+        };
+        {
+            let mut store = self
+                .follows
+                .lock()
+                .map_err(|_| anyhow::anyhow!("seguir bloqueado"))?;
+            store.follows.retain(|entry| entry.public_key != key);
+        }
+        self.persist_follows();
+        Ok(())
+    }
+
+    fn follow_notifications(&self) -> Vec<serde_json::Value> {
+        let store = self
+            .follows
+            .lock()
+            .map(|store| store.clone())
+            .unwrap_or_default();
+        if store.follows.is_empty() {
+            return Vec::new();
+        }
+        let seen: std::collections::HashSet<&str> =
+            store.seen_items.iter().map(String::as_str).collect();
+        let followed: std::collections::HashSet<&str> = store
+            .follows
+            .iter()
+            .map(|entry| entry.public_key.as_str())
+            .collect();
+        // Um aviso por item+pessoa (cópias do mesmo item não repetem).
+        let mut best: std::collections::HashMap<(String, String), CatalogRecord> =
+            std::collections::HashMap::new();
+        if let Ok(records) = self.catalog_records.lock() {
+            for item in records.iter() {
+                let record = &item.record;
+                if !followed.contains(record.publisher.as_str())
+                    || seen.contains(record.content_hash.as_str())
+                {
+                    continue;
+                }
+                let key = (record.content_hash.clone(), record.publisher.clone());
+                let replace = best
+                    .get(&key)
+                    .map(|current| record.updated_at > current.updated_at)
+                    .unwrap_or(true);
+                if replace {
+                    best.insert(key, record.clone());
+                }
+            }
+        }
+        let mut notifications: Vec<serde_json::Value> = best
+            .values()
+            .map(|record| {
+                serde_json::json!({
+                    "content_hash": record.content_hash,
+                    "title": record.title,
+                    "publisher": record.publisher,
+                    "nick": self.community_nick(&record.publisher),
+                    "updated_at": record.updated_at,
+                })
+            })
+            .collect();
+        notifications.sort_by(|a, b| {
+            b["updated_at"]
+                .as_u64()
+                .unwrap_or(0)
+                .cmp(&a["updated_at"].as_u64().unwrap_or(0))
+        });
+        notifications
+    }
+
+    fn mark_follow_notifications_seen(&self) {
+        let hashes: Vec<String> = self
+            .follow_notifications()
+            .iter()
+            .filter_map(|item| item["content_hash"].as_str().map(str::to_string))
+            .collect();
+        if hashes.is_empty() {
+            return;
+        }
+        {
+            let Ok(mut store) = self.follows.lock() else {
+                return;
+            };
+            for hash in hashes {
+                if !store.seen_items.contains(&hash) {
+                    store.seen_items.push(hash);
+                }
+            }
+            trim_follow_store(&mut store);
+        }
+        self.persist_follows();
+    }
+
+    fn follows_view(&self) -> serde_json::Value {
+        let follows: Vec<serde_json::Value> = self
+            .follows
+            .lock()
+            .map(|store| {
+                store
+                    .follows
+                    .iter()
+                    .map(|entry| {
+                        serde_json::json!({
+                            "public_key": entry.public_key,
+                            "nick": self.community_nick(&entry.public_key),
+                            "followed_at": entry.followed_at,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        serde_json::json!({
+            "ok": true,
+            "follows": follows,
+            "notifications": self.follow_notifications(),
+        })
+    }
+
+    fn community_view(&self) -> serde_json::Value {
+        let store = self
+            .community
+            .lock()
+            .map(|store| store.clone())
+            .unwrap_or_default();
+        let mut requests: Vec<FileRequest> = store.requests.clone();
+        requests.sort_by(|a, b| (b.updated_at, &b.id).cmp(&(a.updated_at, &a.id)));
+        let requests: Vec<serde_json::Value> = requests
+            .iter()
+            .map(|record| {
+                let mut fulfillments: Vec<&RequestFulfillment> = store
+                    .fulfillments
+                    .iter()
+                    .filter(|item| item.request_id == record.id)
+                    .collect();
+                fulfillments.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
+                let fulfillments: Vec<serde_json::Value> = fulfillments
+                    .iter()
+                    .map(|item| {
+                        let mut value =
+                            serde_json::to_value(item).unwrap_or(serde_json::Value::Null);
+                        value["fulfiller_nick"] =
+                            serde_json::json!(self.community_nick(&item.fulfiller));
+                        value["item_title"] =
+                            serde_json::json!(self.item_title_known(&item.content_hash));
+                        value
+                    })
+                    .collect();
+                let mut value = serde_json::to_value(record).unwrap_or(serde_json::Value::Null);
+                value["author_nick"] = serde_json::json!(self.community_nick(&record.author));
+                value["fulfillments"] = serde_json::json!(fulfillments);
+                value
+            })
+            .collect();
+        let mut collections: Vec<Collection> = store
+            .collections
+            .iter()
+            .filter(|record| !record.deleted)
+            .cloned()
+            .collect();
+        collections.sort_by(|a, b| (b.updated_at, &b.id).cmp(&(a.updated_at, &a.id)));
+        let collections: Vec<serde_json::Value> = collections
+            .iter()
+            .map(|record| {
+                let mut value = serde_json::to_value(record).unwrap_or(serde_json::Value::Null);
+                value["author_nick"] = serde_json::json!(self.community_nick(&record.author));
+                value["item_count"] = serde_json::json!(record.items.len());
+                value
+            })
+            .collect();
+        let follows = self.follows_view();
+        serde_json::json!({
+            "ok": true,
+            "requests": requests,
+            "collections": collections,
+            "follows": follows["follows"].clone(),
+            "notifications": follows["notifications"].clone(),
+            "my_public_key": self.public_key,
+        })
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
 struct SyncBundle {
     version: String,
@@ -10561,6 +12055,17 @@ struct SyncBundle {
     // Perfis públicos assinados (nick + foto endereçada por hash).
     #[serde(default)]
     profiles: Vec<SyncProfile>,
+    // Comunidade assinada: pedidos, atendimentos, coleções e
+    // comentários. Nó antigo ignora campos que não conhece e pacote
+    // antigo sem eles continua aceito (serde default nos dois lados).
+    #[serde(default)]
+    requests: Vec<FileRequest>,
+    #[serde(default)]
+    fulfillments: Vec<RequestFulfillment>,
+    #[serde(default)]
+    collections: Vec<Collection>,
+    #[serde(default)]
+    comments: Vec<ItemComment>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
@@ -10578,6 +12083,10 @@ struct SyncReport {
     help_attestations: usize,
     help_optouts: usize,
     profiles: usize,
+    requests: usize,
+    fulfillments: usize,
+    collections: usize,
+    comments: usize,
     invalid: usize,
 }
 
@@ -10596,6 +12105,10 @@ impl SyncReport {
         self.help_attestations += other.help_attestations;
         self.help_optouts += other.help_optouts;
         self.profiles += other.profiles;
+        self.requests += other.requests;
+        self.fulfillments += other.fulfillments;
+        self.collections += other.collections;
+        self.comments += other.comments;
         self.invalid += other.invalid;
     }
 }
@@ -10776,6 +12289,20 @@ impl LocalControl {
                 have.push(sync_have_key("prof", &sync_digest(record)));
             }
         }
+        if let Ok(store) = self.community.lock() {
+            for record in store.requests.iter().rev().take(SYNC_MAX_REQUESTS) {
+                have.push(sync_have_key("req", &sync_digest(record)));
+            }
+            for record in store.fulfillments.iter().rev().take(SYNC_MAX_FULFILLMENTS) {
+                have.push(sync_have_key("ful", &sync_digest(record)));
+            }
+            for record in store.collections.iter().rev().take(SYNC_MAX_COLLECTIONS) {
+                have.push(sync_have_key("col", &sync_digest(record)));
+            }
+            for record in store.comments.iter().rev().take(SYNC_MAX_COMMENTS) {
+                have.push(sync_have_key("com", &sync_digest(record)));
+            }
+        }
         have
     }
 
@@ -10936,6 +12463,46 @@ impl LocalControl {
                 avatar_base64,
             });
         }
+        let (requests, fulfillments, collections, comments) = self
+            .community
+            .lock()
+            .map(|store| {
+                (
+                    store
+                        .requests
+                        .iter()
+                        .rev()
+                        .filter(|record| missing("req", &sync_digest(record)))
+                        .take(SYNC_MAX_REQUESTS)
+                        .cloned()
+                        .collect(),
+                    store
+                        .fulfillments
+                        .iter()
+                        .rev()
+                        .filter(|record| missing("ful", &sync_digest(record)))
+                        .take(SYNC_MAX_FULFILLMENTS)
+                        .cloned()
+                        .collect(),
+                    store
+                        .collections
+                        .iter()
+                        .rev()
+                        .filter(|record| missing("col", &sync_digest(record)))
+                        .take(SYNC_MAX_COLLECTIONS)
+                        .cloned()
+                        .collect(),
+                    store
+                        .comments
+                        .iter()
+                        .rev()
+                        .filter(|record| missing("com", &sync_digest(record)))
+                        .take(SYNC_MAX_COMMENTS)
+                        .cloned()
+                        .collect(),
+                )
+            })
+            .unwrap_or_default();
         SyncBundle {
             version: "db-sync/1".into(),
             from_node_id: self.node_id.clone(),
@@ -10951,6 +12518,10 @@ impl LocalControl {
             help_attestations,
             help_optouts,
             profiles,
+            requests,
+            fulfillments,
+            collections,
+            comments,
         }
     }
 
@@ -11379,9 +12950,54 @@ impl LocalControl {
                 Err(_) => report.invalid += 1,
             }
         }
+        // Comunidade assinada. Chat/moderação do pacote entram antes
+        // dos comentários pra punição que veio junto já valer neles;
+        // por isso o chat é juntado aqui e não repetido abaixo.
+        let mut chat_merged = false;
+        if !bundle.chat.messages.is_empty() || !bundle.chat.moderation.is_empty() {
+            if let Ok((messages, moderation)) =
+                self.chat_merge_bundle_at(bundle.chat.clone(), secret, now_secs())
+            {
+                report.chat_messages += messages;
+                report.chat_moderation += moderation;
+            }
+            chat_merged = true;
+        }
+        for record in bundle.requests.into_iter().take(SYNC_MAX_REQUESTS) {
+            match self.ingest_file_request(record, secret) {
+                Ok(true) => report.requests += 1,
+                Ok(false) => {}
+                Err(_) => report.invalid += 1,
+            }
+        }
+        for record in bundle.fulfillments.into_iter().take(SYNC_MAX_FULFILLMENTS) {
+            match self.ingest_request_fulfillment(record) {
+                Ok(true) => report.fulfillments += 1,
+                Ok(false) => {}
+                Err(_) => report.invalid += 1,
+            }
+        }
+        for record in bundle.collections.into_iter().take(SYNC_MAX_COLLECTIONS) {
+            match self.ingest_collection(record) {
+                Ok(true) => report.collections += 1,
+                Ok(false) => {}
+                Err(_) => report.invalid += 1,
+            }
+        }
+        if !bundle.comments.is_empty() {
+            let governance = self.chat_governance(secret).ok();
+            for record in bundle.comments.into_iter().take(SYNC_MAX_COMMENTS) {
+                match self.ingest_item_comment(record, governance.as_ref()) {
+                    Ok(true) => report.comments += 1,
+                    Ok(false) => {}
+                    Err(_) => report.invalid += 1,
+                }
+            }
+        }
         // Chat geral + moderação no mesmo pacote (sala de ADMs vai pelo
         // pedido assinado separado, como já era).
-        if !bundle.chat.messages.is_empty() || !bundle.chat.moderation.is_empty() {
+        if !chat_merged && (!bundle.chat.messages.is_empty() || !bundle.chat.moderation.is_empty())
+        {
             if let Ok((messages, moderation)) =
                 self.chat_merge_bundle_at(bundle.chat, secret, now_secs())
             {
@@ -15819,6 +17435,249 @@ fn serve_connection(
                         local_error(&mut stream, "400 Bad Request", &error.to_string(), origin)
                     }
                 }
+            }
+            ("GET", "/local/v1/community") => {
+                local_json(&mut stream, control.community_view(), origin)
+            }
+            ("POST", "/local/v1/requests") => {
+                let length = content_length.unwrap_or(0) as usize;
+                let body = read_exact_body(&mut stream, &initial_body, length, 64 * 1024)?;
+                #[derive(Deserialize)]
+                struct RequestCreate {
+                    title: String,
+                    #[serde(default)]
+                    description: String,
+                }
+                match serde_json::from_slice::<RequestCreate>(&body) {
+                    Ok(request) => match control.create_file_request(
+                        &request.title,
+                        &request.description,
+                        secret,
+                    ) {
+                        Ok(record) => local_json(
+                            &mut stream,
+                            serde_json::json!({"ok": true, "request": record}),
+                            origin,
+                        ),
+                        Err(error) => {
+                            local_error(&mut stream, "400 Bad Request", &error.to_string(), origin)
+                        }
+                    },
+                    Err(_) => {
+                        local_error(&mut stream, "400 Bad Request", "pedido inválido", origin)
+                    }
+                }
+            }
+            ("POST", "/local/v1/requests/update") => {
+                let length = content_length.unwrap_or(0) as usize;
+                let body = read_exact_body(&mut stream, &initial_body, length, 64 * 1024)?;
+                #[derive(Deserialize)]
+                struct RequestUpdate {
+                    id: String,
+                    action: String,
+                    #[serde(default)]
+                    content_hash: Option<String>,
+                    #[serde(default)]
+                    fulfilled_by: Option<String>,
+                }
+                match serde_json::from_slice::<RequestUpdate>(&body) {
+                    Ok(request) => match control.update_file_request(
+                        &request.id,
+                        &request.action,
+                        request.content_hash.as_deref(),
+                        request.fulfilled_by.as_deref(),
+                        secret,
+                    ) {
+                        Ok(record) => local_json(
+                            &mut stream,
+                            serde_json::json!({"ok": true, "request": record}),
+                            origin,
+                        ),
+                        Err(error) => {
+                            local_error(&mut stream, "400 Bad Request", &error.to_string(), origin)
+                        }
+                    },
+                    Err(_) => {
+                        local_error(&mut stream, "400 Bad Request", "pedido inválido", origin)
+                    }
+                }
+            }
+            ("POST", "/local/v1/requests/fulfill") => {
+                let length = content_length.unwrap_or(0) as usize;
+                let body = read_exact_body(&mut stream, &initial_body, length, 64 * 1024)?;
+                #[derive(Deserialize)]
+                struct RequestFulfill {
+                    request_id: String,
+                    content_hash: String,
+                }
+                match serde_json::from_slice::<RequestFulfill>(&body) {
+                    Ok(request) => match control.create_request_fulfillment(
+                        &request.request_id,
+                        &request.content_hash,
+                        secret,
+                    ) {
+                        Ok(record) => local_json(
+                            &mut stream,
+                            serde_json::json!({"ok": true, "fulfillment": record}),
+                            origin,
+                        ),
+                        Err(error) => {
+                            local_error(&mut stream, "400 Bad Request", &error.to_string(), origin)
+                        }
+                    },
+                    Err(_) => {
+                        local_error(&mut stream, "400 Bad Request", "pedido inválido", origin)
+                    }
+                }
+            }
+            ("POST", "/local/v1/collections") => {
+                let length = content_length.unwrap_or(0) as usize;
+                let body = read_exact_body(&mut stream, &initial_body, length, 64 * 1024)?;
+                #[derive(Deserialize)]
+                struct CollectionSave {
+                    #[serde(default)]
+                    id: Option<String>,
+                    title: String,
+                    #[serde(default)]
+                    description: String,
+                    #[serde(default)]
+                    items: Vec<String>,
+                }
+                match serde_json::from_slice::<CollectionSave>(&body) {
+                    Ok(request) => match control.save_collection(
+                        request.id.as_deref(),
+                        &request.title,
+                        &request.description,
+                        request.items,
+                        secret,
+                    ) {
+                        Ok(record) => local_json(
+                            &mut stream,
+                            serde_json::json!({"ok": true, "collection": record}),
+                            origin,
+                        ),
+                        Err(error) => {
+                            local_error(&mut stream, "400 Bad Request", &error.to_string(), origin)
+                        }
+                    },
+                    Err(_) => {
+                        local_error(&mut stream, "400 Bad Request", "coleção inválida", origin)
+                    }
+                }
+            }
+            ("POST", "/local/v1/collections/delete") => {
+                let length = content_length.unwrap_or(0) as usize;
+                let body = read_exact_body(&mut stream, &initial_body, length, 64 * 1024)?;
+                #[derive(Deserialize)]
+                struct CollectionDelete {
+                    id: String,
+                }
+                match serde_json::from_slice::<CollectionDelete>(&body) {
+                    Ok(request) => match control.delete_collection(&request.id, secret) {
+                        Ok(record) => local_json(
+                            &mut stream,
+                            serde_json::json!({"ok": true, "collection": record}),
+                            origin,
+                        ),
+                        Err(error) => {
+                            local_error(&mut stream, "400 Bad Request", &error.to_string(), origin)
+                        }
+                    },
+                    Err(_) => {
+                        local_error(&mut stream, "400 Bad Request", "coleção inválida", origin)
+                    }
+                }
+            }
+            ("GET", "/local/v1/comments") => {
+                let content_hash = query_value(query, "content_hash").unwrap_or_default();
+                if decode_hash(&content_hash, "content_hash").is_err() {
+                    local_error(
+                        &mut stream,
+                        "400 Bad Request",
+                        "diga de qual item são os comentários",
+                        origin,
+                    )
+                } else {
+                    local_json(&mut stream, control.comments_view(&content_hash), origin)
+                }
+            }
+            ("POST", "/local/v1/comments") => {
+                let length = content_length.unwrap_or(0) as usize;
+                let body = read_exact_body(&mut stream, &initial_body, length, 64 * 1024)?;
+                #[derive(Deserialize)]
+                struct CommentCreate {
+                    content_hash: String,
+                    body: String,
+                    #[serde(default)]
+                    stars: Option<u8>,
+                }
+                match serde_json::from_slice::<CommentCreate>(&body) {
+                    Ok(request) => match control.create_item_comment(
+                        &request.content_hash,
+                        &request.body,
+                        request.stars,
+                        secret,
+                    ) {
+                        Ok(record) => local_json(
+                            &mut stream,
+                            serde_json::json!({"ok": true, "comment": record}),
+                            origin,
+                        ),
+                        Err(error) => {
+                            local_error(&mut stream, "400 Bad Request", &error.to_string(), origin)
+                        }
+                    },
+                    Err(_) => local_error(
+                        &mut stream,
+                        "400 Bad Request",
+                        "comentário inválido",
+                        origin,
+                    ),
+                }
+            }
+            ("GET", "/local/v1/follows") => local_json(&mut stream, control.follows_view(), origin),
+            ("POST", "/local/v1/follows") => {
+                let length = content_length.unwrap_or(0) as usize;
+                let body = read_exact_body(&mut stream, &initial_body, length, 64 * 1024)?;
+                #[derive(Deserialize)]
+                struct FollowEdit {
+                    action: String,
+                    #[serde(default)]
+                    public_key: Option<String>,
+                    #[serde(default)]
+                    nick: Option<String>,
+                }
+                match serde_json::from_slice::<FollowEdit>(&body) {
+                    Ok(edit) => {
+                        let result = match edit.action.as_str() {
+                            "follow" => control
+                                .follow_person(edit.public_key.as_deref(), edit.nick.as_deref())
+                                .map(|_| ()),
+                            "unfollow" => control
+                                .unfollow_person(edit.public_key.as_deref(), edit.nick.as_deref()),
+                            "seen" => {
+                                control.mark_follow_notifications_seen();
+                                Ok(())
+                            }
+                            _ => Err(anyhow::anyhow!("ação desconhecida")),
+                        };
+                        match result {
+                            Ok(()) => local_json(&mut stream, control.follows_view(), origin),
+                            Err(error) => local_error(
+                                &mut stream,
+                                "400 Bad Request",
+                                &error.to_string(),
+                                origin,
+                            ),
+                        }
+                    }
+                    Err(_) => {
+                        local_error(&mut stream, "400 Bad Request", "pedido inválido", origin)
+                    }
+                }
+            }
+            ("GET", "/local/v1/update-check") => {
+                local_json(&mut stream, check_for_update(), origin)
             }
             _ => local_http_response(
                 &mut stream,
@@ -23215,5 +25074,444 @@ mod tests {
             0
         );
         fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn community_sync_forgery_and_old_revision() {
+        let root = std::env::temp_dir().join(format!(
+            "db-community-test-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let manifest = manifest_from_bytes("jogo.zip".into(), b"conteudo do jogo");
+        let author = rendezvous_test_identity(0xb1);
+        let other = rendezvous_test_identity(0xb2);
+        let control_a = chat_test_control(&root, "a", &author, &manifest);
+        let control_b = chat_test_control(&root, "b", &other, &manifest);
+
+        let request = control_a
+            .create_file_request(
+                "Procurando o jogo raro",
+                "versão completa, por favor",
+                &author.secret,
+            )
+            .unwrap();
+        let collection = control_a
+            .save_collection(
+                None,
+                "Meus favoritos",
+                "os melhores",
+                vec![manifest.content_hash.clone()],
+                &author.secret,
+            )
+            .unwrap();
+        control_a
+            .create_item_comment(
+                &manifest.content_hash,
+                "jogo muito bom!",
+                Some(5),
+                &author.secret,
+            )
+            .unwrap();
+
+        // Id inventado na criação, mesmo assinado pelo autor, não vale:
+        // o id da revisão 1 é determinístico.
+        let mut squatted = request.clone();
+        squatted.id = hex_hash(hash(b"id-inventado"));
+        squatted.signature = sign_with(&author.secret, &file_request_payload(&squatted)).unwrap();
+        assert!(validate_file_request(&squatted, now_secs()).is_err());
+
+        // Adulterado sem reassinar não entra e conta como inválido.
+        let legit_bundle = sync_test_bundle(&control_a, &author, &control_b);
+        let mut forged_bundle = legit_bundle.clone();
+        forged_bundle.requests[0].title = "título trocado por outro".into();
+        forged_bundle.comments[0].body = "comentário trocado".into();
+        forged_bundle.collections[0].title = "coleção trocada".into();
+        let report = control_b
+            .sync_merge_bundle(forged_bundle, "127.0.0.1:7000", &other.secret, true)
+            .unwrap();
+        assert!(report.invalid >= 3);
+        assert_eq!(report.requests, 0);
+        assert_eq!(report.collections, 0);
+        assert_eq!(report.comments, 0);
+        assert!(control_b.community.lock().unwrap().requests.is_empty());
+        assert!(control_b.community.lock().unwrap().collections.is_empty());
+        assert!(control_b.community.lock().unwrap().comments.is_empty());
+
+        // O pacote de verdade entra inteiro no outro nó.
+        let report = control_b
+            .sync_merge_bundle(legit_bundle.clone(), "127.0.0.1:7000", &other.secret, true)
+            .unwrap();
+        assert_eq!(report.requests, 1);
+        assert_eq!(report.collections, 1);
+        assert_eq!(report.comments, 1);
+        {
+            let store = control_b.community.lock().unwrap();
+            assert_eq!(store.requests[0].id, request.id);
+            assert_eq!(store.collections[0].id, collection.id);
+            assert_eq!(store.comments.len(), 1);
+        }
+        let view = control_b.community_view();
+        assert_eq!(view["requests"][0]["title"], "Procurando o jogo raro");
+        assert_eq!(view["collections"][0]["item_count"], 1);
+        assert_eq!(
+            control_b.comments_view(&manifest.content_hash)["comments"][0]["body"],
+            "jogo muito bom!"
+        );
+
+        // Revisão nova substitui; a velha reenviada não volta atrás
+        // nem conta como inválida.
+        control_a
+            .save_collection(
+                Some(&collection.id),
+                "Favoritos editados",
+                "os melhores",
+                vec![manifest.content_hash.clone()],
+                &author.secret,
+            )
+            .unwrap();
+        control_a
+            .update_file_request(&request.id, "cancel", None, None, &author.secret)
+            .unwrap();
+        let report = control_b
+            .sync_merge_bundle(
+                sync_test_bundle(&control_a, &author, &control_b),
+                "127.0.0.1:7000",
+                &other.secret,
+                false,
+            )
+            .unwrap();
+        assert_eq!(report.collections, 1);
+        assert_eq!(report.requests, 1);
+        let report = control_b
+            .sync_merge_bundle(legit_bundle, "127.0.0.1:7000", &other.secret, false)
+            .unwrap();
+        assert_eq!(report.collections, 0);
+        assert_eq!(report.requests, 0);
+        assert_eq!(report.comments, 0);
+        assert_eq!(report.invalid, 0);
+        let store = control_b.community.lock().unwrap();
+        assert_eq!(store.collections[0].title, "Favoritos editados");
+        assert_eq!(store.requests[0].status, "cancelled");
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn community_fulfillment_confirmation_credit_once() {
+        let root = std::env::temp_dir().join(format!(
+            "db-community-credit-test-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let manifest = manifest_from_bytes("jogo.zip".into(), b"conteudo do jogo");
+        let unknown = manifest_from_bytes("desconhecido.zip".into(), b"outro");
+        let author = rendezvous_test_identity(0xb3);
+        let fulfiller = rendezvous_test_identity(0xb4);
+        let control_a = chat_test_control(&root, "a", &author, &manifest);
+        let control_f = chat_test_control(&root, "f", &fulfiller, &manifest);
+
+        let request = control_a
+            .create_file_request("Alguém tem esse jogo?", "", &author.secret)
+            .unwrap();
+        // Autor não atende o próprio pedido nem confirma no vazio.
+        assert!(control_a
+            .create_request_fulfillment(&request.id, &manifest.content_hash, &author.secret)
+            .is_err());
+        assert!(control_a
+            .update_file_request(
+                &request.id,
+                "confirm",
+                Some(&manifest.content_hash),
+                Some(&fulfiller.public_key),
+                &author.secret,
+            )
+            .is_err());
+
+        control_f
+            .sync_merge_bundle(
+                sync_test_bundle(&control_a, &author, &control_f),
+                "127.0.0.1:7000",
+                &fulfiller.secret,
+                true,
+            )
+            .unwrap();
+        // Item que ele não tem nem conhece: erro claro.
+        let error = control_f
+            .create_request_fulfillment(&request.id, &unknown.content_hash, &fulfiller.secret)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("suba o arquivo primeiro"));
+        control_f
+            .create_request_fulfillment(&request.id, &manifest.content_hash, &fulfiller.secret)
+            .unwrap();
+        assert_eq!(control_f.credit_balance(), 0);
+
+        let report = control_a
+            .sync_merge_bundle(
+                sync_test_bundle(&control_f, &fulfiller, &control_a),
+                "127.0.0.1:7001",
+                &author.secret,
+                false,
+            )
+            .unwrap();
+        assert_eq!(report.fulfillments, 1);
+        control_a
+            .update_file_request(
+                &request.id,
+                "confirm",
+                Some(&manifest.content_hash),
+                Some(&fulfiller.public_key),
+                &author.secret,
+            )
+            .unwrap();
+
+        // A confirmação assinada de quem pediu paga 10 pra quem
+        // atendeu, uma vez só, mesmo reingerindo o mesmo pacote.
+        let bundle = sync_test_bundle(&control_a, &author, &control_f);
+        let report = control_f
+            .sync_merge_bundle(bundle.clone(), "127.0.0.1:7000", &fulfiller.secret, false)
+            .unwrap();
+        assert_eq!(report.requests, 1);
+        assert_eq!(control_f.credit_balance(), 10);
+        let report = control_f
+            .sync_merge_bundle(bundle, "127.0.0.1:7000", &fulfiller.secret, false)
+            .unwrap();
+        assert_eq!(report.requests, 0);
+        assert_eq!(control_f.credit_balance(), 10);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn community_comment_from_muted_author_refused() {
+        let root = std::env::temp_dir().join(format!(
+            "db-community-mute-test-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let manifest = manifest_from_bytes("jogo.zip".into(), b"conteudo do jogo");
+        let master = rendezvous_test_identity(0xc1);
+        let adm_b = rendezvous_test_identity(0xc2);
+        let adm_c = rendezvous_test_identity(0xc3);
+        let offender = rendezvous_test_identity(0xc4);
+        let control_master = chat_test_control(&root, "master", &master, &manifest);
+        let governance = chat_test_council(
+            &control_master,
+            &master,
+            &[("bia", &adm_b), ("caio", &adm_c)],
+        );
+        let control_b = chat_test_control(&root, "b", &adm_b, &manifest);
+        let control_offender = chat_test_control(&root, "offender", &offender, &manifest);
+        for control in [&control_b, &control_offender] {
+            chat_test_install_governance(control, &governance);
+        }
+        let now = now_secs();
+        control_b
+            .chat_moderate_at(
+                "mute",
+                "geral",
+                None,
+                Some(offender.public_key.clone()),
+                "calma aí",
+                Some(3600),
+                &adm_b.secret,
+                now,
+            )
+            .unwrap();
+        control_master
+            .chat_merge_bundle_at(control_b.chat_public_bundle(), &master.secret, now)
+            .unwrap();
+
+        let comment_at = |body: &str, created_at: u64| {
+            sign_item_comment(
+                ItemComment {
+                    version: "db-item-comment/1".into(),
+                    id: String::new(),
+                    content_hash: manifest.content_hash.clone(),
+                    author: offender.public_key.clone(),
+                    node_id: offender.node_id.clone(),
+                    body: body.into(),
+                    stars: None,
+                    created_at,
+                    signature: String::new(),
+                },
+                &offender.secret,
+            )
+            .unwrap()
+        };
+        // Comentário de antes da punição continua valendo…
+        assert!(control_master
+            .ingest_item_comment(comment_at("antes da punição", now - 10), Some(&governance))
+            .unwrap());
+        // …o de durante o silêncio é recusado, direto e via sync.
+        let muted_comment = comment_at("durante o silêncio", now + 10);
+        assert!(control_master
+            .ingest_item_comment(muted_comment.clone(), Some(&governance))
+            .is_err());
+        {
+            let mut store = control_offender.community.lock().unwrap();
+            merge_item_comment(&mut store, muted_comment).unwrap();
+        }
+        let report = control_master
+            .sync_merge_bundle(
+                sync_test_bundle(&control_offender, &offender, &control_master),
+                "127.0.0.1:7002",
+                &master.secret,
+                false,
+            )
+            .unwrap();
+        assert_eq!(report.comments, 0);
+        assert!(report.invalid >= 1);
+        let store = control_master.community.lock().unwrap();
+        assert_eq!(store.comments.len(), 1);
+        assert_eq!(store.comments[0].body, "antes da punição");
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn follows_notifications_seen_and_old_item() {
+        let root = std::env::temp_dir().join(format!(
+            "db-follows-test-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let mine = manifest_from_bytes("meu.zip".into(), b"meu");
+        let old_item = manifest_from_bytes("antigo.zip".into(), b"antigo");
+        let new_item = manifest_from_bytes("novo.zip".into(), b"novo");
+        let newer_item = manifest_from_bytes("novissimo.zip".into(), b"novissimo");
+        let me = rendezvous_test_identity(0xd1);
+        let publisher = rendezvous_test_identity(0xd2);
+        let control = chat_test_control(&root, "me", &me, &mine);
+        control
+            .catalog_records
+            .lock()
+            .unwrap()
+            .push(replica_test_record(&publisher, &old_item, "127.0.0.1:7000"));
+
+        assert!(control.follow_person(Some(&me.public_key), None).is_err());
+        assert!(control.follow_person(None, Some("ninguem")).is_err());
+        control
+            .follow_person(Some(&publisher.public_key), None)
+            .unwrap();
+        // Item antigo, de antes de seguir, não avisa.
+        assert!(control.follow_notifications().is_empty());
+
+        control
+            .catalog_records
+            .lock()
+            .unwrap()
+            .push(replica_test_record(&publisher, &new_item, "127.0.0.1:7000"));
+        let notifications = control.follow_notifications();
+        assert_eq!(notifications.len(), 1);
+        assert_eq!(notifications[0]["content_hash"], new_item.content_hash);
+        assert_eq!(notifications[0]["title"], "novo.zip");
+        assert_eq!(notifications[0]["publisher"], publisher.public_key);
+        control.mark_follow_notifications_seen();
+        assert!(control.follow_notifications().is_empty());
+
+        // Deixar de seguir apaga o aviso; seguir de novo pelo nick
+        // (perfil conhecido) não reavisa o que já estava na loja.
+        control
+            .catalog_records
+            .lock()
+            .unwrap()
+            .push(replica_test_record(
+                &publisher,
+                &newer_item,
+                "127.0.0.1:7000",
+            ));
+        assert_eq!(control.follow_notifications().len(), 1);
+        control
+            .unfollow_person(Some(&publisher.public_key), None)
+            .unwrap();
+        assert!(control.follow_notifications().is_empty());
+        let mut profile = ProfileRecord {
+            version: "db-profile/1".into(),
+            public_key: publisher.public_key.clone(),
+            node_id: publisher.node_id.clone(),
+            nick: "publicador".into(),
+            avatar_hash: None,
+            avatar_media_type: None,
+            avatar_size: None,
+            revision: 1,
+            updated_at: now_secs(),
+            signature: String::new(),
+        };
+        sign_profile(&mut profile, &publisher.secret).unwrap();
+        control
+            .profiles
+            .lock()
+            .unwrap()
+            .insert(publisher.public_key.clone(), profile);
+        control.follow_person(None, Some("Publicador")).unwrap();
+        assert!(control.follow_notifications().is_empty());
+        let view = control.follows_view();
+        assert_eq!(view["follows"][0]["nick"], "publicador");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn update_version_parse_compare_and_info() {
+        assert_eq!(APP_VERSION, "0.3.0");
+        assert_eq!(parse_version("0.3.0"), Some((0, 3, 0)));
+        assert_eq!(parse_version("v0.4.0"), Some((0, 4, 0)));
+        assert_eq!(parse_version("lixo"), None);
+        assert_eq!(parse_version("1.2"), None);
+        assert_eq!(parse_version("1.2.x"), None);
+        assert!(!version_newer("v0.2.1", "0.3.0"));
+        assert!(!version_newer("0.3.0", "0.3.0"));
+        assert!(version_newer("v0.4.0", "0.3.0"));
+        assert!(version_newer("1.0.0", "0.9.9"));
+        assert!(!version_newer("lixo", "0.3.0"));
+
+        let release = serde_json::json!({
+            "tag_name": "v0.4.0",
+            "html_url": "https://example.invalid/releases/v0.4.0",
+            "assets": [
+                {"name": "db-universal-windows-x64.zip", "browser_download_url": "https://example.invalid/win.zip"},
+                {"name": "db-universal-linux-x64.tar.gz", "browser_download_url": "https://example.invalid/linux.tar.gz"}
+            ]
+        });
+        let info = update_info_from_json(&release, "0.3.0", "linux");
+        assert_eq!(info["checked"], true);
+        assert_eq!(info["current"], "0.3.0");
+        assert_eq!(info["latest"], "0.4.0");
+        assert_eq!(info["update_available"], true);
+        assert_eq!(info["url"], "https://example.invalid/releases/v0.4.0");
+        assert_eq!(info["download_url"], "https://example.invalid/linux.tar.gz");
+        let info = update_info_from_json(&release, "0.3.0", "windows");
+        assert_eq!(info["download_url"], "https://example.invalid/win.zip");
+        let info = update_info_from_json(&release, "0.3.0", "macos");
+        assert_eq!(info["checked"], true);
+        assert!(info["download_url"].is_null());
+        // Release mais velha que a instalada não é atualização.
+        let old = serde_json::json!({"tag_name": "v0.2.1", "html_url": "https://example.invalid/old", "assets": []});
+        let info = update_info_from_json(&old, "0.3.0", "linux");
+        assert_eq!(info["checked"], true);
+        assert_eq!(info["update_available"], false);
+        // Resposta estranha: checked false, sem erro.
+        let info = update_info_from_json(&serde_json::json!({}), "0.3.0", "linux");
+        assert_eq!(info["checked"], false);
+        assert_eq!(info["update_available"], false);
+        assert!(info["latest"].is_null());
+    }
+
+    #[test]
+    fn community_sync_bundle_backward_compat() {
+        // Pacote antigo, sem os campos da comunidade, continua aceito;
+        // campo futuro desconhecido é ignorado (nó antigo com pacote novo).
+        let old: SyncBundle = serde_json::from_str(
+            r#"{"version":"db-sync/1","from_node_id":"aa","from_public_key":"bb","generated_at":1}"#,
+        )
+        .unwrap();
+        assert!(old.requests.is_empty());
+        assert!(old.fulfillments.is_empty());
+        assert!(old.collections.is_empty());
+        assert!(old.comments.is_empty());
+        let future: SyncBundle = serde_json::from_str(
+            r#"{"version":"db-sync/1","from_node_id":"aa","from_public_key":"bb","generated_at":1,"campo_do_futuro":[1,2,3]}"#,
+        )
+        .unwrap();
+        assert!(future.requests.is_empty());
     }
 }
