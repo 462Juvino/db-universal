@@ -2448,7 +2448,7 @@ fn trim_follow_store(store: &mut FollowStore) {
 }
 
 // ---------------------------------------------------------------------------
-// Aviso de versão nova (só avisa; nunca baixa nem instala sozinho).
+// Versão nova: avisa e, com um clique do usuário, atualiza sozinho.
 // ---------------------------------------------------------------------------
 
 /// "0.3.0" / "v0.3.0" -> (0,3,0). Qualquer outra coisa -> None.
@@ -2501,7 +2501,7 @@ fn update_info_from_json(json: &serde_json::Value, current: &str, os: &str) -> s
         .or_else(|| latest.trim().strip_prefix('V'))
         .unwrap_or(latest.trim())
         .to_string();
-    let download_url = if matches!(os, "windows" | "linux") {
+    let asset = if matches!(os, "windows" | "linux") {
         json.get("assets")
             .and_then(|value| value.as_array())
             .and_then(|assets| {
@@ -2513,9 +2513,6 @@ fn update_info_from_json(json: &serde_json::Value, current: &str, os: &str) -> s
                         .unwrap_or(false)
                 })
             })
-            .and_then(|asset| asset.get("browser_download_url"))
-            .and_then(|value| value.as_str())
-            .map(str::to_string)
     } else {
         None
     };
@@ -2524,7 +2521,13 @@ fn update_info_from_json(json: &serde_json::Value, current: &str, os: &str) -> s
         "latest": latest_clean,
         "update_available": version_newer(latest, current),
         "url": json.get("html_url").and_then(|value| value.as_str()),
-        "download_url": download_url,
+        "download_url": asset
+            .and_then(|asset| asset.get("browser_download_url"))
+            .and_then(|value| value.as_str()),
+        "asset_size": asset.and_then(|asset| asset.get("size")).and_then(|value| value.as_u64()),
+        "asset_digest": asset
+            .and_then(|asset| asset.get("digest"))
+            .and_then(|value| value.as_str()),
         "checked": true,
     })
 }
@@ -2560,6 +2563,590 @@ fn check_for_update() -> serde_json::Value {
             "checked": false,
         }),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Atualização sozinha (um clique) + lugar fixo dos dados + escolha de disco.
+// Leigo não baixa ZIP nem caça pasta data: o programa baixa a versão nova,
+// troca só o executável e reabre; a conta mora num lugar fixo do usuário
+// (ou no disco que ele escolher) e nunca é apagada numa atualização.
+// ---------------------------------------------------------------------------
+
+const UPDATE_MAX_BYTES: u64 = 300 * 1024 * 1024;
+
+/// Pasta fixa dos dados do usuário (independe de onde o exe está):
+/// Windows %LOCALAPPDATA%\DB Universal, Linux ~/.local/share/db-universal.
+fn fixed_user_root() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("DB_UNIVERSAL_POINTER_DIR") {
+        return Some(PathBuf::from(dir));
+    }
+    if cfg!(windows) {
+        std::env::var_os("LOCALAPPDATA").map(|base| PathBuf::from(base).join("DB Universal"))
+    } else if cfg!(target_os = "macos") {
+        std::env::var_os("HOME")
+            .map(|home| PathBuf::from(home).join("Library/Application Support/DB Universal"))
+    } else {
+        std::env::var_os("XDG_DATA_HOME")
+            .map(|base| PathBuf::from(base).join("db-universal"))
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .map(|home| PathBuf::from(home).join(".local/share/db-universal"))
+            })
+    }
+}
+
+/// Arquivo que lembra o disco/pasta escolhido pelo usuário.
+fn storage_pointer_path() -> Option<PathBuf> {
+    fixed_user_root().map(|root| root.join("storage-location.txt"))
+}
+
+fn read_storage_pointer() -> Option<PathBuf> {
+    let path = storage_pointer_path()?;
+    let text = fs::read_to_string(path).ok()?;
+    let chosen = PathBuf::from(text.trim());
+    if chosen.as_os_str().is_empty() {
+        None
+    } else {
+        Some(chosen)
+    }
+}
+
+fn write_storage_pointer(root: &Path) -> Result<()> {
+    let path = storage_pointer_path()
+        .context("não encontrei a pasta do usuário para lembrar a escolha")?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("txt.tmp");
+    fs::write(&tmp, root.display().to_string())?;
+    fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
+/// (arquivos, bytes) de uma árvore, sem seguir links.
+fn directory_stats(dir: &Path) -> (u64, u64) {
+    let mut files = 0_u64;
+    let mut bytes = 0_u64;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&current) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                stack.push(entry.path());
+            } else if kind.is_file() {
+                files += 1;
+                bytes += entry.metadata().map(|meta| meta.len()).unwrap_or(0);
+            }
+        }
+    }
+    (files, bytes)
+}
+
+/// Copia a árvore inteira (sem apagar a origem). Falha no meio deixa a
+/// cópia parcial no destino temporário — quem chama limpa.
+fn copy_directory(from: &Path, to: &Path) -> Result<()> {
+    fs::create_dir_all(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let target = to.join(entry.file_name());
+        if kind.is_dir() {
+            copy_directory(&entry.path(), &target)?;
+        } else if kind.is_file() {
+            fs::copy(entry.path(), &target)?;
+        }
+        // Links são ignorados de propósito: nada de seguir link pra fora.
+    }
+    Ok(())
+}
+
+/// Move os dados de `from_root` para `to_root` com segurança:
+/// copia para pasta temporária no destino, confere contagem/bytes e o
+/// cofre da conta, e só então põe no lugar. A origem NÃO é apagada
+/// (vira reserva). Se algo falhar, o destino fica como estava.
+fn move_data_safely(from_root: &Path, to_root: &Path) -> Result<()> {
+    let from_data = from_root.join("data");
+    let to_data = to_root.join("data");
+    if from_data == to_data {
+        bail!("esse já é o lugar atual");
+    }
+    if to_data.join("master-identity.vault").exists() {
+        bail!(
+            "já existe uma conta do DB Universal nessa pasta. Escolha uma pasta vazia para não misturar contas"
+        );
+    }
+    fs::create_dir_all(to_root)
+        .with_context(|| format!("não consegui usar a pasta {}", to_root.display()))?;
+    if !directory_writable(to_root) {
+        bail!(
+            "não tenho permissão para guardar na pasta {}",
+            to_root.display()
+        );
+    }
+    let staging = to_root.join(".db-universal-mudando");
+    let _ = fs::remove_dir_all(&staging);
+    let result = (|| -> Result<()> {
+        if from_data.exists() {
+            copy_directory(&from_data, &staging)?;
+            let (files_from, bytes_from) = directory_stats(&from_data);
+            let (files_to, bytes_to) = directory_stats(&staging);
+            if files_from != files_to || bytes_from != bytes_to {
+                bail!("a cópia não conferiu ({files_from} arquivos/{bytes_from} bytes na origem, {files_to}/{bytes_to} no destino)");
+            }
+            let vault_from = from_data.join("master-identity.vault");
+            if vault_from.exists() {
+                let vault_to = staging.join("master-identity.vault");
+                if fs::read(&vault_from)? != fs::read(&vault_to)? {
+                    bail!("o cofre da conta não conferiu na cópia");
+                }
+            }
+            if to_data.exists() {
+                // Destino sem conta mas com restos: guarda em vez de apagar.
+                let backup = to_root.join("data-reserva-antiga");
+                if !backup.exists() {
+                    fs::rename(&to_data, &backup)?;
+                } else {
+                    bail!("a pasta de destino já tem uma pasta data; escolha outra pasta");
+                }
+            }
+            fs::rename(&staging, &to_data)?;
+        } else {
+            fs::create_dir_all(&to_data)?;
+        }
+        // Arquivos soltos da raiz que também são do usuário.
+        for name in ["peers.json", "node-identity.json"] {
+            let source = from_root.join(name);
+            let target = to_root.join(name);
+            if source.exists() && !target.exists() {
+                let _ = fs::copy(&source, &target);
+            }
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_dir_all(&staging);
+    }
+    result
+}
+
+/// Espaço livre no disco da pasta (None quando não dá pra saber).
+fn free_space_bytes(dir: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+        let mut stats: libc::statvfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statvfs(c_path.as_ptr(), &mut stats) } == 0 {
+            return Some(stats.f_bavail as u64 * stats.f_frsize as u64);
+        }
+        None
+    }
+    #[cfg(windows)]
+    {
+        // Sem dependência nova: pergunta ao PowerShell, que já vem no Windows.
+        let drive = dir
+            .components()
+            .next()
+            .and_then(|part| part.as_os_str().to_str())
+            .map(|part| part.trim_end_matches([':', '\\', '/']).to_string())?;
+        if drive.len() != 1 {
+            return None;
+        }
+        let output = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                &format!("(Get-PSDrive {drive}).Free"),
+            ])
+            .output()
+            .ok()?;
+        String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .parse::<u64>()
+            .ok()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = dir;
+        None
+    }
+}
+
+/// Onde os dados estão agora (raiz), para a tela "Meu PC".
+fn current_root() -> PathBuf {
+    std::env::var_os("DB_UNIVERSAL_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+}
+
+fn storage_info() -> serde_json::Value {
+    let root = current_root();
+    let (files, bytes) = directory_stats(&root.join("data"));
+    serde_json::json!({
+        "path": root.display().to_string(),
+        "data_path": root.join("data").display().to_string(),
+        "used_bytes": bytes,
+        "files": files,
+        "free_bytes": free_space_bytes(&root),
+        "chosen_by_user": read_storage_pointer().is_some(),
+    })
+}
+
+/// Seletor de pasta do sistema (melhor esforço). None = usar campo de texto.
+fn pick_folder_native() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let script = "Add-Type -AssemblyName System.Windows.Forms; \
+            $d = New-Object System.Windows.Forms.FolderBrowserDialog; \
+            $d.Description = 'Escolha onde o DB Universal vai guardar os arquivos'; \
+            if ($d.ShowDialog() -eq 'OK') { Write-Output $d.SelectedPath }";
+        let output = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-STA", "-Command", script])
+            .output()
+            .ok()?;
+        let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if text.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(text))
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        for (program, args) in [
+            ("zenity", vec!["--file-selection", "--directory"]),
+            ("kdialog", vec!["--getexistingdirectory"]),
+        ] {
+            if let Ok(output) = std::process::Command::new(program).args(&args).output() {
+                let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                if output.status.success() && !text.is_empty() {
+                    return Some(PathBuf::from(text));
+                }
+            }
+        }
+        None
+    }
+}
+
+/// Extrai o executável de dentro do pacote da release (zip no Windows,
+/// tar.gz no Linux). Só aceita o arquivo com o nome esperado.
+fn extract_program_from_archive(archive: &[u8], os: &str) -> Result<Vec<u8>> {
+    let wanted = if os == "windows" {
+        "DB Universal.exe"
+    } else {
+        "DB Universal"
+    };
+    if archive.starts_with(b"PK\x03\x04") {
+        extract_from_zip(archive, wanted)
+    } else if archive.starts_with(&[0x1f, 0x8b]) {
+        extract_from_tar_gz(archive, wanted)
+    } else {
+        bail!("o pacote baixado não é um ZIP nem TAR.GZ reconhecido")
+    }
+}
+
+fn extract_from_zip(archive: &[u8], wanted: &str) -> Result<Vec<u8>> {
+    use std::io::Read as _;
+    // Acha o registro final (EOCD) e lê o diretório central.
+    let eocd = archive
+        .windows(4)
+        .rposition(|window| window == b"PK\x05\x06")
+        .context("ZIP sem diretório central")?;
+    let read_u16 = |at: usize| -> Result<u16> {
+        archive
+            .get(at..at + 2)
+            .map(|bytes| u16::from_le_bytes([bytes[0], bytes[1]]))
+            .context("ZIP truncado")
+    };
+    let read_u32 = |at: usize| -> Result<u32> {
+        archive
+            .get(at..at + 4)
+            .map(|bytes| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+            .context("ZIP truncado")
+    };
+    let entries = read_u16(eocd + 10)? as usize;
+    let mut cursor = read_u32(eocd + 16)? as usize;
+    for _ in 0..entries {
+        if archive.get(cursor..cursor + 4) != Some(b"PK\x01\x02".as_slice()) {
+            bail!("ZIP com diretório central inválido");
+        }
+        let method = read_u16(cursor + 10)?;
+        let compressed_size = read_u32(cursor + 20)? as usize;
+        let name_len = read_u16(cursor + 28)? as usize;
+        let extra_len = read_u16(cursor + 30)? as usize;
+        let comment_len = read_u16(cursor + 32)? as usize;
+        let local_offset = read_u32(cursor + 42)? as usize;
+        let name = archive
+            .get(cursor + 46..cursor + 46 + name_len)
+            .map(|bytes| String::from_utf8_lossy(bytes).replace('\\', "/"))
+            .context("ZIP truncado")?;
+        cursor += 46 + name_len + extra_len + comment_len;
+        if name.rsplit('/').next() != Some(wanted) {
+            continue;
+        }
+        // Cabeçalho local: pula nome/extra locais e lê os dados.
+        if archive.get(local_offset..local_offset + 4) != Some(b"PK\x03\x04".as_slice()) {
+            bail!("ZIP com arquivo local inválido");
+        }
+        let local_name_len = read_u16(local_offset + 26)? as usize;
+        let local_extra_len = read_u16(local_offset + 28)? as usize;
+        let data_start = local_offset + 30 + local_name_len + local_extra_len;
+        let data = archive
+            .get(data_start..data_start + compressed_size)
+            .context("ZIP truncado nos dados")?;
+        let program = match method {
+            0 => data.to_vec(),
+            8 => {
+                let mut out = Vec::new();
+                flate2::read::DeflateDecoder::new(data)
+                    .take(UPDATE_MAX_BYTES + 1)
+                    .read_to_end(&mut out)?;
+                out
+            }
+            other => bail!("ZIP com compressão não suportada ({other})"),
+        };
+        if program.len() as u64 > UPDATE_MAX_BYTES {
+            bail!("programa dentro do pacote é grande demais");
+        }
+        return Ok(program);
+    }
+    bail!("não achei o programa ({wanted}) dentro do pacote baixado")
+}
+
+fn extract_from_tar_gz(archive: &[u8], wanted: &str) -> Result<Vec<u8>> {
+    use std::io::Read as _;
+    let mut tar = Vec::new();
+    flate2::read::GzDecoder::new(archive)
+        .take(UPDATE_MAX_BYTES * 2)
+        .read_to_end(&mut tar)?;
+    let mut cursor = 0_usize;
+    while cursor + 512 <= tar.len() {
+        let header = &tar[cursor..cursor + 512];
+        if header.iter().all(|byte| *byte == 0) {
+            break;
+        }
+        let name = String::from_utf8_lossy(&header[0..100])
+            .trim_end_matches('\0')
+            .to_string();
+        let size_text = String::from_utf8_lossy(&header[124..136])
+            .trim()
+            .trim_end_matches('\0')
+            .trim()
+            .to_string();
+        let size = usize::from_str_radix(&size_text, 8).unwrap_or(0);
+        let data_start = cursor + 512;
+        if name.rsplit('/').next() == Some(wanted) {
+            let program = tar
+                .get(data_start..data_start + size)
+                .context("TAR truncado")?
+                .to_vec();
+            if program.len() as u64 > UPDATE_MAX_BYTES {
+                bail!("programa dentro do pacote é grande demais");
+            }
+            return Ok(program);
+        }
+        cursor = data_start + size.div_ceil(512) * 512;
+    }
+    bail!("não achei o programa ({wanted}) dentro do pacote baixado")
+}
+
+/// Baixa o pacote da versão nova conferindo tamanho e hash (quando a
+/// release informa). Só HTTPS (HTTP só para teste local em 127.0.0.1).
+fn download_update_package(
+    url: &str,
+    expected_size: Option<u64>,
+    digest: Option<&str>,
+) -> Result<Vec<u8>> {
+    use std::io::Read as _;
+    let local_test = url.starts_with("http://127.0.0.1") || url.starts_with("http://localhost");
+    if !url.starts_with("https://") && !local_test {
+        bail!("endereço de atualização não é seguro (precisa ser https)");
+    }
+    let response = ureq::get(url)
+        .timeout(std::time::Duration::from_secs(120))
+        .set("User-Agent", "DB-Universal")
+        .call()
+        .map_err(|error| anyhow::anyhow!("não consegui baixar a versão nova: {error}"))?;
+    let mut bytes = Vec::new();
+    response
+        .into_reader()
+        .take(UPDATE_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > UPDATE_MAX_BYTES {
+        bail!("o pacote baixado é grande demais; atualização cancelada");
+    }
+    if let Some(expected) = expected_size {
+        if expected > 0 && bytes.len() as u64 != expected {
+            bail!(
+                "o download veio incompleto ({} de {expected} bytes); sua versão atual continua funcionando",
+                bytes.len()
+            );
+        }
+    }
+    if let Some(digest) = digest {
+        if let Some(expected_hex) = digest.strip_prefix("sha256:") {
+            let actual = hex_hash(hash(&bytes));
+            if !actual.eq_ignore_ascii_case(expected_hex.trim()) {
+                bail!("o pacote baixado não conferiu no hash; atualização cancelada por segurança");
+            }
+        }
+    }
+    Ok(bytes)
+}
+
+/// Prepara a troca do executável: grava o programa novo ao lado, cria o
+/// ajudante que espera este processo fechar, troca o arquivo, reabre e
+/// limpa. A pasta data/ não é tocada. Se a troca falhar, o ajudante
+/// restaura o executável antigo.
+fn stage_program_swap(new_program: &[u8], target_exe: &Path, restart: bool) -> Result<()> {
+    let dir = target_exe
+        .parent()
+        .context("não achei a pasta do programa")?
+        .to_path_buf();
+    let staged = dir.join(if cfg!(windows) {
+        ".db-universal-novo.exe"
+    } else {
+        ".db-universal-novo"
+    });
+    fs::write(&staged, new_program)
+        .with_context(|| format!("não consegui gravar a versão nova em {}", staged.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&staged, fs::Permissions::from_mode(0o755));
+    }
+    let old = dir.join(if cfg!(windows) {
+        ".db-universal-antigo.exe"
+    } else {
+        ".db-universal-antigo"
+    });
+    if cfg!(windows) {
+        let helper = dir.join(".db-universal-atualizar.bat");
+        let script = format!(
+            "@echo off\r\n\
+             setlocal\r\n\
+             set /a tentativas=0\r\n\
+             :espera\r\n\
+             move /y \"{target}\" \"{old}\" >nul 2>&1\r\n\
+             if not errorlevel 1 goto troca\r\n\
+             set /a tentativas+=1\r\n\
+             if %tentativas% GEQ 60 goto desiste\r\n\
+             timeout /t 1 /nobreak >nul\r\n\
+             goto espera\r\n\
+             :troca\r\n\
+             move /y \"{staged}\" \"{target}\" >nul 2>&1\r\n\
+             if errorlevel 1 (\r\n\
+               move /y \"{old}\" \"{target}\" >nul 2>&1\r\n\
+               goto fim\r\n\
+             )\r\n\
+             del /q \"{old}\" >nul 2>&1\r\n\
+             {start}\r\n\
+             goto fim\r\n\
+             :desiste\r\n\
+             del /q \"{staged}\" >nul 2>&1\r\n\
+             :fim\r\n\
+             del /q \"%~f0\" >nul 2>&1\r\n",
+            target = target_exe.display(),
+            old = old.display(),
+            staged = staged.display(),
+            start = if restart {
+                format!("start \"\" \"{}\"", target_exe.display())
+            } else {
+                "rem sem reabrir (teste)".to_string()
+            },
+        );
+        fs::write(&helper, script)?;
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "/min", "", &helper.display().to_string()])
+            .spawn()
+            .context("não consegui iniciar o ajudante de atualização")?;
+    } else {
+        let helper = dir.join(".db-universal-atualizar.sh");
+        let script = format!(
+            "#!/bin/sh\n\
+             tentativas=0\n\
+             while [ $tentativas -lt 60 ]; do\n\
+               if mv -f \"{target}\" \"{old}\" 2>/dev/null; then break; fi\n\
+               tentativas=$((tentativas+1)); sleep 1\n\
+             done\n\
+             if mv -f \"{staged}\" \"{target}\" 2>/dev/null; then\n\
+               chmod +x \"{target}\" 2>/dev/null\n\
+               rm -f \"{old}\"\n\
+               {start}\n\
+             else\n\
+               mv -f \"{old}\" \"{target}\" 2>/dev/null\n\
+             fi\n\
+             rm -f \"$0\"\n",
+            target = target_exe.display(),
+            old = old.display(),
+            staged = staged.display(),
+            start = if restart {
+                format!("nohup \"{}\" >/dev/null 2>&1 &", target_exe.display())
+            } else {
+                "# sem reabrir (teste)".to_string()
+            },
+        );
+        fs::write(&helper, script)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&helper, fs::Permissions::from_mode(0o755));
+        }
+        std::process::Command::new("sh")
+            .arg(&helper)
+            .spawn()
+            .context("não consegui iniciar o ajudante de atualização")?;
+    }
+    Ok(())
+}
+
+/// Um clique em "Atualizar agora": confere, baixa, confere integridade,
+/// prepara a troca e agenda o fechamento deste processo. Qualquer falha
+/// antes da troca mantém a versão atual intacta.
+fn perform_self_update() -> Result<serde_json::Value> {
+    let info = check_for_update();
+    if info["update_available"] != true {
+        bail!("você já está na versão mais nova");
+    }
+    let url = info["download_url"]
+        .as_str()
+        .context("a versão nova ainda não tem pacote para este sistema")?
+        .to_string();
+    let expected_size = info["asset_size"].as_u64();
+    let digest = info["asset_digest"].as_str().map(str::to_string);
+    let package = download_update_package(&url, expected_size, digest.as_deref())?;
+    let program = extract_program_from_archive(&package, std::env::consts::OS)?;
+    // Sanidade: executável de verdade (MZ no Windows, ELF no Linux).
+    let magic_ok = if cfg!(windows) {
+        program.starts_with(b"MZ")
+    } else {
+        program.starts_with(b"\x7fELF")
+    };
+    if !magic_ok || program.len() < 100_000 {
+        bail!("o pacote baixado não parece o programa; atualização cancelada por segurança");
+    }
+    let target_exe = std::env::var_os("DB_UNIVERSAL_EXE_PATH")
+        .map(PathBuf::from)
+        .map(Ok)
+        .unwrap_or_else(std::env::current_exe)
+        .context("não achei o executável atual")?;
+    let restart = std::env::var_os("DB_UNIVERSAL_UPDATE_NO_RESTART").is_none();
+    stage_program_swap(&program, &target_exe, restart)?;
+    // Fecha daqui a pouco para o ajudante trocar o arquivo e reabrir.
+    thread::spawn(|| {
+        thread::sleep(std::time::Duration::from_millis(900));
+        std::process::exit(0);
+    });
+    Ok(serde_json::json!({
+        "ok": true,
+        "latest": info["latest"],
+        "message": "Baixei a versão nova. O programa vai fechar e abrir sozinho já atualizado. Sua conta e seus arquivos ficam onde estão — na reabertura é só digitar sua senha.",
+    }))
 }
 
 struct LocalControl {
@@ -3761,6 +4348,20 @@ impl LocalControl {
                     &self.public_key,
                     metas.get(&record.content_hash),
                 ));
+            }
+        }
+        // Botão de editar capa/descrição só pro publicador original;
+        // quem guarda cópia não vê botão nenhum.
+        for item in &mut items {
+            let originals = self.original_publishers(&item.content_hash);
+            if !originals.is_empty() {
+                let meta_mine_or_none = metas
+                    .get(&item.content_hash)
+                    .is_none_or(|meta| meta.publisher == self.public_key);
+                item.can_edit_meta = originals.contains(&self.public_key) && meta_mine_or_none;
+                if !originals.contains(&item.publisher_public_key) {
+                    item.publisher_public_key = originals[0].clone();
+                }
             }
         }
         let auto = self.auto_replica_hashes();
@@ -5273,8 +5874,45 @@ impl LocalControl {
         Ok(cover_hash)
     }
 
-    /// Define/troca capa e descrição. Só quem publicou (dono dos
-    /// metadados atuais) edita; cada edição é uma versão assinada nova.
+    /// Publicador(es) original(is) do item: quem assinou o registro de
+    /// catálogo mais antigo conhecido deste item. Quem só guarda cópia
+    /// tem registro mais novo. Empate no mesmo segundo: os empatados.
+    /// Vazio = ainda não conhecemos registro nenhum (item só local).
+    fn original_publishers(&self, content_hash: &str) -> Vec<String> {
+        let records = self
+            .catalog_records
+            .lock()
+            .map(|records| records.clone())
+            .unwrap_or_default();
+        let mut earliest: Option<u64> = None;
+        let mut publishers: Vec<String> = Vec::new();
+        for item in records.iter().filter(|item| {
+            item.record.content_hash == content_hash
+                && validate_catalog_record(&item.record).is_ok()
+        }) {
+            match earliest {
+                None => {
+                    earliest = Some(item.record.updated_at);
+                    publishers = vec![item.record.publisher.clone()];
+                }
+                Some(at) if item.record.updated_at < at => {
+                    earliest = Some(item.record.updated_at);
+                    publishers = vec![item.record.publisher.clone()];
+                }
+                Some(at) if item.record.updated_at == at => {
+                    if !publishers.contains(&item.record.publisher) {
+                        publishers.push(item.record.publisher.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+        publishers
+    }
+
+    /// Define/troca capa e descrição. SÓ o publicador original edita
+    /// (registro de catálogo mais antigo); quem guarda cópia, não.
+    /// Cada edição é uma versão assinada nova, revisão crescente.
     /// cover: None mantém, Some(None) remove, Some(Some(bytes)) troca.
     fn set_item_meta(
         &self,
@@ -5294,8 +5932,16 @@ impl LocalControl {
             .lock()
             .ok()
             .and_then(|metas| metas.get(content_hash).cloned());
+        let originals = self.original_publishers(content_hash);
+        if !originals.is_empty() && !originals.contains(&self.public_key) {
+            bail!("só quem publicou este item originalmente pode trocar a capa e a descrição");
+        }
         if let Some(existing) = &existing {
-            if existing.publisher != self.public_key {
+            // Capa antiga de quem não é o publicador original não trava o
+            // dono: a edição dele entra por cima, com revisão maior.
+            let existing_is_original =
+                originals.is_empty() || originals.contains(&existing.publisher);
+            if existing.publisher != self.public_key && existing_is_original {
                 bail!("só quem publicou este item pode trocar a capa e a descrição");
             }
         }
@@ -5345,16 +5991,25 @@ impl LocalControl {
         if package.is_none() && self.known_catalog_item(&record.content_hash).is_none() {
             bail!("este item não está neste computador nem no catálogo da rede");
         }
+        // Só vale capa/descrição assinada pelo publicador original
+        // (registro de catálogo mais antigo). Quem guarda cópia e tenta
+        // trocar a capa que os outros veem é recusado aqui.
+        let originals = self.original_publishers(&record.content_hash);
+        if !originals.is_empty() && !originals.contains(&record.publisher) {
+            bail!("capa/descrição recusada: quem assinou não é o publicador original deste item");
+        }
         if let Some(existing) = self
             .metas
             .lock()
             .ok()
             .and_then(|metas| metas.get(&record.content_hash).cloned())
         {
-            if existing.publisher != record.publisher {
+            let existing_is_original =
+                originals.is_empty() || originals.contains(&existing.publisher);
+            if existing.publisher != record.publisher && existing_is_original {
                 bail!("já existe capa/descrição de outro publicador para este item");
             }
-            if record.revision <= existing.revision {
+            if existing.publisher == record.publisher && record.revision <= existing.revision {
                 bail!("esta versão da capa/descrição é antiga e foi ignorada");
             }
         }
@@ -10655,7 +11310,6 @@ impl LocalControl {
         &self,
         room: &str,
         kind: &str,
-        nick: Option<&str>,
         text: &str,
         secret: &str,
         now: u64,
@@ -10674,12 +11328,11 @@ impl LocalControl {
         if !matches!(room, "geral" | "adms") || !matches!(kind, "message" | "notice") {
             bail!("sala ou tipo de mensagem desconhecido");
         }
-        let nick = match nick {
-            Some(value) if !value.trim().is_empty() => self.set_chat_nick(value)?,
-            _ => self.chat_nick().unwrap_or_else(|| {
-                format!("usuario-{}", &self.node_id[..6.min(self.node_id.len())])
-            }),
-        };
+        // Nick é o da conta/perfil (trocado só no perfil), nunca um campo
+        // digitado na hora de enviar: ninguém manda mensagem "como outro".
+        let nick = self
+            .chat_nick()
+            .unwrap_or_else(|| format!("usuario-{}", &self.node_id[..6.min(self.node_id.len())]));
         {
             let store = self
                 .chat
@@ -10750,15 +11403,8 @@ impl LocalControl {
         Ok(message)
     }
 
-    fn chat_post(
-        &self,
-        room: &str,
-        kind: &str,
-        nick: Option<&str>,
-        text: &str,
-        secret: &str,
-    ) -> Result<ChatMessage> {
-        self.chat_post_at(room, kind, nick, text, secret, now_secs())
+    fn chat_post(&self, room: &str, kind: &str, text: &str, secret: &str) -> Result<ChatMessage> {
+        self.chat_post_at(room, kind, text, secret, now_secs())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -11047,7 +11693,10 @@ impl LocalControl {
                 "id": message.id,
                 "room": message.room,
                 "kind": message.kind,
-                "nick": message.nick,
+                // Quem manda é a identidade que assinou: se conhecemos o
+                // perfil assinado do autor, o nick exibido é o dele, não o
+                // texto que veio dentro da mensagem.
+                "nick": self.profile_record(&message.public_key).map(|r| r.nick).filter(|n| !n.is_empty()).unwrap_or_else(|| message.nick.clone()),
                 "public_key": message.public_key,
                 "node_short": message.node_id.chars().take(6).collect::<String>(),
                 "text": text,
@@ -17272,7 +17921,9 @@ fn serve_connection(
                     room: String,
                     #[serde(default = "default_chat_kind")]
                     kind: String,
-                    nick: Option<String>,
+                    // Sem campo de nick: quem assina é a conta, e o nick
+                    // exibido é o do perfil. Nick mandado por tela velha
+                    // é simplesmente ignorado.
                     text: String,
                 }
                 fn default_chat_room() -> String {
@@ -17282,22 +17933,22 @@ fn serve_connection(
                     "message".into()
                 }
                 match serde_json::from_slice::<ChatPostRequest>(&body) {
-                    Ok(request) => match control.chat_post(
-                        &request.room,
-                        &request.kind,
-                        request.nick.as_deref(),
-                        &request.text,
-                        secret,
-                    ) {
-                        Ok(message) => local_json(
-                            &mut stream,
-                            serde_json::json!({"ok": true, "id": message.id, "room": message.room}),
-                            origin,
-                        ),
-                        Err(error) => {
-                            local_error(&mut stream, "400 Bad Request", &error.to_string(), origin)
+                    Ok(request) => {
+                        match control.chat_post(&request.room, &request.kind, &request.text, secret)
+                        {
+                            Ok(message) => local_json(
+                                &mut stream,
+                                serde_json::json!({"ok": true, "id": message.id, "room": message.room}),
+                                origin,
+                            ),
+                            Err(error) => local_error(
+                                &mut stream,
+                                "400 Bad Request",
+                                &error.to_string(),
+                                origin,
+                            ),
                         }
-                    },
+                    }
                     Err(_) => {
                         local_error(&mut stream, "400 Bad Request", "mensagem inválida", origin)
                     }
@@ -17700,6 +18351,76 @@ fn serve_connection(
             }
             ("GET", "/local/v1/update-check") => {
                 local_json(&mut stream, check_for_update(), origin)
+            }
+            ("POST", "/local/v1/update-now") => match perform_self_update() {
+                Ok(info) => local_json(&mut stream, info, origin),
+                Err(error) => local_error(
+                    &mut stream,
+                    "400 Bad Request",
+                    &format!("{error:#}"),
+                    origin,
+                ),
+            },
+            ("GET", "/local/v1/storage") => local_json(&mut stream, storage_info(), origin),
+            ("POST", "/local/v1/storage/pick") => {
+                // Seletor do sistema pode demorar (usuário escolhendo).
+                match pick_folder_native() {
+                    Some(path) => local_json(
+                        &mut stream,
+                        serde_json::json!({"path": path.display().to_string()}),
+                        origin,
+                    ),
+                    None => local_error(
+                        &mut stream,
+                        "400 Bad Request",
+                        "não consegui abrir o seletor de pasta; escreva o caminho no campo",
+                        origin,
+                    ),
+                }
+            }
+            ("POST", "/local/v1/storage/move") => {
+                let length = content_length.unwrap_or(0) as usize;
+                let body = read_exact_body(&mut stream, &initial_body, length, 16 * 1024)?;
+                #[derive(Deserialize)]
+                struct MoveRequest {
+                    path: String,
+                }
+                let outcome = serde_json::from_slice::<MoveRequest>(&body)
+                    .map_err(|_| anyhow::anyhow!("pedido inválido"))
+                    .and_then(|request| {
+                        let target = PathBuf::from(request.path.trim());
+                        if target.as_os_str().is_empty() {
+                            bail!("escolha uma pasta primeiro");
+                        }
+                        let from = current_root();
+                        move_data_safely(&from, &target)?;
+                        write_storage_pointer(&target)?;
+                        Ok(target)
+                    });
+                match outcome {
+                    Ok(target) => {
+                        let response = local_json(
+                            &mut stream,
+                            serde_json::json!({
+                                "ok": true,
+                                "path": target.display().to_string(),
+                                "message": "Pronto! Seus arquivos foram copiados e conferidos no lugar novo. O programa vai fechar agora: abra de novo e digite sua senha — sua conta já estará lá. A cópia antiga ficou guardada como reserva.",
+                            }),
+                            origin,
+                        );
+                        thread::spawn(|| {
+                            thread::sleep(std::time::Duration::from_millis(900));
+                            std::process::exit(0);
+                        });
+                        response
+                    }
+                    Err(error) => local_error(
+                        &mut stream,
+                        "400 Bad Request",
+                        &format!("{error:#}. Nada foi mudado: continua tudo no lugar antigo."),
+                        origin,
+                    ),
+                }
             }
             _ => local_http_response(
                 &mut stream,
@@ -20034,6 +20755,7 @@ fn open_app() -> Result<()> {
     std::io::stdout().flush()?;
 
     let root = app_root_directory()?;
+    std::env::set_var("DB_UNIVERSAL_ROOT", &root);
     std::env::set_current_dir(&root)
         .with_context(|| format!("não consegui usar a pasta {}", root.display()))?;
     let data = root.join("data");
@@ -20147,39 +20869,62 @@ fn open_app() -> Result<()> {
     )
 }
 
-/// Pasta do programa (onde fica `data/`): ao lado do executável quando
-/// dá pra escrever; senão, na pasta do usuário. Previsível e avisada.
+/// Onde ficam os dados: lugar FIXO do usuário (ou o disco que ele
+/// escolheu em "Meu PC"), nunca ao lado do exe — assim atualizar,
+/// baixar de novo ou extrair em outra pasta nunca separa o usuário
+/// da conta. Conta antiga ao lado do exe é migrada (copiada e
+/// conferida; a origem fica como reserva, nada é apagado).
 fn app_root_directory() -> Result<PathBuf> {
     if let Some(dir) = std::env::var_os("DB_UNIVERSAL_HOME") {
         let dir = PathBuf::from(dir);
         fs::create_dir_all(&dir)?;
         return Ok(dir);
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            // Já existe conta ao lado do exe? Usa ela (não separa o usuário dos dados).
-            if dir.join("data/master-identity.vault").exists() || directory_writable(dir) {
-                return Ok(dir.to_path_buf());
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.to_path_buf()));
+    // 1) Disco/pasta que o usuário escolheu (lembrado no ponteiro).
+    if let Some(chosen) = read_storage_pointer() {
+        if fs::create_dir_all(&chosen).is_ok() && directory_writable(&chosen) {
+            return Ok(chosen);
+        }
+        println!(
+            "A pasta escolhida ({}) não está acessível agora (disco desligado?).",
+            chosen.display()
+        );
+        println!("Vou usar a pasta padrão desta vez; sua escolha continua guardada.");
+    }
+    // 2) Lugar fixo do usuário.
+    if let Some(fixed) = fixed_user_root() {
+        if fs::create_dir_all(&fixed).is_ok() && directory_writable(&fixed) {
+            // Migração: conta antiga ao lado do exe e nada no lugar fixo.
+            if !fixed.join("data/master-identity.vault").exists() {
+                if let Some(exe_dir) = &exe_dir {
+                    if exe_dir.join("data/master-identity.vault").exists() {
+                        println!("Achei sua conta na pasta antiga do programa.");
+                        println!("Vou copiar para o lugar fixo ({}) — assim atualizar nunca mais separa você da sua conta.", fixed.display());
+                        match move_data_safely(exe_dir, &fixed) {
+                            Ok(()) => println!(
+                                "Conta migrada e conferida. A cópia antiga ficou como reserva."
+                            ),
+                            Err(error) => {
+                                println!("Não consegui migrar agora ({error:#}). Vou abrir pela pasta antiga desta vez.");
+                                return Ok(exe_dir.clone());
+                            }
+                        }
+                    }
+                }
             }
+            return Ok(fixed);
         }
     }
-    let base = if cfg!(windows) {
-        std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
-    } else if cfg!(target_os = "macos") {
-        std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Library/Application Support"))
-    } else {
-        std::env::var_os("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share"))
-            })
-    };
-    let dir = base
-        .context("não encontrei a pasta do usuário para guardar os dados")?
-        .join("DB Universal");
-    fs::create_dir_all(&dir)?;
-    println!("Seus dados vão ficar em: {}", dir.display());
-    Ok(dir)
+    // 3) Último recurso: ao lado do exe.
+    if let Some(exe_dir) = exe_dir {
+        if directory_writable(&exe_dir) {
+            return Ok(exe_dir);
+        }
+    }
+    bail!("não encontrei uma pasta onde guardar seus dados")
 }
 
 fn directory_writable(dir: &Path) -> bool {
@@ -23776,6 +24521,131 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    #[test]
+    fn item_meta_only_original_publisher_holder_cannot_change_cover() {
+        // A publicou, B guarda cópia (registro mais novo), C conhece os
+        // dois registros. B não troca a capa que os outros veem.
+        let root = std::env::temp_dir().join(format!(
+            "db-cover-owner-test-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let manifest = manifest_from_bytes("jogo.zip".into(), b"conteudo do jogo");
+        let a = rendezvous_test_identity(0x91);
+        let b = rendezvous_test_identity(0x92);
+        let c = rendezvous_test_identity(0x93);
+        let make = |name: &str, identity: &NodeIdentity| {
+            let package = root.join(name).join("data").join("package");
+            fs::create_dir_all(package.join("chunks")).unwrap();
+            LocalControl::new(
+                &package,
+                manifest.clone(),
+                availability_from_manifest(&manifest),
+                None,
+                &identity.node_id,
+                &identity.public_key,
+            )
+        };
+        let control_a = make("a", &a);
+        let control_b = make("b", &b);
+        let control_c = make("c", &c);
+        let catalog_record = |identity: &NodeIdentity, updated_at: u64| {
+            let mut record = CatalogRecord {
+                version: "db-catalog/1".into(),
+                title: manifest.name.clone(),
+                kind: manifest.kind.clone(),
+                content_hash: manifest.content_hash.clone(),
+                merkle_root: manifest.merkle_root.clone(),
+                size: manifest.size,
+                chunk_size: manifest.chunk_size,
+                chunks: manifest.chunks,
+                publisher: identity.public_key.clone(),
+                node_id: identity.node_id.clone(),
+                updated_at,
+                signature: String::new(),
+            };
+            record.signature =
+                sign_with(&identity.secret, &catalog_record_payload(&record)).unwrap();
+            KnownCatalogItem {
+                record,
+                source_address: String::new(),
+                source_public_key: identity.public_key.clone(),
+                source_node_id: identity.node_id.clone(),
+                last_seen: now_secs(),
+            }
+        };
+        // A é o registro mais antigo (publicador original); B, cópia depois.
+        for control in [&control_a, &control_b, &control_c] {
+            let mut records = control.catalog_records.lock().unwrap();
+            records.push(catalog_record(&a, 1_000));
+            records.push(catalog_record(&b, 2_000));
+        }
+        let png = test_png();
+        // B (semeando) tenta editar aqui: recusado, e sem botão na tela.
+        assert!(control_b
+            .set_item_meta(
+                &manifest.content_hash,
+                "capa do B",
+                Some(Some(png.clone())),
+                &b.secret,
+            )
+            .is_err());
+        assert!(!control_b.catalog_items()[0].can_edit_meta);
+        assert!(!control_c.catalog_items()[0].can_edit_meta);
+        assert!(control_a.catalog_items()[0].can_edit_meta);
+        // B forja meta assinada por ele, revisão altíssima: A e C recusam.
+        let mut forged = ItemMeta {
+            version: "db-item-meta/1".into(),
+            content_hash: manifest.content_hash.clone(),
+            publisher: b.public_key.clone(),
+            node_id: b.node_id.clone(),
+            description: "capa trocada pelo B".into(),
+            cover_hash: Some(hex_hash(hash(&png))),
+            cover_media_type: Some("image/png".into()),
+            cover_size: Some(png.len() as u64),
+            revision: 99,
+            updated_at: now_secs(),
+            signature: String::new(),
+        };
+        sign_item_meta(&mut forged, &b.secret).unwrap();
+        assert!(control_a
+            .import_item_meta(forged.clone(), Some(png.clone()))
+            .is_err());
+        assert!(control_c
+            .import_item_meta(forged, Some(png.clone()))
+            .is_err());
+        assert!(control_a.item_meta(&manifest.content_hash).is_none());
+        assert!(control_c.item_meta(&manifest.content_hash).is_none());
+        // A troca: propaga pra B e C, revisão crescente.
+        let record = control_a
+            .set_item_meta(
+                &manifest.content_hash,
+                "capa oficial",
+                Some(Some(png.clone())),
+                &a.secret,
+            )
+            .unwrap();
+        assert_eq!(record.revision, 1);
+        control_b
+            .import_item_meta(record.clone(), Some(png.clone()))
+            .unwrap();
+        control_c
+            .import_item_meta(record, Some(png.clone()))
+            .unwrap();
+        assert_eq!(control_c.catalog_items()[0].description, "capa oficial");
+        let edited = control_a
+            .set_item_meta(&manifest.content_hash, "capa oficial v2", None, &a.secret)
+            .unwrap();
+        assert_eq!(edited.revision, 2);
+        control_b
+            .import_item_meta(edited.clone(), Some(png.clone()))
+            .unwrap();
+        control_c.import_item_meta(edited, Some(png)).unwrap();
+        assert_eq!(control_b.catalog_items()[0].description, "capa oficial v2");
+        assert!(!control_b.catalog_items()[0].can_edit_meta);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     fn chat_test_control(
         root: &Path,
         name: &str,
@@ -23860,15 +24730,10 @@ mod tests {
         let now = now_secs();
 
         // Usuário comum posta no geral; gossip leva pro outro nó.
+        // Nick é o da conta/perfil, definido uma vez — não vai no envio.
+        control_user.set_chat_nick("bia-user").unwrap();
         let first = control_user
-            .chat_post_at(
-                "geral",
-                "message",
-                Some("bia-user"),
-                "oi pessoal!",
-                &user.secret,
-                now,
-            )
+            .chat_post_at("geral", "message", "oi pessoal!", &user.secret, now)
             .unwrap();
         assert_eq!(first.nick, "bia-user");
         let (messages_in, _) = control_master
@@ -23891,16 +24756,34 @@ mod tests {
             1
         );
 
-        // Forjada/adulterada é ignorada.
-        let second = control_user
-            .chat_post_at(
-                "geral",
-                "message",
-                None,
-                "segunda mensagem",
-                &user.secret,
+        // Trocar o nick depois de assinado quebra a assinatura: outro
+        // nó ignora — o texto do nick não manda, quem assinou manda.
+        let mut nick_forged = first.clone();
+        nick_forged.nick = "rafael".into();
+        assert!(validate_chat_message(&nick_forged, now).is_err());
+        let (messages_in, _) = control_master
+            .chat_merge_bundle_at(
+                ChatSyncBundle {
+                    messages: vec![nick_forged],
+                    moderation: Vec::new(),
+                },
+                &master.secret,
                 now,
             )
+            .unwrap();
+        assert_eq!(messages_in, 0);
+        // E na tela o nick exibido é o do perfil assinado do autor,
+        // mesmo que a mensagem antiga traga outro texto de nick.
+        let profile = control_user
+            .set_my_profile(Some("bia-oficial"), None, &user.secret)
+            .unwrap();
+        control_master.import_profile(profile, None).unwrap();
+        let view = control_master.chat_view_at(&master.secret, now).unwrap();
+        assert_eq!(view["geral"][0]["nick"], "bia-oficial");
+
+        // Forjada/adulterada é ignorada.
+        let second = control_user
+            .chat_post_at("geral", "message", "segunda mensagem", &user.secret, now)
             .unwrap();
         let mut forged = second.clone();
         forged.body = "mensagem trocada por outro".into();
@@ -23919,17 +24802,11 @@ mod tests {
 
         // Aviso oficial: usuário comum não publica; master sim, e fixa.
         assert!(control_user
-            .chat_post_at("geral", "notice", None, "aviso falso", &user.secret, now)
+            .chat_post_at("geral", "notice", "aviso falso", &user.secret, now)
             .is_err());
+        control_master.set_chat_nick("rafael").unwrap();
         control_master
-            .chat_post_at(
-                "geral",
-                "notice",
-                Some("rafael"),
-                "versão nova no ar!",
-                &master.secret,
-                now,
-            )
+            .chat_post_at("geral", "notice", "versão nova no ar!", &master.secret, now)
             .unwrap();
         control_user
             .chat_merge_bundle_at(control_master.chat_public_bundle(), &user.secret, now)
@@ -23944,7 +24821,6 @@ mod tests {
                 .chat_post_at(
                     "geral",
                     "message",
-                    None,
                     &format!("mensagem {index}"),
                     &user.secret,
                     now,
@@ -23952,7 +24828,7 @@ mod tests {
                 .unwrap();
         }
         assert!(control_user
-            .chat_post_at("geral", "message", None, "spam demais", &user.secret, now)
+            .chat_post_at("geral", "message", "spam demais", &user.secret, now)
             .is_err());
         fs::remove_dir_all(root).unwrap();
     }
@@ -23984,15 +24860,9 @@ mod tests {
         let now = now_secs();
 
         // ADM posta na sala cifrada: nada em texto claro no registro.
+        control_b.set_chat_nick("bia").unwrap();
         let message = control_b
-            .chat_post_at(
-                "adms",
-                "message",
-                Some("bia"),
-                "segredo do conselho",
-                &adm_b.secret,
-                now,
-            )
+            .chat_post_at("adms", "message", "segredo do conselho", &adm_b.secret, now)
             .unwrap();
         assert!(message.body.is_empty());
         assert!(!message.ciphertext.is_empty());
@@ -24010,14 +24880,7 @@ mod tests {
 
         // Usuário comum: não posta, não vê a sala e não abre o cifrado.
         assert!(control_common
-            .chat_post_at(
-                "adms",
-                "message",
-                Some("curioso"),
-                "oi?",
-                &common.secret,
-                now
-            )
+            .chat_post_at("adms", "message", "oi?", &common.secret, now)
             .is_err());
         control_common
             .chat_merge_bundle_at(control_b.chat_adm_bundle(), &common.secret, now)
@@ -24058,15 +24921,9 @@ mod tests {
         let now = now_secs();
 
         // Mensagem ofensiva viaja; não-ADM não apaga; ADM apaga e some.
+        control_offender.set_chat_nick("zoeiro").unwrap();
         let offensive = control_offender
-            .chat_post_at(
-                "geral",
-                "message",
-                Some("zoeiro"),
-                "ofensa aqui",
-                &offender.secret,
-                now,
-            )
+            .chat_post_at("geral", "message", "ofensa aqui", &offender.secret, now)
             .unwrap();
         for (control, identity) in [(&control_master, &master), (&control_b, &adm_b)] {
             control
@@ -24124,24 +24981,10 @@ mod tests {
             .chat_merge_bundle_at(control_b.chat_public_bundle(), &offender.secret, now)
             .unwrap();
         assert!(control_offender
-            .chat_post_at(
-                "geral",
-                "message",
-                None,
-                "ainda falo",
-                &offender.secret,
-                now + 10
-            )
+            .chat_post_at("geral", "message", "ainda falo", &offender.secret, now + 10)
             .is_err());
         control_offender
-            .chat_post_at(
-                "geral",
-                "message",
-                None,
-                "voltei",
-                &offender.secret,
-                now + 3601,
-            )
+            .chat_post_at("geral", "message", "voltei", &offender.secret, now + 3601)
             .unwrap();
 
         // Banimento permanente por ADM sozinho espera o quórum.
@@ -24178,7 +25021,6 @@ mod tests {
             .chat_post_at(
                 "geral",
                 "message",
-                None,
                 "ainda não",
                 &offender.secret,
                 now + 3710,
@@ -24193,14 +25035,7 @@ mod tests {
             .chat_merge_bundle_at(control_c.chat_public_bundle(), &offender.secret, now + 3720)
             .unwrap();
         assert!(control_offender
-            .chat_post_at(
-                "geral",
-                "message",
-                None,
-                "posso?",
-                &offender.secret,
-                now + 3730
-            )
+            .chat_post_at("geral", "message", "posso?", &offender.secret, now + 3730)
             .is_err());
         // …mas continua baixando/usando o DB normalmente.
         assert!(control_offender
@@ -24229,14 +25064,7 @@ mod tests {
             )
             .unwrap();
         control_offender
-            .chat_post_at(
-                "geral",
-                "message",
-                None,
-                "obrigado",
-                &offender.secret,
-                now + 3750,
-            )
+            .chat_post_at("geral", "message", "obrigado", &offender.secret, now + 3750)
             .unwrap();
         fs::remove_dir_all(root).unwrap();
     }
@@ -25487,7 +26315,7 @@ mod tests {
 
     #[test]
     fn update_version_parse_compare_and_info() {
-        assert_eq!(APP_VERSION, "0.3.0");
+        assert_eq!(APP_VERSION, "0.5.0");
         assert_eq!(parse_version("0.3.0"), Some((0, 3, 0)));
         assert_eq!(parse_version("v0.4.0"), Some((0, 4, 0)));
         assert_eq!(parse_version("lixo"), None);
@@ -25529,6 +26357,176 @@ mod tests {
         assert_eq!(info["checked"], false);
         assert_eq!(info["update_available"], false);
         assert!(info["latest"].is_null());
+    }
+
+    fn make_zip(entries: &[(&str, &[u8], bool)]) -> Vec<u8> {
+        use std::io::Write as _;
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for (name, data, deflate) in entries {
+            let offset = out.len() as u32;
+            let (method, payload): (u16, Vec<u8>) = if *deflate {
+                let mut encoder =
+                    flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+                encoder.write_all(data).unwrap();
+                (8, encoder.finish().unwrap())
+            } else {
+                (0, data.to_vec())
+            };
+            out.extend_from_slice(b"PK\x03\x04");
+            out.extend_from_slice(&20_u16.to_le_bytes());
+            out.extend_from_slice(&0_u16.to_le_bytes());
+            out.extend_from_slice(&method.to_le_bytes());
+            out.extend_from_slice(&0_u32.to_le_bytes()); // hora/data
+            out.extend_from_slice(&0_u32.to_le_bytes()); // crc (não conferimos)
+            out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0_u16.to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(&payload);
+
+            central.extend_from_slice(b"PK\x01\x02");
+            central.extend_from_slice(&20_u16.to_le_bytes());
+            central.extend_from_slice(&20_u16.to_le_bytes());
+            central.extend_from_slice(&0_u16.to_le_bytes());
+            central.extend_from_slice(&method.to_le_bytes());
+            central.extend_from_slice(&0_u32.to_le_bytes());
+            central.extend_from_slice(&0_u32.to_le_bytes());
+            central.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            central.extend_from_slice(&0_u16.to_le_bytes()); // extra
+            central.extend_from_slice(&0_u16.to_le_bytes()); // comentário
+            central.extend_from_slice(&0_u16.to_le_bytes()); // disco
+            central.extend_from_slice(&0_u16.to_le_bytes()); // atributos internos
+            central.extend_from_slice(&0_u32.to_le_bytes()); // atributos externos
+            central.extend_from_slice(&offset.to_le_bytes());
+            central.extend_from_slice(name.as_bytes());
+        }
+        let central_offset = out.len() as u32;
+        let central_size = central.len() as u32;
+        out.extend_from_slice(&central);
+        out.extend_from_slice(b"PK\x05\x06");
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&central_size.to_le_bytes());
+        out.extend_from_slice(&central_offset.to_le_bytes());
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn update_extracts_program_from_zip_and_tar_gz() {
+        use std::io::Write as _;
+        let program = b"MZ-programa-novo-de-teste".repeat(100);
+        let zip = make_zip(&[
+            ("LEIA-ME.md", b"oi", false),
+            ("DB Universal.exe", &program, true),
+        ]);
+        assert_eq!(
+            extract_program_from_archive(&zip, "windows").unwrap(),
+            program
+        );
+        // Pacote sem o programa / lixo: erro, nada quebra.
+        let zip_sem = make_zip(&[("LEIA-ME.md", b"oi", false)]);
+        assert!(extract_program_from_archive(&zip_sem, "windows").is_err());
+        assert!(extract_program_from_archive(b"lixo", "windows").is_err());
+
+        // tar.gz com o programa do Linux.
+        let linux_program = b"\x7fELF-programa-linux".repeat(100);
+        let mut tar = Vec::new();
+        let mut header = [0_u8; 512];
+        header[..12].copy_from_slice(b"DB Universal");
+        let size_octal = format!("{:011o}\0", linux_program.len());
+        header[124..136].copy_from_slice(size_octal.as_bytes());
+        tar.extend_from_slice(&header);
+        tar.extend_from_slice(&linux_program);
+        tar.resize(tar.len() + (512 - linux_program.len() % 512) % 512, 0);
+        tar.extend_from_slice(&[0_u8; 1024]);
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(&tar).unwrap();
+        let archive = gz.finish().unwrap();
+        assert_eq!(
+            extract_program_from_archive(&archive, "linux").unwrap(),
+            linux_program
+        );
+    }
+
+    #[test]
+    fn move_data_safely_preserves_account_and_refuses_mixing() {
+        let base = std::env::temp_dir().join(format!("db-move-test-{}", now_secs()));
+        let from = base.join("antigo");
+        let to = base.join("disco-grande");
+        fs::create_dir_all(from.join("data/package/chunks")).unwrap();
+        fs::write(from.join("data/master-identity.vault"), b"cofre-da-conta").unwrap();
+        fs::write(
+            from.join("data/package/chunks/00000000.chunk"),
+            vec![7_u8; 5000],
+        )
+        .unwrap();
+        fs::write(from.join("peers.json"), b"[]").unwrap();
+
+        move_data_safely(&from, &to).unwrap();
+        assert_eq!(
+            fs::read(to.join("data/master-identity.vault")).unwrap(),
+            b"cofre-da-conta"
+        );
+        assert_eq!(
+            fs::read(to.join("data/package/chunks/00000000.chunk"))
+                .unwrap()
+                .len(),
+            5000
+        );
+        assert!(to.join("peers.json").exists());
+        // Origem intacta (reserva), nunca apagada.
+        assert!(from.join("data/master-identity.vault").exists());
+
+        // Destino com outra conta: recusa sem tocar em nada.
+        let other = base.join("outra-conta");
+        fs::create_dir_all(other.join("data")).unwrap();
+        fs::write(other.join("data/master-identity.vault"), b"outro-cofre").unwrap();
+        assert!(move_data_safely(&from, &other).is_err());
+        assert_eq!(
+            fs::read(other.join("data/master-identity.vault")).unwrap(),
+            b"outro-cofre"
+        );
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn staged_swap_replaces_program_and_keeps_data() {
+        let base = std::env::temp_dir().join(format!("db-swap-test-{}", now_secs()));
+        fs::create_dir_all(base.join("data")).unwrap();
+        fs::write(base.join("data/master-identity.vault"), b"cofre").unwrap();
+        let exe_name = if cfg!(windows) {
+            "DB Universal.exe"
+        } else {
+            "DB Universal"
+        };
+        let target = base.join(exe_name);
+        fs::write(&target, b"programa-antigo").unwrap();
+        stage_program_swap(b"programa-novo", &target, false).unwrap();
+        // O ajudante roda em segundo plano: espera a troca acontecer.
+        let mut swapped = false;
+        for _ in 0..100 {
+            if fs::read(&target)
+                .map(|bytes| bytes == b"programa-novo")
+                .unwrap_or(false)
+            {
+                swapped = true;
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(swapped, "ajudante não trocou o programa");
+        assert_eq!(
+            fs::read(base.join("data/master-identity.vault")).unwrap(),
+            b"cofre"
+        );
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]

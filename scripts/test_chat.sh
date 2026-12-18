@@ -52,9 +52,13 @@ PID_A=$!
 PID_B=$!
 wait_port "$PORT_A"; wait_port "$PORT_B"
 curl -fsS "http://127.0.0.1:$PORT_A/" > "$TMP/ui.html"
-grep -q "💬 Chat" "$TMP/ui.html"
+grep -q "<h2>Chat</h2>" "$TMP/ui.html"
+grep -q "data-nav=\"chat\"" "$TMP/ui.html"
 grep -q "chatTabAdms" "$TMP/ui.html"
 grep -q "Histórico de moderação" "$TMP/ui.html"
+# Sem campo editável de nick no chat: identidade fixa do perfil.
+grep -q "Você fala como" "$TMP/ui.html"
+! grep -q 'id="chatNick"' "$TMP/ui.html"
 # API pública continua somente leitura; sala de ADMs sem assinatura = 403.
 CODE="$(curl -sS -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$PORT_A/api/v1/chat")"
 [[ "$CODE" == "405" ]]
@@ -90,9 +94,13 @@ def sync(base, peer):
 assert view(base_a)["i_am_master"] is True
 assert view(base_b)["i_am_adm"] is False
 
-# B posta no geral; A puxa pelo gossip e vê com o nick assinado.
-code, sent = post(base_b, {"room": "geral", "nick": "bia", "text": "oi pessoal!"})
+# Nick se define uma vez no perfil. B posta tentando mandar outro nick
+# no envio (fingir ser o rafael): o campo é ignorado, sai o do perfil.
+code, prof = call(base_b, "POST", "/local/v1/profile", json.dumps({"nick": "bia"}).encode())
+assert code == 200, prof
+code, sent = post(base_b, {"room": "geral", "nick": "rafael", "text": "oi pessoal!"})
 assert code == 200, sent
+assert view(base_b)["nick"] == "bia"
 sync(base_a, peer_b)
 geral_a = view(base_a)["geral"]
 assert [m["text"] for m in geral_a] == ["oi pessoal!"] and geral_a[0]["nick"] == "bia", geral_a
@@ -100,7 +108,9 @@ assert [m["text"] for m in geral_a] == ["oi pessoal!"] and geral_a[0]["nick"] ==
 # Aviso oficial só do master, fixado pros dois depois do gossip.
 code, err = post(base_b, {"room": "geral", "kind": "notice", "text": "aviso falso"})
 assert code == 400, err
-code, _ = post(base_a, {"room": "geral", "kind": "notice", "nick": "rafael", "text": "versão nova no ar!"})
+code, prof = call(base_a, "POST", "/local/v1/profile", json.dumps({"nick": "rafael"}).encode())
+assert code == 200, prof
+code, _ = post(base_a, {"room": "geral", "kind": "notice", "text": "versão nova no ar!"})
 assert code == 200
 sync(base_b, peer_a)
 assert view(base_b)["notice"]["text"] == "versão nova no ar!"

@@ -277,7 +277,7 @@ dependencies = [
 
 [[package]]
 name = "db-fase0"
-version = "0.3.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "argon2",
@@ -285,6 +285,7 @@ dependencies = [
  "clap",
  "curve25519-dalek",
  "ed25519-dalek",
+ "flate2",
  "hex",
  "libc",
  "rand",

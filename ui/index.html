@@ -305,7 +305,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0d1015;border:1px so
 .chat-mod{display:inline-flex;gap:5px;flex-wrap:wrap;margin-left:6px}
 .chat-mod button{padding:1px 8px;font-size:11.5px;border-radius:99px}
 .chat-form{display:flex;gap:8px;padding:12px 16px;border-top:1px solid var(--line);flex-wrap:wrap}
-#chatNick{width:140px}#chatText{flex:1;min-width:200px}
+#chatText{flex:1;min-width:200px}.chat-as{display:flex;align-items:center;gap:6px;color:var(--muted);font-size:13px;white-space:nowrap}.chat-as b{color:var(--text)}
 #chatModeration{padding:0 16px 12px}
 #chatModeration:empty{padding:0}
 
@@ -497,7 +497,8 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0d1015;border:1px so
  <main class="content">
   <div class="update-banner" id="updateBanner" hidden>
    <span id="updateBannerText"></span>
-   <a id="updateBannerLink" href="#" target="_blank" rel="noopener">Baixar a versão nova</a>
+   <button type="button" class="primary" id="updateNowBtn">Atualizar agora</button>
+   <a id="updateBannerLink" href="#" target="_blank" rel="noopener">baixar manualmente</a>
    <button type="button" class="ghost" id="updateBannerClose" aria-label="Fechar aviso de atualização">Fechar</button>
   </div>
   <section class="screen active" id="loja" data-screen="loja"><div class="screen-inner">
@@ -550,7 +551,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0d1015;border:1px so
       <div class="step"><b>2. O DB prepara</b><p>Divide, confere se está tudo íntegro e guarda os pedaços.</p></div>
       <div class="step"><b>3. Fica na loja</b><p>O arquivo aparece na vitrine, pronto para baixar quando precisar.</p></div>
     </div></div></section>
-  <section class="screen" id="chat" data-screen="chat"><div class="screen-inner" style="max-width:none"><div class="screen-head"><div><h2>Chat</h2><p>Conversa da comunidade viajando entre os computadores, sem servidor central. Cada mensagem é assinada pelo nick de quem mandou.</p></div></div>
+  <section class="screen" id="chat" data-screen="chat"><div class="screen-inner" style="max-width:none"><div class="screen-head"><div><h2>Chat</h2><p>Conversa da comunidade viajando entre os computadores, sem servidor central. Cada mensagem sai com o nick do seu perfil e é assinada pela sua conta — não dá pra mandar fingindo ser outra pessoa.</p></div></div>
 <div id="chatNotice" class="chat-notice" hidden></div>
 <div class="chat-layout">
   <div class="chat-rooms" role="tablist" aria-label="Salas">
@@ -563,7 +564,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0d1015;border:1px so
     <p class="meta" id="chatBlock" hidden style="padding:8px 16px 0"></p>
     <div id="chatMessages" class="chat-messages" aria-live="polite"><p class="meta">Carregando a conversa…</p></div>
     <form id="chatForm" class="chat-form">
-      <input id="chatNick" placeholder="Seu nick" aria-label="Seu nick no chat" maxlength="40" autocomplete="off">
+      <span class="chat-as">Você fala como <b id="chatMyNick">seu perfil</b> <button type="button" class="ghost" id="chatChangeNick" title="O nick é o do seu perfil e vale pra tudo: chat, loja e perfil público">trocar no perfil</button></span>
       <input id="chatText" placeholder="Escreva sua mensagem e aperte Enter…" aria-label="Sua mensagem" maxlength="1000" autocomplete="off">
       <button class="primary" type="submit">Enviar</button>
       <button type="button" id="chatNoticeButton" hidden title="Publica um aviso oficial fixado no topo do chat e da loja">Aviso oficial</button>
@@ -737,6 +738,18 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0d1015;border:1px so
       <button id="saveLimit" type="button" disabled>Salvar limite</button>
       <button id="clearLimit" class="ghost" type="button" disabled>Sem limite</button>
     </div>
+    <div class="limit" style="flex-wrap:wrap">
+      <label>Onde ficam seus arquivos</label>
+      <span id="storagePath">—</span>
+      <span id="storageFree"></span>
+    </div>
+    <div class="limit" style="flex-wrap:wrap">
+      <label for="storageNewPath">Mudar para outro disco/pasta</label>
+      <input id="storageNewPath" type="text" placeholder="Ex.: D:\DB Universal" style="flex:1;min-width:220px">
+      <button id="storagePick" type="button" class="ghost">Escolher pasta…</button>
+      <button id="storageMove" type="button">Mudar de lugar</button>
+    </div>
+    <p id="storageHint" style="margin:6px 0 0">A mudança copia e confere tudo antes de trocar; se algo falhar, continua no lugar antigo. Sua conta vai junto.</p>
   </div></div></div></section>
  </main>
 
@@ -1165,8 +1178,6 @@ async function dirHandleFor(root,path,create){
 function updateStatusBar(){
  const active=[...downloads.values()].filter(d=>!d.done);
  $("#sbDownloads").textContent=active.length?active.length+" download(s) ativo(s)":"Nenhum download ativo";
- const nick=($("#chatNick").value||"").trim();
- if(nick){$("#topNick").textContent=nick;$("#topAvatar").textContent=nick[0].toUpperCase()}
  const bal=$("#creditBalance").textContent;
  if(bal&&bal!=="—")$("#topCredits").textContent=bal;
  if(proData&&proData.status&&proData.status.level)
@@ -1730,8 +1741,7 @@ function drawChat(){
  $("#chatTabGeral").classList.toggle("active",chatRoom==="geral");$("#chatRoomName").textContent=chatRoom==="geral"?"Geral":"ADMs";
  $("#chatTabAdms").classList.toggle("active",chatRoom==="adms");
  $("#chatNoticeButton").hidden=!c.i_am_adm;
- const nickInput=$("#chatNick");
- if(c.nick&&document.activeElement!==nickInput)nickInput.value=c.nick;
+ $("#chatMyNick").textContent=c.nick||"seu perfil";
  const block=$("#chatBlock");
  if(c.my_block){block.hidden=false;block.textContent="Você está "+c.my_block+" e não pode postar agora. Baixar arquivos continua normal."}
  else block.hidden=true;
@@ -1789,12 +1799,13 @@ function drawChat(){
 async function sendChat(kind="message"){
  const text=$("#chatText").value.trim();if(!text)return;
  try{
-  await localPost("/local/v1/chat",{room:kind==="notice"?"geral":chatRoom,kind,nick:$("#chatNick").value.trim(),text});
+  await localPost("/local/v1/chat",{room:kind==="notice"?"geral":chatRoom,kind,text});
   $("#chatText").value="";await loadChat();
   if(kind==="notice")toast("Aviso oficial publicado 📢");
  }catch(e){notice("Não consegui enviar: "+e.message,"bad")}
 }
 $("#chatForm").onsubmit=e=>{e.preventDefault();sendChat("message")};
+$("#chatChangeNick").onclick=()=>{loadMyProfile().then(p=>{if(p)openProfile(p.public_key);else showScreen("perfil")})};
 $("#chatNoticeButton").onclick=()=>sendChat("notice");
 $("#chatTabGeral").onclick=()=>{chatRoom="geral";drawChat()};
 $("#chatTabAdms").onclick=()=>{chatRoom="adms";drawChat()};
@@ -2062,7 +2073,7 @@ function drawProfile(){
   $("#profileNickForm").onsubmit=async e=>{
    e.preventDefault();
    try{profileData=await localPost("/local/v1/profile",{nick:$("#profileNick").value});
-    $("#chatNick").value=profileData.nick;toast("Nick salvo ✓");drawProfile();loadMyProfile();}
+    $("#chatMyNick").textContent=profileData.nick;toast("Nick salvo ✓ Vale pro chat, pra loja e pro perfil.");drawProfile();loadMyProfile();loadChat();}
    catch(err){notice("Não consegui salvar o nick: "+err.message,"bad")}
   };
  }
@@ -2451,12 +2462,48 @@ async function loadComments(hash){
 
 function showUpdateBanner(info){
  const banner=$("#updateBanner");if(!banner)return;
- $("#updateBannerText").textContent="Tem uma versão nova do DB Universal ("+(info.latest||"nova")+"). Você está na "+(info.current||"atual")+".";
+ $("#updateBannerText").textContent="Tem uma versão nova do DB Universal ("+(info.latest||"nova")+"). Você está na "+(info.current||"atual")+". Um clique e ele atualiza sozinho — sua conta fica.";
  const link=$("#updateBannerLink");
- const url=info.download_url||info.url||"";
+ const url=info.url||info.download_url||"";
  if(/^https?:\/\//.test(url)){link.href=url;link.hidden=false}else link.hidden=true;
  banner.hidden=false;
 }
+$("#updateNowBtn").onclick=async()=>{
+ const btn=$("#updateNowBtn");btn.disabled=true;btn.textContent="Baixando a versão nova…";
+ try{
+  const r=await localPost("/local/v1/update-now",{});
+  $("#updateBannerText").textContent=r.message||"Atualizando… o programa vai fechar e abrir sozinho.";
+  btn.textContent="Atualizando…";
+  const wait=setInterval(async()=>{try{const info=await getJson("/local/v1/update-check");if(info.current&&!info.update_available){clearInterval(wait);location.reload()}}catch{}},3000);
+ }catch(e){
+  btn.disabled=false;btn.textContent="Atualizar agora";
+  $("#updateBannerText").textContent="Não consegui atualizar agora: "+e.message+" Sua versão atual continua funcionando.";
+ }
+};
+async function loadStorage(){
+ try{
+  const info=await getJson("/local/v1/storage");
+  $("#storagePath").textContent=info.path;
+  $("#storageFree").textContent=(info.free_bytes!=null?"· "+bytes(info.free_bytes)+" livres neste disco":"")+" · usando "+bytes(info.used_bytes||0);
+ }catch{}
+}
+$("#storagePick").onclick=async()=>{
+ try{const r=await localPost("/local/v1/storage/pick",{});if(r.path)$("#storageNewPath").value=r.path}
+ catch(e){toast(e.message)}
+};
+$("#storageMove").onclick=async()=>{
+ const path=$("#storageNewPath").value.trim();
+ if(!path){toast("Escolha a pasta nova primeiro.");return}
+ const btn=$("#storageMove");btn.disabled=true;btn.textContent="Copiando e conferindo…";
+ try{
+  const r=await localPost("/local/v1/storage/move",{path});
+  $("#storageHint").textContent=r.message||"Pronto! Feche e abra o programa de novo.";
+  btn.textContent="Pronto";
+ }catch(e){
+  btn.disabled=false;btn.textContent="Mudar de lugar";
+  $("#storageHint").textContent=e.message;
+ }
+};
 $("#updateBannerClose").onclick=()=>{
  updateBannerDismissed=true;$("#updateBanner").hidden=true;
 };
@@ -2487,6 +2534,7 @@ function showScreen(name){
  if(el)el.scrollTop=0;
 }
 document.querySelectorAll("[data-nav]").forEach(b=>b.onclick=()=>{
+ if(b.dataset.nav==="meupc")loadStorage();
  if(b.dataset.nav==="perfil"){loadMyProfile().then(p=>{if(p)openProfile(p.public_key);else showScreen("perfil")});return}
  showScreen(b.dataset.nav);
 });
