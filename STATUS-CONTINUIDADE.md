@@ -1,5 +1,25 @@
 # DB Universal — Status de Continuidade
 
+## 2026-12-18 — v0.5.21 (não publicada) — contents vazio + casa primeiro
+- Causa provada do 401 do notebook Win7 "pc teste" (data já certa):
+  nó novo sem arquivos anuncia contents=[]; o Firebase apaga lista
+  vazia e as regras exigiam o campo em hasChildren. PUT descartável
+  no quadro real: contents=[] -> 401, contents=[hash] -> 200,
+  candidates CGNAT/privado aceitos. Correção: contents opcional em
+  firebase/database.rules.json (Rafael cola no console, 1 passo; com
+  isso o notebook anuncia mesmo na v0.5.20), leitura do quadro sem
+  contents = lista vazia, erro 401 nomeia o campo contents.
+- Mesma casa não sincronizava: candidates de casa existiam no
+  quadro (mesma /24), mas a sync tentava os públicos primeiro
+  (~11s de furo por tentativa inalcançável) e o catálogo velho
+  vinha antes do quadro. Agora endereço de casa primeiro
+  (sync_address_rank), quadro/casa antes do catálogo local, dedup
+  por endereço+node. Regra de firewall só conta se apontar pro exe
+  e porta atuais (regra velha virava "Permitido" mentiroso).
+- Testes: cargo 138/138, fmt limpo, PRESENCE_OK, NAT_RELAY_OK.
+  test_sync.sh falha numa corrida pré-existente (auto-sync adota
+  catálogo antes do sync manual; pending_founder_adoption).
+
 ## 2026-12-18 — v0.5.20 (não publicada) — anúncio com motivo + ajudante + casa
 - Notebook Win7 abriu a v0.5.19 mas não anunciava no quadro; a tela
   só dizia "confira a internet" e o detalhe morria no eprintln

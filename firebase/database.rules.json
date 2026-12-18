@@ -7,19 +7,19 @@
         "$other": {
           ".validate": false
         },
-        ".validate": "newData.hasChildren(['version','node_id','public_key','candidates','contents','issued_at','expires_at','nonce','signature'])",
+        ".validate": "newData.hasChildren(['version','node_id','public_key','candidates','issued_at','expires_at','nonce','signature'])",
         ".write": "(!newData.exists() && data.exists() && data.child('expires_at').val() * 1000 < now) || (newData.exists() && newData.child('node_id').val() === $node_id && newData.child('version').val() === 'db-rendezvous/1' && newData.child('expires_at').isNumber() && newData.child('expires_at').val() * 1000 > now && newData.child('expires_at').val() * 1000 < now + 600000 && newData.child('issued_at').isNumber() && newData.child('issued_at').val() * 1000 < now + 60000 && newData.child('issued_at').val() * 1000 > now - 600000)",
         "candidates": {
           "$i": {
             ".validate": "newData.isString() && newData.val().length <= 64"
           },
-          ".validate": "newData.hasChildren() && newData.numChildren() <= 8"
+          ".validate": "newData.hasChildren() && !newData.hasChild('8')"
         },
         "contents": {
           "$i": {
             ".validate": "newData.isString() && newData.val().length === 64"
           },
-          ".validate": "newData.numChildren() <= 128"
+          ".validate": "!newData.hasChild('128')"
         },
         "expires_at": {
           ".validate": "newData.isNumber()"
@@ -63,7 +63,7 @@
             "$i": {
               ".validate": "newData.isString() && newData.val().length <= 64"
             },
-            ".validate": "newData.hasChildren() && newData.numChildren() <= 8"
+            ".validate": "newData.hasChildren() && !newData.hasChild('8')"
           },
           "expires_at": {
             ".validate": "newData.isNumber()"

@@ -9901,6 +9901,9 @@ struct RendezvousAnnouncement {
     node_id: String,
     public_key: String,
     candidates: Vec<String>,
+    // Firebase apaga lista vazia: nó novo sem arquivos anuncia sem
+    // este campo. Ler sem contents = lista vazia, nunca inválido.
+    #[serde(default)]
     contents: Vec<String>,
     // Super peer: este computador também apresenta outros (endereço do
     // servidor de encontro dele). Vazio = só cliente. Assinado junto.
@@ -11241,6 +11244,32 @@ fn read_capped_string(response: ureq::Response, limit: usize) -> Result<String> 
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+/// Ordem de tentativa da sincronização: endereço de casa (mesma
+/// sub-rede) primeiro — é o caminho que sempre funciona entre dois
+/// PCs da mesma casa; depois público direto; relay/WSS por último.
+/// Antes o público vinha primeiro e cada tentativa inalcançável
+/// custava ~11s de furo, atrasando/impedindo o caminho de casa.
+fn sync_address_rank(address: &str) -> u8 {
+    if address.starts_with("wss://") {
+        return 4;
+    }
+    if address.starts_with("relay://") {
+        return 3;
+    }
+    if let Ok((host, _)) = parse_peer(address) {
+        if let Ok(ip) = host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<std::net::Ipv4Addr>()
+        {
+            if ip.is_private() && !ipv4_is_cgnat(ip) {
+                return 0;
+            }
+        }
+    }
+    1
+}
+
 fn candidate_is_usable(address: &str) -> bool {
     // SSRF: candidate de anúncio alheio faz este PC conectar sozinho.
     // Só IP literal (hostname pode resolver pra dentro), nunca
@@ -12331,10 +12360,24 @@ fn windows_firewall_outer_script(inner_encoded: &str, result_path: &Path) -> Str
     )
 }
 
-/// A regra já existe? (leitura não precisa de elevação)
+/// A saída do netsh mostra regra pro exe e porta atuais? Regra
+/// velha (exe movido/atualizado pra outra pasta) não libera nada —
+/// antes qualquer regra com o nome virava "Permitido ✓" mentiroso.
+fn firewall_rule_matches(output: &str, exe: &Path, p2p_port: u16) -> bool {
+    let lower = output.to_lowercase();
+    lower.contains("db universal")
+        && lower.contains(&exe.display().to_string().to_lowercase())
+        && lower.contains(&p2p_port.to_string())
+}
+
+/// A regra já existe pro exe atual? (leitura não precisa de elevação)
 fn windows_firewall_rule_exists() -> bool {
     #[cfg(windows)]
     {
+        let Ok(exe) = std::env::current_exe() else {
+            return false;
+        };
+        let port = P2P_LOCAL_PORT.load(Ordering::Relaxed) as u16;
         let output = hidden_command("netsh")
             .args([
                 "advfirewall",
@@ -12342,12 +12385,13 @@ fn windows_firewall_rule_exists() -> bool {
                 "show",
                 "rule",
                 "name=DB Universal",
+                "verbose",
             ])
             .output();
         return output
             .map(|out| {
                 out.status.success()
-                    && String::from_utf8_lossy(&out.stdout).contains("DB Universal")
+                    && firewall_rule_matches(&String::from_utf8_lossy(&out.stdout), &exe, port)
             })
             .unwrap_or(false);
     }
@@ -13586,6 +13630,12 @@ fn firebase_announce(base: &str, announcement: &RendezvousAnnouncement) -> Resul
         Err(error) => bail!("{}", announce_error_detail(&error)),
     };
     if response.status() >= 300 {
+        if announcement.contents.is_empty() {
+            bail!(
+                "o quadro de encontro recusou o anúncio (HTTP {}): campo contents vazio — as regras antigas do quadro exigem arquivo publicado pra anunciar; atualize as regras do Firebase (contents opcional)",
+                response.status()
+            );
+        }
         bail!(
             "o quadro de encontro recusou o anúncio (HTTP {})",
             response.status()
@@ -20802,6 +20852,7 @@ impl LocalControl {
     }
 
     /// Rodada automática: peers do catálogo local + encontro/super peers.
+    /// (ordenação de endereços em sync_address_rank)
     /// Banido/quarentena/pausa são respeitados; erro de um peer não para
     /// os outros.
     fn sync_known_peers(&self, secret: &str) -> SyncReport {
@@ -20810,21 +20861,31 @@ impl LocalControl {
             return total;
         }
         self.attest_super_peers(secret);
-        let mut peers = load_peer_catalog();
-        for peer in rendezvous_query_all(&self.rendezvous_servers_list(), None, &self.node_id) {
-            if !peers.iter().any(|known| known.address == peer.address) {
+        // Quadro e casa primeiro (endereço fresco); catálogo local
+        // depois, sem esconder peer do quadro atrás de endereço velho
+        // nem estourar o teto de nós da rodada com gente sumida.
+        let mut peers: Vec<KnownPeer> = Vec::new();
+        let mut push_peer = |peers: &mut Vec<KnownPeer>, peer: KnownPeer| {
+            if !peers
+                .iter()
+                .any(|known| known.address == peer.address && known.node_id == peer.node_id)
+            {
                 peers.push(peer);
             }
+        };
+        for peer in rendezvous_query_all(&self.rendezvous_servers_list(), None, &self.node_id) {
+            push_peer(&mut peers, peer);
         }
         // Bônus: quem está na mesma casa aparece mesmo sem quadro.
         if let Ok(lan_peers) = discover_peers() {
             for peer in lan_peers {
-                if peer.node_id != self.node_id
-                    && !peers.iter().any(|known| known.address == peer.address)
-                {
-                    peers.push(peer);
+                if peer.node_id != self.node_id {
+                    push_peer(&mut peers, peer);
                 }
             }
+        }
+        for peer in load_peer_catalog() {
+            push_peer(&mut peers, peer);
         }
         let banned = self.banned_node_ids();
         // Agrupa por computador: tenta os endereços dele em ordem
@@ -20847,15 +20908,7 @@ impl LocalControl {
                 .filter(|peer| &peer.node_id == node_id)
                 .map(|peer| peer.address.clone())
                 .collect();
-            addresses.sort_by_key(|address| {
-                if address.starts_with("wss://") {
-                    2
-                } else if address.starts_with("relay://") {
-                    1
-                } else {
-                    0
-                }
-            });
+            addresses.sort_by_key(|address| sync_address_rank(address));
             addresses.dedup();
             // Furo coordenado pelo quadro: avisa o outro PC pra
             // furar de volta ao mesmo tempo (sem roteador). Só vale
@@ -20909,14 +20962,11 @@ impl LocalControl {
                 }
             }
             attempt_addresses.sort_by_key(|address| {
-                if address.starts_with("wss://") {
-                    3
-                } else if address.starts_with("relay://") {
-                    2
-                } else if addresses.contains(address) {
-                    0
+                if addresses.contains(address) {
+                    sync_address_rank(address)
                 } else {
-                    1
+                    // Porta prevista: depois de direto/casa, antes de relay.
+                    2
                 }
             });
             for address in &attempt_addresses {
@@ -33032,6 +33082,50 @@ mod tests {
         assert!(peers.iter().any(|peer| {
             peer.address == format!("relay://198.51.100.5:7002/{}", identity.node_id)
         }));
+    }
+
+    #[test]
+    fn empty_contents_announcement_and_lan_first_sync_order() {
+        // Nó novo sem arquivos: Firebase apaga contents vazio do
+        // anúncio; quem lê o quadro aceita sem o campo (era o 401
+        // do notebook do Rafael).
+        let identity = rendezvous_test_identity(0x44);
+        let announcement = make_rendezvous_announcement(
+            &identity,
+            vec![
+                "192.168.1.20:7001".to_string(),
+                "203.0.113.9:4566".to_string(),
+            ],
+            vec![],
+        )
+        .unwrap();
+        let mut value = serde_json::to_value(&announcement).unwrap();
+        value.as_object_mut().unwrap().remove("contents");
+        let board = serde_json::json!({ identity.node_id.clone(): value }).to_string();
+        let peers = parse_firebase_board(&board, None, "outro");
+        assert!(peers.iter().any(|peer| peer.address == "203.0.113.9:4566"));
+        // Casa primeiro, público depois, relay/WSS por último.
+        let mut addresses = vec![
+            "203.0.113.9:4566".to_string(),
+            "relay://198.51.100.5:7002/abc".to_string(),
+            "192.168.1.20:7001".to_string(),
+            "wss://relay.example/abc".to_string(),
+        ];
+        addresses.sort_by_key(|address| sync_address_rank(address));
+        assert_eq!(addresses[0], "192.168.1.20:7001");
+        assert_eq!(addresses[1], "203.0.113.9:4566");
+        // Regra de firewall velha (outro exe) não conta como permitida.
+        let exe = Path::new("C:\\Users\\rafa\\Downloads\\DB Universal.exe");
+        assert!(firewall_rule_matches(
+            "Nome da regra: DB Universal\nPrograma: C:\\Users\\rafa\\Downloads\\DB Universal.exe\nPorta local: 7001",
+            exe,
+            7001
+        ));
+        assert!(!firewall_rule_matches(
+            "Nome da regra: DB Universal\nPrograma: C:\\pasta-velha\\DB Universal.exe\nPorta local: 7001",
+            exe,
+            7001
+        ));
     }
 
     #[test]
