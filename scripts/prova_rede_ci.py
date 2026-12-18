@@ -10,8 +10,10 @@ Nunca imprime endereços IP (o log do CI é público): qualquer linha de
 log do programa passa por sanitização antes de aparecer.
 """
 import hashlib
+import ipaddress
 import json
 import os
+import socket
 import pathlib
 import re
 import subprocess
@@ -26,7 +28,7 @@ WORK = ROOT / "target" / "prova-rede"
 BOARD = "https://db-universal-encontro-default-rtdb.firebaseio.com/rendezvous.json"
 TARGET_NODE_PREFIX = os.environ.get("PROVA_TARGET_NODE", "bc24d47e")
 TARGET_HASH_PREFIX = os.environ.get("PROVA_TARGET_HASH", "f0fd2f41")
-ALIVE_MINUTES = int(os.environ.get("PROVA_ALIVE_MINUTES", "12"))
+ALIVE_MINUTES = int(os.environ.get("PROVA_ALIVE_MINUTES", "10"))
 PORT = 17000
 BASE = f"http://127.0.0.1:{PORT}"
 
@@ -89,11 +91,43 @@ def catalog_items():
     return data.get("items", [])
 
 
-def sync_once():
-    code, data = call("POST", "/local/v1/sync", {}, timeout=120)
+def sync_once(peer=None):
+    body = {"peer": peer} if peer else {}
+    code, data = call("POST", "/local/v1/sync", body, timeout=120)
     report = data.get("report", {}) if isinstance(data, dict) else {}
     numeric = {k: v for k, v in report.items() if isinstance(v, (int, float))}
     return code, numeric
+
+
+def public_candidate(entry):
+    for cand in (entry or {}).get("candidates") or []:
+        host, _, port = cand.rpartition(":")
+        try:
+            ip = ipaddress.ip_address(host)
+        except ValueError:
+            continue
+        if ip.is_global:
+            return host, int(port)
+    return None
+
+
+def tcp_probe(label, target):
+    """Testa se a porta de pares do alvo aceita conexão da internet.
+    Nunca imprime o endereço, só o resultado."""
+    if not target:
+        log(f"sonda TCP ({label}): sem candidate público")
+        return
+    sock = socket.socket()
+    sock.settimeout(6)
+    started = time.time()
+    try:
+        sock.connect(target)
+        log(f"sonda TCP ({label}): CONECTOU em {time.time() - started:.1f}s")
+    except Exception as e:
+        log(f"sonda TCP ({label}): {type(e).__name__} "
+            f"após {time.time() - started:.1f}s")
+    finally:
+        sock.close()
 
 
 def main():
@@ -172,7 +206,7 @@ def main():
             code, _ = call("POST", "/local/v1/item-meta", {
                 "content_hash": own[0]["content_hash"],
                 "description": "Arquivo de teste do PC temporario do GitHub - pode baixar, Rafael!",
-                "category": "documento",
+                "category": "document",
             }, timeout=30)
             log(f"descrição/categoria do item de teste: HTTP {code}")
 
@@ -200,10 +234,17 @@ def main():
 
         log("NO TEMPORARIO VIVO - item 'Teste do PC temporario.txt' publicado")
 
-        # Sincroniza até o catálogo trazer o conteúdo alvo.
+        target = public_candidate(target_entry)
+        tcp_probe("antes do furo", target)
+
+        # Sincroniza até o catálogo trazer o conteúdo alvo, alternando
+        # sincronização geral e direta com o candidate público do alvo.
         target_item = None
-        for attempt in range(1, 19):
-            code, report = sync_once()
+        for attempt in range(1, 11):
+            peer = f"{target[0]}:{target[1]}" if target and attempt % 2 == 0 else None
+            code, report = sync_once(peer)
+            if attempt == 3:
+                tcp_probe("depois dos primeiros furos", target)
             items = catalog_items()
             found = [i for i in items
                      if i.get("content_hash", "").startswith(TARGET_HASH_PREFIX)]
