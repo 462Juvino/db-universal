@@ -553,6 +553,10 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0d1015;border:1px so
       </div>
       <button class="primary" id="chooseFile" type="button">Escolher arquivo</button>
       <button id="chooseFolder" type="button">Escolher pasta</button>
+      <div id="originalManual" hidden style="max-width:640px;margin:14px auto 0;text-align:left">
+        <p class="meta" style="margin:0 0 6px">O seletor não abriu? Cole aqui o caminho do arquivo ou da pasta (no Explorador de Arquivos: botão direito no item → “Copiar como caminho”) e clique em usar:</p>
+        <div style="display:flex;gap:8px"><input id="originalManualPath" type="text" placeholder="Ex.: D:\Jogos\3 Ninjas Kick Back.zip" style="flex:1" aria-label="Caminho do arquivo ou pasta"><button id="originalManualUse" type="button">Usar este caminho</button></div>
+      </div>
       <div class="cover-panel">
         <div class="cover-preview" id="coverPreview">Sem capa</div>
         <div>
@@ -678,6 +682,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0d1015;border:1px so
         <button class="ghost" id="replicaDecline" type="button">Não guardar cópias</button>
         <button id="replicaRun" type="button">Procurar itens precisando de cópia agora</button>
       </div>
+      <div id="replicaCategories" style="margin-top:14px"></div>
       <div id="replicaItems"></div>
     </div><div class="screen-head"><div><h2>Ajudar a rede e virar Pro</h2><p>Quem ajuda ganha selo no nick, baixa na frente da fila e ganha créditos em dobro. Nada é obrigatório.</p></div></div>
     <div class="panel">
@@ -969,8 +974,17 @@ function bindActions(){
  });
  document.querySelectorAll("[data-lib-item]").forEach(b=>b.onclick=()=>{selectedLibrary=b.dataset.libItem;draw()});
  document.querySelectorAll("[data-original-repoint]").forEach(b=>b.onclick=async e=>{e.stopPropagation();
-  try{notice("Escolha onde o arquivo está agora…","");await localPost("/local/v1/original/repoint",{content_hash:b.dataset.originalRepoint});toast("Apontado de novo ✓ item de volta no ar");refresh()}
-  catch(err){notice("Não consegui apontar: "+err.message,"bad")}});
+  const hash=b.dataset.originalRepoint;
+  const send=async path=>{await localPost("/local/v1/original/repoint",path?{content_hash:hash,path}:{content_hash:hash});toast("Apontado de novo ✓ item de volta no ar");refresh()};
+  try{notice("Abrindo o seletor do sistema (ele abre na frente desta janela)…","");await send()}
+  catch(err){
+   notice("Não consegui apontar: "+err.message,"bad");
+   if(b.parentElement.querySelector(".repoint-manual"))return;
+   const box=document.createElement("div");box.className="repoint-manual";box.style.cssText="display:flex;gap:8px;margin-top:8px;width:100%";
+   box.innerHTML='<input type="text" placeholder="Cole o caminho novo do arquivo/pasta" style="flex:1" aria-label="Caminho novo"><button type="button">Usar este caminho</button>';
+   box.querySelector("button").onclick=async ev=>{ev.stopPropagation();const v=box.querySelector("input").value.trim();if(!v)return;try{await send(v)}catch(e2){notice("Não consegui apontar: "+e2.message,"bad")}};
+   b.parentElement.appendChild(box);box.querySelector("input").focus();
+  }});
  document.querySelectorAll("[data-original-duplicate]").forEach(b=>b.onclick=async e=>{e.stopPropagation();
   try{notice("Duplicando pro DB, conferindo os pedaços…","");await localPost("/local/v1/original/duplicate",{content_hash:b.dataset.originalDuplicate});toast("Duplicado pro DB ✓ agora pode mover o original");refresh()}
   catch(err){notice("Não consegui duplicar: "+err.message,"bad")}});
@@ -1372,6 +1386,13 @@ function drawReplication(){
   const gb=Math.max(1,Math.min(100,Math.round(r.limit_bytes/(1024**3))));
   $("#replicaLimit").value=gb;$("#replicaLimitValue").textContent=gb+" GB";
  }
+ const cats=r.categories||[];
+ $("#replicaCategories").innerHTML=cats.length?("<b>Quais tipos seu computador aceita hospedar?</b><p class=\"meta\" style=\"margin:4px 0 8px\">Vale pras cópias novas, dentro do limite de espaço acima. Cópia já guardada fora do filtro só sai quando outra cópia existir na rede — cópia única nunca é apagada."+(r.held_out_of_filter?(" <b>"+r.held_out_of_filter+" cópia(s) fora do filtro ainda guardada(s) aqui</b> esperando outra cópia."):"")+"</p>"+cats.map(c=>`<label style="display:inline-block;margin:0 14px 8px 0"><input type="checkbox" data-replica-cat="${esc(c.id)}" ${c.enabled?"checked":""}> ${esc(c.label)}</label>`).join("")):"";
+ document.querySelectorAll("[data-replica-cat]").forEach(cb=>cb.onchange=async()=>{
+  const enabled=[...document.querySelectorAll("[data-replica-cat]:checked")].map(x=>x.dataset.replicaCat);
+  try{replicaData=await localPost("/local/v1/replication",{action:"categories",categories:enabled});drawReplication();toast("Filtro de hospedagem salvo ✓")}
+  catch(e){notice("Não consegui salvar o filtro: "+e.message,"bad");loadReplication()}
+ });
  $("#replicaItems").innerHTML=(r.items||[]).length?r.items.map(i=>`<p style="margin:6px 0">🗂️ <b>${esc(i.title)}</b> — ${i.copies_on_network} cópia(s) na rede, meta ${i.replica_target}${i.auto_replica?" · guardado aqui ✓":i.remote?" · guardado em outro PC":""}</p>`).join(""):"<p>Nenhum item conhecido ainda.</p>";
 }
 async function loadReplication(){
@@ -1641,18 +1662,21 @@ $("#editMetaSave").onclick=async()=>{
 const drop=$("#dropZone"),input=$("#fileInput");
 const addMode=()=>document.querySelector('input[name="addMode"]:checked')?.value||"duplicate";
 document.querySelectorAll('input[name="addMode"]').forEach(r=>r.onchange=()=>{
- $("#addModeHint").textContent=addMode()==="original"?"No modo original, use os botões Escolher arquivo/pasta (o programa abre o seletor do sistema pra saber onde o arquivo mora). Arrastar pra cá continua duplicando.":"";
+ const orig=addMode()==="original";
+ $("#addModeHint").textContent=orig?"No modo original, use os botões Escolher arquivo/pasta (o programa abre o seletor do sistema pra saber onde o arquivo mora). Se o seletor não aparecer, cole o caminho no campo abaixo. Arrastar pra cá continua duplicando.":"";
+ const man=$("#originalManual");if(man)man.hidden=!orig;
 });
-async function addOriginal(kind){
+async function addOriginal(kind,path){
  try{
-  notice("Escolha no seletor do sistema…","");
-  const r=await localPost("/local/v1/original/add",{kind});
+  notice(path?"Conferindo o caminho…":"Abrindo o seletor do sistema (ele abre na frente desta janela)…","");
+  const r=await localPost("/local/v1/original/add",path?{kind,path}:{kind});
   toast("“"+r.title+"” entrou usando o arquivo onde ele está ✓");
   if(r.content_hash)await applyPendingMeta(r.content_hash).catch(e=>notice("O item entrou, mas a capa não: "+e.message,"bad"));
   refresh();
  }catch(e){notice("Não consegui adicionar: "+e.message,"bad")}
 }
 $("#chooseFile").onclick=()=>{if(addMode()==="original")addOriginal("file");else input.click()};
+$("#originalManualUse").onclick=()=>{const v=$("#originalManualPath").value.trim();if(!v){notice("Cole o caminho do arquivo ou da pasta primeiro.","bad");return}addOriginal("file",v)};
 input.onchange=()=>{if(input.files.length){suggestCategoryFor(input.files[0].name);uploadFiles([...input.files])}input.value=""};
 ["dragenter","dragover"].forEach(ev=>drop.addEventListener(ev,e=>{e.preventDefault();drop.classList.add("over")}));
 ["dragleave","drop"].forEach(ev=>drop.addEventListener(ev,e=>{e.preventDefault();drop.classList.remove("over")}));

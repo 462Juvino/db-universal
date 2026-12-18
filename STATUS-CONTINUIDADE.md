@@ -1,5 +1,26 @@
 # DB Universal — Status de Continuidade
 
+## 2026-12-18 — v0.5.5 (não publicada)
+- Seletor nativo ("Usar o arquivo onde ele está", Meu PC, Apontar de
+  novo) não abria na frente no Windows do Rafael: diálogo sem janela
+  dona abria atrás do navegador e erro era silencioso ("nenhum arquivo
+  escolhido" pra tudo). Correção: dona invisível TopMost + Activate,
+  ShowDialog(dona), -EncodedCommand (sem acento/aspa na linha de
+  comando), cancelar ≠ não abriu com erro claro na tela, e reserva
+  manual sempre visível: campo pra colar caminho (aceita aspas do
+  "Copiar como caminho") no Adicionar e no Apontar de novo.
+- Filtro de hospedagem por categoria (pedido do Rafael): em Cópias na
+  rede, liga/desliga por categoria (todas ligadas por padrão, incl.
+  "Sem categoria"), salvo em data/replica-categories.json. Vale pras
+  cópias automáticas novas dentro do limite de GB; cópia já guardada
+  fora do filtro só é liberada na rodada quando outra cópia conhecida
+  existir — cópia única nunca é apagada, tela avisa quantas esperam.
+- Testes: cargo 105/105 (novos: script do seletor com dona no topo +
+  encoded roundtrip + caminho colado; filtro recusa fora/aceita
+  dentro/cópia única preservada/libera com outra cópia), JS OK,
+  ORIGINAL_OK, test_replication.sh OK. Próxima release: v0.5.5.
+  Seletor na frente no Windows real só se prova no PC do Rafael.
+
 ## 2026-12-18 — v0.5.4 (não publicada)
 - URGENTE corrigido: atualização v0.5.2→v0.5.3 quebrou no PC do Rafael
   (CMD "Não é possível encontrar o arquivo em lotes", loja fora do ar).

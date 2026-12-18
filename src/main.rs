@@ -3012,76 +3012,181 @@ fn storage_info() -> serde_json::Value {
     })
 }
 
-/// Seletor de pasta do sistema (melhor esforço). None = usar campo de texto.
-fn pick_folder_native() -> Option<PathBuf> {
+/// Caminho colado à mão: aceita as aspas do "Copiar como caminho" do
+/// Windows Explorer e espaços nas pontas. Reserva que sempre funciona
+/// quando o seletor do sistema não abre.
+fn normalize_manual_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim().trim_matches('"').trim();
+    PathBuf::from(trimmed)
+}
+
+/// Script do seletor do Windows. A janela dona invisível no topo é o
+/// ponto: sem ela o diálogo abre ATRÁS do navegador (processo sem
+/// janela, CREATE_NO_WINDOW) e o leigo acha que nada aconteceu —
+/// foi o relato do Rafael na v0.5.4. Com dona TopMost + Activate,
+/// o seletor abre na frente.
+fn windows_picker_script(folder: bool, title: &str) -> String {
+    let dialog = if folder {
+        format!(
+            "$d = New-Object System.Windows.Forms.FolderBrowserDialog; \
+             $d.Description = '{title}'; \
+             $d.ShowNewFolderButton = $true; \
+             $r = $d.ShowDialog($owner); \
+             if ($r -eq 'OK') {{ Write-Output $d.SelectedPath }}"
+        )
+    } else {
+        format!(
+            "$d = New-Object System.Windows.Forms.OpenFileDialog; \
+             $d.Title = '{title}'; \
+             $d.Multiselect = $false; \
+             $r = $d.ShowDialog($owner); \
+             if ($r -eq 'OK') {{ Write-Output $d.FileName }}"
+        )
+    };
+    format!(
+        "$ErrorActionPreference = 'Stop'; \
+         Add-Type -AssemblyName System.Windows.Forms; \
+         Add-Type -AssemblyName System.Drawing; \
+         [System.Windows.Forms.Application]::EnableVisualStyles(); \
+         $owner = New-Object System.Windows.Forms.Form; \
+         $owner.Text = 'DB Universal'; \
+         $owner.Size = New-Object System.Drawing.Size(1,1); \
+         $owner.StartPosition = 'CenterScreen'; \
+         $owner.TopMost = $true; \
+         $owner.ShowInTaskbar = $true; \
+         $owner.Opacity = 0; \
+         $owner.Show(); \
+         $owner.Activate(); \
+         {dialog}; \
+         $owner.Close()"
+    )
+}
+
+/// -EncodedCommand (UTF-16LE em base64): nenhum acento nem aspa do
+/// script passa pela linha de comando, então nada quebra no caminho.
+fn powershell_encoded_command(script: &str) -> String {
+    const B64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut bytes = Vec::with_capacity(script.len() * 2);
+    for unit in script.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        out.push(B64[(b[0] >> 2) as usize] as char);
+        out.push(B64[(((b[0] & 3) << 4) | (b[1] >> 4)) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            B64[(((b[1] & 15) << 2) | (b[2] >> 6)) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            B64[(b[2] & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Seletor do sistema. Ok(None) = pessoa cancelou; Err = não abriu
+/// (erro claro pra tela, nunca silêncio).
+fn pick_native(folder: bool, title: &str) -> Result<Option<PathBuf>> {
     #[cfg(windows)]
     {
-        let script = "Add-Type -AssemblyName System.Windows.Forms; \
-            $d = New-Object System.Windows.Forms.FolderBrowserDialog; \
-            $d.Description = 'Escolha onde o DB Universal vai guardar os arquivos'; \
-            if ($d.ShowDialog() -eq 'OK') { Write-Output $d.SelectedPath }";
+        let script = windows_picker_script(folder, title);
         let output = hidden_command("powershell")
-            .args(["-NoProfile", "-STA", "-Command", script])
+            .args([
+                "-NoProfile",
+                "-STA",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-EncodedCommand",
+                &powershell_encoded_command(&script),
+            ])
             .output()
-            .ok()?;
+            .context("não consegui abrir o seletor do sistema")?;
         let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if text.is_empty() {
-            None
-        } else {
-            Some(PathBuf::from(text))
+        if !text.is_empty() {
+            return Ok(Some(PathBuf::from(text)));
         }
+        if output.status.success() {
+            return Ok(None); // cancelou
+        }
+        let detail = String::from_utf8_lossy(&output.stderr);
+        let detail = detail.trim().lines().next().unwrap_or("").trim();
+        bail!(
+            "o seletor do sistema não abriu{}",
+            if detail.is_empty() {
+                String::new()
+            } else {
+                format!(" ({detail})")
+            }
+        )
     }
     #[cfg(not(windows))]
     {
-        for (program, args) in [
-            ("zenity", vec!["--file-selection", "--directory"]),
-            ("kdialog", vec!["--getexistingdirectory"]),
-        ] {
+        let _ = title;
+        let options: [(&str, Vec<&str>); 2] = if folder {
+            [
+                ("zenity", vec!["--file-selection", "--directory"]),
+                ("kdialog", vec!["--getexistingdirectory"]),
+            ]
+        } else {
+            [
+                ("zenity", vec!["--file-selection"]),
+                ("kdialog", vec!["--getopenfilename"]),
+            ]
+        };
+        let mut ran_any = false;
+        for (program, args) in options {
             if let Ok(output) = std::process::Command::new(program).args(&args).output() {
+                ran_any = true;
                 let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
                 if output.status.success() && !text.is_empty() {
-                    return Some(PathBuf::from(text));
+                    return Ok(Some(PathBuf::from(text)));
+                }
+                if output.status.code() == Some(1) {
+                    return Ok(None); // cancelou
                 }
             }
         }
-        None
+        if ran_any {
+            Ok(None)
+        } else {
+            bail!("não achei o seletor do sistema (zenity/kdialog)")
+        }
     }
 }
 
-/// Seletor de arquivo do sistema (o navegador não entrega o caminho;
-/// pro modo "usar o original" quem escolhe é o programa).
-fn pick_file_native() -> Option<PathBuf> {
-    #[cfg(windows)]
-    {
-        let script = "Add-Type -AssemblyName System.Windows.Forms; \
-            $d = New-Object System.Windows.Forms.OpenFileDialog; \
-            $d.Title = 'Escolha o arquivo pra usar onde ele está'; \
-            if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }";
-        let output = hidden_command("powershell")
-            .args(["-NoProfile", "-STA", "-Command", script])
-            .output()
-            .ok()?;
-        let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if text.is_empty() {
-            None
-        } else {
-            Some(PathBuf::from(text))
+fn pick_folder_native() -> Result<Option<PathBuf>> {
+    pick_native(true, "Escolha a pasta")
+}
+
+fn pick_file_native() -> Result<Option<PathBuf>> {
+    pick_native(false, "Escolha o arquivo pra usar onde ele está")
+}
+
+/// Escolha com mensagem pronta pra tela: cancelou ≠ não abriu, e nos
+/// dois casos a reserva é colar o caminho no campo.
+fn pick_or_explain(folder: bool) -> Result<PathBuf> {
+    let picked = if folder {
+        pick_folder_native()
+    } else {
+        pick_file_native()
+    };
+    match picked {
+        Ok(Some(path)) => Ok(path),
+        Ok(None) => bail!(
+            "nenhum arquivo escolhido — se o seletor não apareceu, cole o caminho no campo abaixo"
+        ),
+        Err(error) => {
+            bail!("{error:#}. Cole o caminho no campo abaixo que funciona do mesmo jeito")
         }
-    }
-    #[cfg(not(windows))]
-    {
-        for (program, args) in [
-            ("zenity", vec!["--file-selection"]),
-            ("kdialog", vec!["--getopenfilename"]),
-        ] {
-            if let Ok(output) = std::process::Command::new(program).args(&args).output() {
-                let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                if output.status.success() && !text.is_empty() {
-                    return Some(PathBuf::from(text));
-                }
-            }
-        }
-        None
     }
 }
 
@@ -3418,6 +3523,11 @@ struct LocalControl {
     replica_limit_bytes: AtomicU64,
     auto_replicas_path: PathBuf,
     auto_replicas: Mutex<std::collections::HashSet<String>>,
+    // Categorias que este PC aceita hospedar em cópia automática.
+    // None = todas (padrão); Some(conjunto) = só essas ("" = sem
+    // categoria). Escolha do dono do PC, mora só aqui.
+    replica_categories_path: PathBuf,
+    replica_categories: Mutex<Option<std::collections::HashSet<String>>>,
     identity_path: Mutex<PathBuf>,
     profiles_path: PathBuf,
     profiles: Mutex<std::collections::HashMap<String, ProfileRecord>>,
@@ -3735,6 +3845,16 @@ impl LocalControl {
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
+        let replica_categories_path = data_directory.join("replica-categories.json");
+        let replica_categories: Option<std::collections::HashSet<String>> =
+            fs::read(&replica_categories_path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Vec<String>>(&bytes).ok())
+                .map(|list| {
+                    list.into_iter()
+                        .filter(|id| id.is_empty() || category_label(id).is_some())
+                        .collect()
+                });
         Arc::new(Self {
             paused: AtomicBool::new(false),
             disk_limit_bytes: AtomicU64::new(saved_limit.or(initial_disk_limit).unwrap_or(0)),
@@ -3776,6 +3896,8 @@ impl LocalControl {
             replica_limit_bytes: AtomicU64::new(replica_limit_bytes),
             auto_replicas_path,
             auto_replicas: Mutex::new(auto_replicas),
+            replica_categories_path,
+            replica_categories: Mutex::new(replica_categories),
             identity_path: Mutex::new(PathBuf::from("node-identity.json")),
             profiles_path,
             profiles: Mutex::new(profiles),
@@ -4103,6 +4225,91 @@ impl LocalControl {
         nodes.len()
     }
 
+    /// Categoria conhecida de um item (metadados assinados do dono).
+    fn category_of(&self, content_hash: &str) -> String {
+        self.item_meta(content_hash)
+            .and_then(|meta| meta.category)
+            .unwrap_or_default()
+    }
+
+    /// Este PC aceita hospedar cópia automática desta categoria?
+    /// Sem filtro salvo, aceita todas (padrão ligado).
+    fn accepts_replica_category(&self, category: &str) -> bool {
+        match self.replica_categories.lock() {
+            Ok(guard) => match &*guard {
+                None => true,
+                Some(enabled) => enabled.contains(category),
+            },
+            Err(_) => true,
+        }
+    }
+
+    fn replica_categories_view(&self) -> Vec<serde_json::Value> {
+        let enabled = self
+            .replica_categories
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone());
+        let on = |id: &str| enabled.as_ref().is_none_or(|set| set.contains(id));
+        let mut list: Vec<serde_json::Value> = ITEM_CATEGORIES
+            .iter()
+            .map(|(id, label, _)| serde_json::json!({"id": id, "label": label, "enabled": on(id)}))
+            .collect();
+        list.push(serde_json::json!({
+            "id": "",
+            "label": "Sem categoria",
+            "enabled": on(""),
+        }));
+        list
+    }
+
+    /// Salva quais categorias este PC aceita hospedar. Vale pras
+    /// cópias novas; as já guardadas fora do filtro saem aos poucos
+    /// na rodada de distribuição, só quando outra cópia existir.
+    fn set_replica_categories(&self, enabled: Vec<String>) -> Result<()> {
+        for id in &enabled {
+            if !id.is_empty() && category_label(id).is_none() {
+                bail!("categoria desconhecida: {id}");
+            }
+        }
+        let set: std::collections::HashSet<String> = enabled.into_iter().collect();
+        if let Some(parent) = self.replica_categories_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut list: Vec<String> = set.iter().cloned().collect();
+        list.sort();
+        write_json_atomic(&list, &self.replica_categories_path)?;
+        if let Ok(mut guard) = self.replica_categories.lock() {
+            *guard = Some(set);
+        }
+        Ok(())
+    }
+
+    /// Cópias automáticas fora do filtro de categorias: libera só as
+    /// que já têm OUTRA cópia conhecida na rede. Cópia única nunca é
+    /// apagada por mudança de filtro — fica guardada (e a tela avisa)
+    /// até outra existir.
+    fn release_out_of_filter_replicas(&self) -> usize {
+        let auto = self.auto_replica_hashes();
+        let doomed: Vec<String> = auto
+            .iter()
+            .filter(|hash| !self.accepts_replica_category(&self.category_of(hash)))
+            .filter(|hash| self.copies_on_network(hash) >= 2)
+            .cloned()
+            .collect();
+        if doomed.is_empty() {
+            return 0;
+        }
+        self.remove_auto_replicas(&doomed)
+    }
+
+    fn held_out_of_filter_replicas(&self) -> usize {
+        self.auto_replica_hashes()
+            .iter()
+            .filter(|hash| !self.accepts_replica_category(&self.category_of(hash)))
+            .count()
+    }
+
     fn replication_view(&self) -> serde_json::Value {
         let auto = self.auto_replica_hashes();
         let items: Vec<serde_json::Value> = self
@@ -4126,6 +4333,8 @@ impl LocalControl {
             "limit_bytes": self.replica_limit(),
             "used_bytes": self.auto_replica_bytes(),
             "auto_replicas": auto.len(),
+            "categories": self.replica_categories_view(),
+            "held_out_of_filter": self.held_out_of_filter_replicas(),
             "paused": self.paused.load(Ordering::Relaxed),
             "items": items,
             "how": "Se você aceitar, seu computador guarda cópias de itens raros ou muito pedidos, até o limite que você escolher, e ganha créditos por guardar e por entregar. Item despublicado libera a cópia automática. Sem aceite, nenhuma cópia automática entra.",
@@ -4168,6 +4377,10 @@ impl LocalControl {
         let hidden = self.tombstoned_hashes();
         let auto = self.auto_replica_hashes();
         let doomed: Vec<String> = auto.intersection(&hidden).cloned().collect();
+        self.remove_auto_replicas(&doomed)
+    }
+
+    fn remove_auto_replicas(&self, doomed: &[String]) -> usize {
         if doomed.is_empty() {
             return 0;
         }
@@ -4192,7 +4405,7 @@ impl LocalControl {
             }
         }
         if let Ok(mut current) = self.auto_replicas.lock() {
-            for hash in &doomed {
+            for hash in doomed {
                 current.remove(hash);
             }
         }
@@ -4243,6 +4456,7 @@ impl LocalControl {
             std::collections::HashMap::new();
         for item in records {
             if hidden.contains(&item.record.content_hash)
+                || !self.accepts_replica_category(&self.category_of(&item.record.content_hash))
                 || local.contains(&item.record.content_hash)
                 || item.source_address.is_empty()
                 || item.record.node_id == self.node_id
@@ -4306,6 +4520,9 @@ impl LocalControl {
         validate_manifest(manifest)?;
         if self.tombstoned_hashes().contains(&manifest.content_hash) {
             bail!("item despublicado não ganha cópia automática");
+        }
+        if !self.accepts_replica_category(&self.category_of(&manifest.content_hash)) {
+            bail!("categoria fora do filtro de hospedagem deste computador");
         }
         if self
             .package_for_hash(Some(&manifest.content_hash))
@@ -4412,7 +4629,8 @@ impl LocalControl {
     /// rodada pra não saturar banda/disco de ninguém).
     fn run_replication(&self, secret: &str) -> ReplicationReport {
         let mut report = ReplicationReport::default();
-        report.freed = self.cleanup_tombstoned_auto_replicas();
+        report.freed =
+            self.cleanup_tombstoned_auto_replicas() + self.release_out_of_filter_replicas();
         if self.paused.load(Ordering::Relaxed) || self.replica_consent() != Some(true) {
             return report;
         }
@@ -19300,8 +19518,21 @@ fn serve_connection(
                     consent: bool,
                     #[serde(default)]
                     limit_bytes: Option<u64>,
+                    #[serde(default)]
+                    categories: Option<Vec<String>>,
                 }
                 match serde_json::from_slice::<ReplicationEdit>(&body) {
+                    Ok(edit) if edit.action == "categories" => {
+                        match control.set_replica_categories(edit.categories.unwrap_or_default()) {
+                            Ok(()) => local_json(&mut stream, control.replication_view(), origin),
+                            Err(error) => local_error(
+                                &mut stream,
+                                "400 Bad Request",
+                                &error.to_string(),
+                                origin,
+                            ),
+                        }
+                    }
                     Ok(edit) if edit.action == "settings" => {
                         match control.set_replica_settings(edit.consent, edit.limit_bytes) {
                             Ok(()) => local_json(&mut stream, control.replication_view(), origin),
@@ -20087,14 +20318,9 @@ fn serve_connection(
                         let path = if request.path.trim().is_empty() {
                             // Sem caminho: seletor do sistema (o navegador
                             // não entrega o caminho do arquivo).
-                            let picked = if request.kind == "folder" {
-                                pick_folder_native()
-                            } else {
-                                pick_file_native()
-                            };
-                            picked.context("nenhum arquivo escolhido")?
+                            pick_or_explain(request.kind == "folder")?
                         } else {
-                            PathBuf::from(request.path.trim())
+                            normalize_manual_path(&request.path)
                         };
                         control.add_original(&path)
                     });
@@ -20125,14 +20351,9 @@ fn serve_connection(
                                 .package_for_hash(Some(&request.content_hash))
                                 .map(|package| package.manifest.kind == "folder")
                                 .unwrap_or(false);
-                            let picked = if is_folder {
-                                pick_folder_native()
-                            } else {
-                                pick_file_native()
-                            };
-                            picked.context("nenhum arquivo escolhido")?
+                            pick_or_explain(is_folder)?
                         } else {
-                            PathBuf::from(request.path.trim())
+                            normalize_manual_path(&request.path)
                         };
                         control.repoint_original(&request.content_hash, &path)
                     });
@@ -20170,15 +20391,23 @@ fn serve_connection(
             ("POST", "/local/v1/storage/pick") => {
                 // Seletor do sistema pode demorar (usuário escolhendo).
                 match pick_folder_native() {
-                    Some(path) => local_json(
+                    Ok(Some(path)) => local_json(
                         &mut stream,
                         serde_json::json!({"path": path.display().to_string()}),
                         origin,
                     ),
-                    None => local_error(
+                    Ok(None) => local_error(
                         &mut stream,
                         "400 Bad Request",
-                        "não consegui abrir o seletor de pasta; escreva o caminho no campo",
+                        "nenhuma pasta escolhida — se o seletor não apareceu, cole o caminho no campo",
+                        origin,
+                    ),
+                    Err(error) => local_error(
+                        &mut stream,
+                        "400 Bad Request",
+                        &format!(
+                            "{error:#}. Cole o caminho no campo que funciona do mesmo jeito"
+                        ),
                         origin,
                     ),
                 }
@@ -20193,7 +20422,7 @@ fn serve_connection(
                 let outcome = serde_json::from_slice::<MoveRequest>(&body)
                     .map_err(|_| anyhow::anyhow!("pedido inválido"))
                     .and_then(|request| {
-                        let target = PathBuf::from(request.path.trim());
+                        let target = normalize_manual_path(&request.path);
                         if target.as_os_str().is_empty() {
                             bail!("escolha uma pasta primeiro");
                         }
@@ -30269,6 +30498,93 @@ mod tests {
     }
 
     #[test]
+    fn replica_category_filter_refuses_outside_and_keeps_unique_copy() {
+        let root = std::env::temp_dir().join(format!(
+            "db-replica-cat-test-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let movie = manifest_from_bytes("filme.mkv".into(), b"filme");
+        let game = manifest_from_bytes("jogo.sfc".into(), b"jogo");
+        let other = manifest_from_bytes("outro.zip".into(), b"outro");
+        let source = rendezvous_test_identity(0xb1);
+        let node = rendezvous_test_identity(0xb2);
+        let control = chat_test_control(&root, "a", &node, &other);
+        control
+            .set_replica_settings(true, Some(64 * 1024 * 1024))
+            .unwrap();
+        for (manifest, category) in [(&movie, "movie"), (&game, "snes")] {
+            control.metas.lock().unwrap().insert(
+                manifest.content_hash.clone(),
+                ItemMeta {
+                    version: "db-item-meta/1".into(),
+                    content_hash: manifest.content_hash.clone(),
+                    publisher: source.public_key.clone(),
+                    node_id: source.node_id.clone(),
+                    description: String::new(),
+                    category: Some(category.into()),
+                    cover_hash: None,
+                    cover_media_type: None,
+                    cover_size: None,
+                    revision: 1,
+                    updated_at: now_secs(),
+                    signature: String::new(),
+                },
+            );
+            control
+                .catalog_records
+                .lock()
+                .unwrap()
+                .push(replica_test_record(&source, manifest, "127.0.0.1:7000"));
+        }
+        // Padrão: tudo ligado, os dois são candidatos.
+        assert_eq!(control.replication_candidates().len(), 2);
+        // Só SNES + PC: filme fora, jogo dentro.
+        control
+            .set_replica_categories(vec!["snes".into(), "pc-game".into(), "".into()])
+            .unwrap();
+        let candidates = control.replication_candidates();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].record.content_hash, game.content_hash);
+        let chunk_movie = |_: usize| -> Result<Vec<u8>> { Ok(b"filme".to_vec()) };
+        assert!(control
+            .store_auto_replica(&movie, &node.secret, chunk_movie)
+            .is_err());
+        let chunk_game = |_: usize| -> Result<Vec<u8>> { Ok(b"jogo".to_vec()) };
+        assert!(control
+            .store_auto_replica(&game, &node.secret, chunk_game)
+            .unwrap());
+        // Desligou SNES também: cópia guardada é a única além da fonte?
+        // Fonte conhecida + a minha = 2, então pode liberar...
+        control
+            .set_replica_categories(vec!["pc-game".into()])
+            .unwrap();
+        assert_eq!(control.held_out_of_filter_replicas(), 1);
+        // ...mas sem outra cópia conhecida, nunca apaga a única.
+        control
+            .catalog_records
+            .lock()
+            .unwrap()
+            .retain(|item| item.record.content_hash != game.content_hash);
+        assert_eq!(control.copies_on_network(&game.content_hash), 1);
+        assert_eq!(control.release_out_of_filter_replicas(), 0);
+        assert!(control.package_for_hash(Some(&game.content_hash)).is_some());
+        // Outra cópia aparece: agora libera aos poucos.
+        control
+            .catalog_records
+            .lock()
+            .unwrap()
+            .push(replica_test_record(&source, &game, "127.0.0.1:7000"));
+        assert_eq!(control.release_out_of_filter_replicas(), 1);
+        assert!(control.package_for_hash(Some(&game.content_hash)).is_none());
+        // Categoria inventada é recusada.
+        assert!(control
+            .set_replica_categories(vec!["inventada".into()])
+            .is_err());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn replication_rare_hot_consent_space_tombstone_and_credit() {
         // Meta adaptativa: raro mira 3, quente mira mais, com teto.
         assert_eq!(replica_target(0), 3);
@@ -31211,8 +31527,68 @@ mod tests {
     }
 
     #[test]
+    fn picker_script_opens_in_front_and_manual_path_works() {
+        // Seletor com dona no topo: sem isso abre atrás do navegador.
+        for folder in [true, false] {
+            let script = windows_picker_script(folder, "Escolha pra usar onde ele está");
+            assert!(script.contains("TopMost = $true"), "{script}");
+            assert!(script.contains("$owner.Activate()"), "{script}");
+            assert!(script.contains("ShowDialog($owner)"), "{script}");
+            assert!(script.contains(if folder {
+                "FolderBrowserDialog"
+            } else {
+                "OpenFileDialog"
+            }));
+            // EncodedCommand: base64 de UTF-16LE, sem acento/aspa na
+            // linha de comando; decodifica de volta pro mesmo script.
+            let encoded = powershell_encoded_command(&script);
+            assert!(encoded
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "+/=".contains(c)));
+            let raw = base64_decode_for_test(&encoded);
+            let units: Vec<u16> = raw
+                .chunks_exact(2)
+                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                .collect();
+            assert_eq!(String::from_utf16(&units).unwrap(), script);
+        }
+        // Reserva manual: aspas do "Copiar como caminho" e espaços.
+        assert_eq!(
+            normalize_manual_path("  \"D:\\Jogos com espaço\\3 Ninjas.zip\"  "),
+            PathBuf::from("D:\\Jogos com espaço\\3 Ninjas.zip")
+        );
+        assert_eq!(
+            normalize_manual_path("/home/rafael/Jogos/"),
+            PathBuf::from("/home/rafael/Jogos/")
+        );
+    }
+
+    fn base64_decode_for_test(text: &str) -> Vec<u8> {
+        let value = |c: u8| match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => 0,
+        };
+        let mut out = Vec::new();
+        for chunk in text.as_bytes().chunks(4) {
+            let v: Vec<u8> = chunk.iter().map(|c| value(*c)).collect();
+            out.push((v[0] << 2) | (v[1] >> 4));
+            if chunk[2] != b'=' {
+                out.push(((v[1] & 15) << 4) | (v[2] >> 2));
+            }
+            if chunk[3] != b'=' {
+                out.push(((v[2] & 3) << 6) | v[3]);
+            }
+        }
+        out
+    }
+
+    #[test]
     fn update_version_parse_compare_and_info() {
-        assert_eq!(APP_VERSION, "0.5.4");
+        assert_eq!(APP_VERSION, "0.5.5");
         assert_eq!(parse_version("0.3.0"), Some((0, 3, 0)));
         assert_eq!(parse_version("v0.4.0"), Some((0, 4, 0)));
         assert_eq!(parse_version("lixo"), None);

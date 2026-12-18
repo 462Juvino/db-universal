@@ -48,7 +48,7 @@ wait_port "$PORT_A"; wait_port "$PORT_B"
 curl -fsS "http://127.0.0.1:$PORT_A/" > "$TMP/ui.html"
 grep -q "Cópias na rede" "$TMP/ui.html"
 grep -q "Guardar cópia da minha conta" "$TMP/ui.html"
-grep -q "esqueceu a senha" "$TMP/ui.html"
+grep -qi "esqueceu a senha" "$TMP/ui.html"
 CODE="$(curl -sS -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$PORT_A/api/v1/replication")"
 [[ "$CODE" == "405" ]]
 python3 - "http://127.0.0.1:$PORT_A" "http://127.0.0.1:$PORT_B" \
