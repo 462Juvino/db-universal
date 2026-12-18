@@ -41,6 +41,9 @@ def sanitize(text):
     return IP_RE.sub("[ip]", text)
 
 
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def call(method, path, body=None, raw=False, timeout=90):
     req = urllib.request.Request(
         BASE + path,
@@ -49,7 +52,7 @@ def call(method, path, body=None, raw=False, timeout=90):
         headers={"Content-Type": "application/json"},
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with OPENER.open(req, timeout=timeout) as r:
             data = r.read()
             return r.status, data if raw else json.loads(data or b"{}")
     except urllib.error.HTTPError as e:
@@ -64,7 +67,7 @@ def call(method, path, body=None, raw=False, timeout=90):
 
 def board():
     try:
-        with urllib.request.urlopen(BOARD, timeout=30) as r:
+        with OPENER.open(BOARD, timeout=30) as r:
             return json.loads(r.read() or b"{}") or {}
     except Exception as e:
         log(f"quadro inacessível: {sanitize(str(e))}")
@@ -117,6 +120,11 @@ def main():
     env = dict(os.environ)
     env["DB_UNIVERSAL_ENSURE_BOOTSTRAP"] = "1"
     env["DB_UNIVERSAL_PORTMAP"] = "off"  # CI não tem roteador; furo é o caminho
+    env["NO_PROXY"] = "127.0.0.1,localhost"
+    env["no_proxy"] = "127.0.0.1,localhost"
+    for key in list(env):
+        if key.lower().endswith("_proxy") and key.lower() != "no_proxy":
+            del env[key]
     log_file = open(WORK / "node.log", "w", encoding="utf-8")
     proc = subprocess.Popen(
         [str(BIN), "serve", str(data_dir / "package"),
@@ -124,14 +132,31 @@ def main():
          "--identity", str(data_dir / "identity.json")],
         stdout=log_file, stderr=subprocess.STDOUT, env=env,
     )
+    def node_log_tail():
+        try:
+            lines = (WORK / "node.log").read_text(
+                encoding="utf-8", errors="replace").splitlines()
+            for line in lines[-10:]:
+                log(f"node: {sanitize(line)[:200]}")
+        except OSError:
+            pass
+
     try:
-        for _ in range(100):
-            code, _ = call("GET", "/api/v1/health", timeout=5)
+        deadline = time.time() + 120
+        last_error = None
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                log(f"ERRO: nó temporário morreu (código {proc.returncode})")
+                node_log_tail()
+                return 2
+            code, data = call("GET", "/api/v1/health", timeout=5)
             if code == 200:
                 break
-            time.sleep(0.3)
+            last_error = data.get("error", code) if isinstance(data, dict) else code
+            time.sleep(1)
         else:
-            log("ERRO: nó temporário não subiu")
+            log(f"ERRO: nó temporário não respondeu health em 120s ({last_error})")
+            node_log_tail()
             return 2
         log("nó temporário no ar")
 
