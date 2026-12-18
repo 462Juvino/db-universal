@@ -149,7 +149,7 @@ def main():
                 log(f"ERRO: nó temporário morreu (código {proc.returncode})")
                 node_log_tail()
                 return 2
-            code, data = call("GET", "/api/v1/health", timeout=5)
+            code, data = call("GET", "/api/v1/health", raw=True, timeout=5)
             if code == 200:
                 break
             last_error = data.get("error", code) if isinstance(data, dict) else code
