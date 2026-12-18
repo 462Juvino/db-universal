@@ -1,5 +1,22 @@
 # DB Universal — Status de Continuidade
 
+## 2026-12-18 — v0.5.18 (não publicada) — card Rede largo na tela Meu PC
+- Pedido do Rafael com foto: o card REDE era o 5º da grade de
+  métricas e caía sozinho numa coluna estreita e alta, texto
+  espremido e vazio enorme do lado.
+- Grade de métricas fica com 4 cards (RAM, disco, enviando,
+  baixando); Rede vira card de largura total logo abaixo, com
+  estado, detalhe/endereço/diagnóstico do roteador/caminho
+  reserva em linhas confortáveis (máx. 82ch, quebra sem rolagem
+  horizontal) e o botão de firewall no topo do card.
+- Bloco duplicado "Alcançável da internet" do rodapé da tela
+  removido (mesmo estado/detalhe já estavam no card); resultado
+  do firewall mora dentro do card. IDs syncValue/syncHint/
+  firewallButton/firewallResult preservados.
+- Testes: cargo test --release 136/136; node --check no JS da
+  UI; conferência estrutural (4 métricas na grade, card Rede
+  largo fora dela, IDs únicos). Visual real só no PC do Rafael.
+
 ## 2026-12-18 — v0.5.17 (não publicada) — rede real: porta verdadeira, furo, relay WSS, IPv6, versão na tela
 - Inclui a v0.5.16 que estava pendente (varredura de importação com
   status/erro na caixa; código curto junto do nick).

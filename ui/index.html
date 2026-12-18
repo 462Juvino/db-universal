@@ -251,6 +251,13 @@ h1,h2,h3,h4{font-weight:650;letter-spacing:-.01em}
  letter-spacing:.06em;font-size:11px}
 .meter strong{display:block;font-size:21px;margin:3px 0;font-weight:650}
 .meter span{color:var(--muted);font-size:12.5px}
+.network-card{margin-top:12px;width:100%;box-sizing:border-box}
+.network-head{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.network-head button{flex:0 1 auto}
+.network-card .network-detail{display:block;max-width:82ch;line-height:1.6;overflow-wrap:anywhere}
+.network-card .network-note{margin:8px 0 0;color:var(--muted);font-size:12.5px;line-height:1.55;max-width:82ch}
+.network-card #firewallResult{margin:8px 0 0;color:var(--muted);font-size:12.5px;line-height:1.55}
+.network-card #firewallResult:empty{display:none}
 .pc-head{display:flex;align-items:center;gap:14px;flex-wrap:wrap;margin-bottom:16px}
 .pc-head h2{margin:0;font-size:20px}
 .pc-head p{margin:2px 0 0;color:var(--muted);font-size:13px}
@@ -828,7 +835,13 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0d1015;border:1px so
       <div class="meter"><small>Espaço no disco</small><strong id="diskValue">—</strong><span id="diskHint">guardado neste computador</span><div class="track"><div class="fill" id="diskFill"></div></div></div>
       <div class="meter"><small>Enviando para a rede</small><strong id="uploadValue">—</strong><span>velocidade neste momento</span></div>
       <div class="meter"><small>Baixando nesta tela</small><strong id="downloadValue">0 KB/s</strong><span>velocidade dos seus downloads</span></div>
-      <div class="meter"><small>Rede</small><strong id="syncValue">—</strong><span id="syncHint">procurando outros computadores</span></div>
+    </div>
+    <div class="meter network-card">
+      <div class="network-head"><small>Rede</small><button id="firewallButton" type="button" class="ghost">Permitir no firewall do Windows</button></div>
+      <strong id="syncValue">—</strong>
+      <span class="network-detail" id="syncHint">procurando outros computadores</span>
+      <p class="network-note">Você não precisa mexer no roteador: o programa fura caminho sozinho quando outro computador aparece e, se não der, usa um ajudante reserva. Se o Windows perguntar sobre o firewall, permita o DB Universal — ou use o botão acima.</p>
+      <p id="firewallResult"></p>
     </div>
     <div class="limit">
       <label for="diskLimit">Usar no máximo</label>
@@ -855,13 +868,6 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0d1015;border:1px so
       <span id="autostartState">ligado</span>
     </div>
     <p style="margin:6px 0 0">Ele abre quietinho na bandeja, perto do relógio, sem janela preta e sem pedir senha na hora. A senha só é pedida quando você abrir a loja — e a rede só vê você depois de entrar. Desligue aqui se não quiser.</p>
-    <div class="limit" style="flex-wrap:wrap">
-      <label>Alcançável da internet</label>
-      <span id="reachValue">procurando um caminho…</span>
-      <button id="firewallButton" type="button" class="ghost">Permitir no firewall do Windows</button>
-    </div>
-    <p id="reachHint" style="margin:6px 0 0">Você não precisa mexer no roteador: o programa fura caminho sozinho quando outro computador aparece e, se não der, usa um ajudante reserva. Se o Windows perguntar sobre o firewall, permita o DB Universal — ou use o botão acima.</p>
-    <p id="firewallResult" style="margin:6px 0 0"></p>
     <p id="storageHint" style="margin:6px 0 0">A mudança copia e confere tudo antes de trocar; se algo falhar, continua no lugar antigo. Sua conta vai junto.</p>
   </div></div></div></section>
  </main>
@@ -1379,8 +1385,6 @@ function drawStatus(){
  const syncLabels={sincronizado:"✓ Rede sincronizada",sincronizando:"↻ Sincronizando…",aguardando:"Procurando a rede…",pausado:"Pausado por você"};
  $("#syncValue").textContent=reachLabels[s.reachability_state]||presenceLabels[s.presence_state]||syncLabels[s.sync_state]||"—";
  $("#syncHint").textContent=s.presence_state==="erro"?(s.presence_error||"Confira a internet; o programa tenta de novo sozinho."):(s.reachability_detail||s.network_hint||"procurando outros computadores")+(s.p2p_public_address?" · seu endereço na rede: "+s.p2p_public_address:"")+(s.relay_state?" · "+s.relay_state:"");
- const rv=$("#reachValue");if(rv)rv.textContent=reachLabels[s.reachability_state]||"procurando um caminho…";
- const rh=$("#reachHint");if(rh&&s.reachability_detail)rh.textContent=s.reachability_detail;
  const pause=$("#pauseButton");pause.disabled=false;
  pause.textContent=s.paused?"Continuar tudo":"Pausar tudo";
  pause.className=s.paused?"primary":"danger";
