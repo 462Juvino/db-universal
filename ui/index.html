@@ -1260,7 +1260,7 @@ async function feedFolder(d,bytes,finish=false){
   f.index=JSON.parse(new TextDecoder().decode(data.slice(19,19+headerLen)));
   const CHUNK=1024*1024;f.payloadStart=Math.ceil((19+headerLen)/CHUNK)*CHUNK;
   for(const e of f.index.entries){
-   if(!e.path||e.path.startsWith("/")||e.path.includes("\\")||e.path.split("/").some(c=>!c||c==="."||c===".."))
+   if(!e.path||e.path.startsWith("/")||e.path.includes("\\")||e.path.split("/").some(c=>!c||c==="."||c===".."||c.includes(":")||c.endsWith(".")||c.endsWith(" ")||/^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\.|$)/i.test(c)))
     throw new Error("a pasta contém um caminho perigoso ("+e.path+") e foi recusada.");
   }
   data=data.slice(19+headerLen);f.skipHeader=f.payloadStart-(19+headerLen);f.pos=0;

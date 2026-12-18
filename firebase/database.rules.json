@@ -13,12 +13,13 @@
           "$i": {
             ".validate": "newData.isString() && newData.val().length <= 64"
           },
-          ".validate": "newData.hasChildren()"
+          ".validate": "newData.hasChildren() && newData.numChildren() <= 8"
         },
         "contents": {
           "$i": {
             ".validate": "newData.isString() && newData.val().length === 64"
-          }
+          },
+          ".validate": "newData.numChildren() <= 128"
         },
         "expires_at": {
           ".validate": "newData.isNumber()"

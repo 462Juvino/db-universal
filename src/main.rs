@@ -985,6 +985,12 @@ fn verify_rating(record: &RatingRecord) -> Result<()> {
     }
     decode_hash(&record.content_hash, "content_hash")?;
     let public_key = decode_hash(&record.rater, "rater")?;
+    if hex_hash(hash(&public_key)) != record.node_id
+        || record.updated_at < 1_767_225_600
+        || record.updated_at > now_secs() + 300
+    {
+        bail!("avaliação com identidade ou hora inválida");
+    }
     let signature = Signature::from_slice(&hex::decode(&record.signature)?)
         .map_err(|_| anyhow::anyhow!("assinatura da avaliação inválida"))?;
     VerifyingKey::from_bytes(&public_key)?
@@ -1406,6 +1412,12 @@ struct LocalStats {
     help_attestations: Vec<HelpAttestation>,
     #[serde(default)]
     help_optouts: Vec<HelpOptOut>,
+    // Saldo consolidado dos lançamentos já podados do extrato e ids
+    // de crédito já pagos (replay depois da poda não paga de novo).
+    #[serde(default)]
+    credit_balance_base: i64,
+    #[serde(default)]
+    credit_ids_seen: Vec<String>,
 }
 
 /// Recibo assinado por QUEM RECEBEU os pedaços: prova verificável por
@@ -2303,10 +2315,15 @@ fn validate_catalog_record(record: &CatalogRecord) -> Result<()> {
     if record.version != "db-catalog/1"
         || record.title.trim().is_empty()
         || record.title.len() > 255
-        || record.title.chars().any(|c| c.is_control())
+        || record.title.chars().any(|c| {
+            c.is_control()
+                || ('\u{202a}'..='\u{202e}').contains(&c)
+                || ('\u{2066}'..='\u{2069}').contains(&c)
+        })
+        || record.updated_at < 1_767_225_600
+        || record.updated_at > now_secs() + 300
         || !matches!(record.kind.as_str(), "" | "file" | "folder")
-        || record.chunk_size == 0
-        || record.chunk_size > 64 * 1024 * 1024
+        || record.chunk_size != CHUNK_SIZE
         || record.chunks > P2P_MAX_CHUNKS_PER_ASSEMBLY
     {
         bail!("item de catálogo fora do formato");
@@ -2346,6 +2363,11 @@ struct KnownCatalogItem {
     source_node_id: String,
     #[serde(default)]
     last_seen: u64,
+    // Primeira vez que ESTE computador viu o registro (ms). Posse de
+    // publicador original sai daqui, nunca do relógio declarado por
+    // quem chega depois alegando ser mais antigo.
+    #[serde(default)]
+    first_seen_ms: u64,
 }
 
 fn sync_digest<T: Serialize>(value: &T) -> String {
@@ -2358,6 +2380,7 @@ fn sync_digest<T: Serialize>(value: &T) -> String {
 /// no staging, então o pico de disco é o tamanho do arquivo (1x) e a
 /// memória fica limitada a uma parte por vez.
 struct UploadSession {
+    created_at: u64,
     name: String,
     kind: String,
     size: u64,
@@ -2511,8 +2534,9 @@ fn community_identity_ok(public_key: &str, node_id: &str) -> Result<()> {
 }
 
 fn community_clock_ok(at: u64, now: u64) -> bool {
-    // Mesmo relógio do chat: um pouco de futuro passa, absurdo não.
-    at <= now.saturating_add(300)
+    // Mesmo relógio do chat: um pouco de futuro passa, absurdo não;
+    // retrodatação longa também não (fura moderação).
+    at <= now.saturating_add(300) && at >= now.saturating_sub(90 * 86_400)
 }
 
 fn file_request_payload(record: &FileRequest) -> Vec<u8> {
@@ -2894,12 +2918,13 @@ fn update_info_from_json(json: &serde_json::Value, current: &str, os: &str) -> s
         json.get("assets")
             .and_then(|value| value.as_array())
             .and_then(|assets| {
+                let wanted = if os == "windows" {
+                    "db-universal-windows-x64.zip"
+                } else {
+                    "db-universal-linux-x64.tar.gz"
+                };
                 assets.iter().find(|asset| {
-                    asset
-                        .get("name")
-                        .and_then(|value| value.as_str())
-                        .map(|name| name.to_lowercase().contains(os))
-                        .unwrap_or(false)
+                    asset.get("name").and_then(|value| value.as_str()) == Some(wanted)
                 })
             })
     } else {
@@ -2936,7 +2961,10 @@ fn check_for_update() -> serde_json::Value {
         .set("User-Agent", "DB-Universal")
         .set("Accept", "application/vnd.github+json")
         .call()
-        .and_then(|response| response.into_string().map_err(ureq::Error::from))
+        .and_then(|response| {
+            read_capped_string(response, 8 * 1024 * 1024)
+                .map_err(|e| ureq::Error::from(std::io::Error::other(e)))
+        })
         .and_then(|body| {
             serde_json::from_str::<serde_json::Value>(&body)
                 .map_err(|error| ureq::Error::from(std::io::Error::other(error)))
@@ -3577,11 +3605,38 @@ fn download_update_package(
     digest: Option<&str>,
 ) -> Result<Vec<u8>> {
     use std::io::Read as _;
-    let local_test = url.starts_with("http://127.0.0.1") || url.starts_with("http://localhost");
-    if !url.starts_with("https://") && !local_test {
-        bail!("endereço de atualização não é seguro (precisa ser https)");
+    // Só GitHub (release oficial) ou teste local exato. Hash vem da
+    // mesma release: protege contra CDN/transporte, não contra conta
+    // comprometida — assinatura própria fica como próximo passo.
+    let host = url
+        .split("://")
+        .nth(1)
+        .and_then(|rest| rest.split('/').next())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let local_test = host == "127.0.0.1"
+        || host.starts_with("127.0.0.1:")
+        || host == "localhost"
+        || host.starts_with("localhost:");
+    let github = matches!(
+        host.as_str(),
+        "github.com" | "objects.githubusercontent.com" | "release-assets.githubusercontent.com"
+    );
+    if !(url.starts_with("https://") && github) && !(url.starts_with("http://") && local_test) {
+        bail!("endereço de atualização não é seguro (precisa ser https do GitHub)");
     }
-    let response = ureq::get(url)
+    let expected_hex = digest
+        .and_then(|digest| digest.strip_prefix("sha256:"))
+        .map(str::trim)
+        .filter(|hex| hex.len() == 64)
+        .context("release sem hash sha256; atualização cancelada por segurança")?
+        .to_string();
+    let agent = ureq::AgentBuilder::new()
+        .https_only(!local_test)
+        .redirects(5)
+        .build();
+    let response = agent
+        .get(url)
         .timeout(std::time::Duration::from_secs(120))
         .set("User-Agent", "DB-Universal")
         .call()
@@ -3602,13 +3657,8 @@ fn download_update_package(
             );
         }
     }
-    if let Some(digest) = digest {
-        if let Some(expected_hex) = digest.strip_prefix("sha256:") {
-            let actual = hex_hash(hash(&bytes));
-            if !actual.eq_ignore_ascii_case(expected_hex.trim()) {
-                bail!("o pacote baixado não conferiu no hash; atualização cancelada por segurança");
-            }
-        }
+    if !hex_hash(hash(&bytes)).eq_ignore_ascii_case(&expected_hex) {
+        bail!("o pacote baixado não conferiu no hash; atualização cancelada por segurança");
     }
     Ok(bytes)
 }
@@ -4369,7 +4419,7 @@ impl LocalControl {
         let multiplier = self.pro_credit_multiplier();
         for bucket in 0..buckets {
             self.earn_credit(
-                format!("earn:rendezvous:{}:{bucket}", now_secs() / 3600),
+                format!("earn:rendezvous:{bucket}"),
                 multiplier,
                 if multiplier > 1 {
                     "servidor de encontro: apresentou computadores (Pro, crédito em dobro)"
@@ -4889,6 +4939,14 @@ impl LocalControl {
                     bail!("compartilhamento pausado neste computador");
                 }
                 let bytes = chunk(index)?;
+                let expected_len = if index + 1 == manifest.chunks {
+                    manifest.size - index as u64 * CHUNK_SIZE as u64
+                } else {
+                    CHUNK_SIZE as u64
+                };
+                if bytes.len() as u64 != expected_len {
+                    bail!("pedaço da cópia veio com tamanho diferente do manifesto");
+                }
                 if hex_hash(hash(&bytes)) != manifest.chunk_hashes[index] {
                     bail!("pedaço da cópia veio diferente do hash esperado");
                 }
@@ -5072,11 +5130,24 @@ impl LocalControl {
                 fs::create_dir_all(parent)?;
             }
         }
-        write_identity(&payload.identity, &identity_path)?;
+        // NUNCA gravar a identidade em claro: o caminho é o cofre.
+        // Recifra com a senha do backup (a pessoa já a digitou).
+        let vault = encrypt_identity_vault(&payload.identity, password)?;
+        write_json_atomic(&vault, &identity_path)?;
         if let Some(parent) = self.settings_path.parent() {
             fs::create_dir_all(parent)?;
         }
         let mut restored_settings = payload.settings.clone();
+        // Consentimento não viaja em backup: super peer, cópias e
+        // autostart precisam de aceite novo neste computador.
+        restored_settings.rendezvous_consent = None;
+        restored_settings.replica_consent = None;
+        restored_settings.replica_limit_bytes = None;
+        restored_settings.autostart = Some(false);
+        restored_settings.chat_nick = restored_settings
+            .chat_nick
+            .as_deref()
+            .and_then(|nick| sanitize_chat_nick(nick).ok());
         restored_settings.account_backup_done = Some(true);
         write_json_atomic(&restored_settings, &self.settings_path)?;
         self.account_backup_done.store(true, Ordering::Relaxed);
@@ -5416,15 +5487,19 @@ impl LocalControl {
         let Ok(stats) = self.stats.lock() else {
             return 0;
         };
-        stats
+        let total = stats
             .credits
             .iter()
             .filter(|entry| verify_credit(entry, &self.public_key).is_ok())
-            .fold(0_u64, |balance, entry| match entry.kind.as_str() {
-                "earn" => balance.saturating_add(entry.amount),
-                "spend" => balance.saturating_sub(entry.amount),
-                _ => balance,
-            })
+            .fold(stats.credit_balance_base, |balance, entry| {
+                let amount = i64::try_from(entry.amount).unwrap_or(i64::MAX);
+                match entry.kind.as_str() {
+                    "earn" => balance.saturating_add(amount),
+                    "spend" => balance.saturating_sub(amount),
+                    _ => balance,
+                }
+            });
+        total.max(0) as u64
     }
 
     /// Aplica um lançamento assinado uma única vez (replay não duplica).
@@ -5440,14 +5515,32 @@ impl LocalControl {
             .stats
             .lock()
             .map_err(|_| anyhow::anyhow!("créditos bloqueados"))?;
-        if stats.credits.iter().any(|item| item.id == entry.id) {
+        if stats.credit_ids_seen.iter().any(|id| id == &entry.id)
+            || stats.credits.iter().any(|item| item.id == entry.id)
+        {
             return Ok(false);
         }
+        stats.credit_ids_seen.push(entry.id.clone());
+        if stats.credit_ids_seen.len() > 100_000 {
+            let excess = stats.credit_ids_seen.len() - 100_000;
+            stats.credit_ids_seen.drain(..excess);
+        }
         stats.credits.push(entry);
-        // Extrato enxuto: mantém os últimos 500 lançamentos.
+        // Extrato enxuto: mantém os últimos 500 lançamentos, mas o
+        // saldo dos podados consolida na base (gasto não some).
         if stats.credits.len() > 500 {
             let excess = stats.credits.len() - 500;
-            stats.credits.drain(..excess);
+            let drained: Vec<CreditEntry> = stats.credits.drain(..excess).collect();
+            for old in drained {
+                if verify_credit(&old, &self.public_key).is_ok() {
+                    let amount = i64::try_from(old.amount).unwrap_or(i64::MAX);
+                    stats.credit_balance_base = match old.kind.as_str() {
+                        "earn" => stats.credit_balance_base.saturating_add(amount),
+                        "spend" => stats.credit_balance_base.saturating_sub(amount),
+                        _ => stats.credit_balance_base,
+                    };
+                }
+            }
         }
         self.persist_stats(&stats);
         Ok(true)
@@ -5512,6 +5605,23 @@ impl LocalControl {
     fn ingest_credit_receipt(&self, receipt: CreditReceipt, secret: &str) -> Result<bool> {
         validate_credit_receipt(&receipt, now_secs())?;
         let is_mine = receipt.server_public_key == self.public_key;
+        if is_mine {
+            // Recibo de conteúdo inventado não paga: o item precisa
+            // estar guardado aqui e cada índice/hash bater com o
+            // manifesto real (quem serviu tem o pacote).
+            let Some(package) = self.package_for_hash(Some(&receipt.content_hash)) else {
+                bail!("recibo de item que não está neste computador");
+            };
+            for (index, chunk_hash) in receipt
+                .chunk_indexes
+                .iter()
+                .zip(receipt.chunk_hashes.iter())
+            {
+                if package.manifest.chunk_hashes.get(*index) != Some(chunk_hash) {
+                    bail!("recibo com pedaço fora do manifesto");
+                }
+            }
+        }
         // Multiplicador Pro vale pelo selo ANTES deste recibo: quem já
         // ajuda ganha em dobro; o recibo que completa o selo paga normal.
         let multiplier = if is_mine {
@@ -5677,7 +5787,7 @@ impl LocalControl {
             }
         }
         status.copies_held = copies.len() as u64;
-        status.copies_bytes = copies.values().copied().sum();
+        status.copies_bytes = copies.values().fold(0_u64, |a, b| a.saturating_add(*b));
         status.online_hours = hours.len() as u64;
         // Saiu = selo apagado até voltar a aceitar (retorno assinado),
         // mesmo que registro antigo sincronize depois da saída.
@@ -7069,16 +7179,21 @@ impl LocalControl {
             item.record.content_hash == content_hash
                 && validate_catalog_record(&item.record).is_ok()
         }) {
+            let seen_at = if item.first_seen_ms > 0 {
+                item.first_seen_ms
+            } else {
+                item.record.updated_at.saturating_mul(1000)
+            };
             match earliest {
                 None => {
-                    earliest = Some(item.record.updated_at);
+                    earliest = Some(seen_at);
                     publishers = vec![item.record.publisher.clone()];
                 }
-                Some(at) if item.record.updated_at < at => {
-                    earliest = Some(item.record.updated_at);
+                Some(at) if seen_at < at => {
+                    earliest = Some(seen_at);
                     publishers = vec![item.record.publisher.clone()];
                 }
-                Some(at) if item.record.updated_at == at => {
+                Some(at) if seen_at == at => {
                     if !publishers.contains(&item.record.publisher) {
                         publishers.push(item.record.publisher.clone());
                     }
@@ -7592,16 +7707,24 @@ fn local_request_allowed(peer_is_loopback: bool, host: Option<&str>, origin: Opt
     if !host_ok {
         return false;
     }
-    // Um site qualquer aberto no navegador não pode controlar o nó:
-    // só a tela local (arquivo, origem "null") ou origem loopback.
+    // Um site qualquer aberto no navegador não pode controlar o nó.
+    // Origin precisa ser loopback EXATO (127.0.0.1.evil.com não passa)
+    // e "null" (iframe sandboxed/arquivo html baixado) é recusado.
+    // Sem Origin = cliente nativo local (scripts/CLI), não navegador.
     match origin {
         None => true,
-        Some("null") => true,
         Some(origin) => {
             let origin = origin.trim().to_ascii_lowercase();
-            origin.starts_with("http://127.0.0.1")
-                || origin.starts_with("http://localhost")
-                || origin.starts_with("http://[::1]")
+            let Some(rest) = origin.strip_prefix("http://") else {
+                return false;
+            };
+            let host = rest.split('/').next().unwrap_or("");
+            host == "127.0.0.1"
+                || host.starts_with("127.0.0.1:")
+                || host == "localhost"
+                || host.starts_with("localhost:")
+                || host == "[::1]"
+                || host.starts_with("[::1]:")
         }
     }
 }
@@ -7613,7 +7736,13 @@ fn sanitize_upload_name(name: &str) -> String {
         .filter(|character| !character.is_control())
         .take(180)
         .collect();
-    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+    let cleaned = cleaned.trim_end_matches(['.', ' ']).replace(':', "_");
+    let stem = cleaned.split('.').next().unwrap_or("").to_ascii_uppercase();
+    if cleaned.is_empty()
+        || cleaned == "."
+        || cleaned == ".."
+        || matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+    {
         "arquivo".to_string()
     } else {
         cleaned
@@ -8462,6 +8591,7 @@ fn run_rendezvous_server_counted(
     let listener = TcpListener::bind(bind)
         .with_context(|| format!("não foi possível abrir o servidor de encontro em {bind}"))?;
     listener.set_nonblocking(true)?;
+    let active_connections = Arc::new(AtomicUsize::new(0));
     eprintln!("INFO rendezvous_started bind={bind}");
     loop {
         if stop.load(Ordering::Relaxed) {
@@ -8476,9 +8606,21 @@ fn run_rendezvous_server_counted(
             }
             Err(_) => continue,
         };
+        if active_connections.fetch_add(1, Ordering::Relaxed) >= 128 {
+            active_connections.fetch_sub(1, Ordering::Relaxed);
+            continue;
+        }
         let served = Arc::clone(&served);
         let state = Arc::clone(&state);
+        let active_connections = Arc::clone(&active_connections);
         thread::spawn(move || {
+            struct Guard(Arc<AtomicUsize>);
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::Relaxed);
+                }
+            }
+            let _guard = Guard(active_connections);
             let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
             let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(10)));
             let source = match stream.peer_addr() {
@@ -9109,27 +9251,51 @@ fn lan_address(port: u16) -> Option<String> {
     Some(format!("{ip}:{port}"))
 }
 
-fn candidate_is_usable(address: &str) -> bool {
-    if let Some(rest) = address.strip_prefix("relay:") {
-        return parse_peer(rest).is_ok();
+fn read_capped_string(response: ureq::Response, limit: usize) -> Result<String> {
+    let mut bytes = Vec::new();
+    response
+        .into_reader()
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        bail!("resposta grande demais");
     }
-    let Ok((host, _)) = parse_peer(address) else {
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn candidate_is_usable(address: &str) -> bool {
+    // SSRF: candidate de anúncio alheio faz este PC conectar sozinho.
+    // Só IP literal (hostname pode resolver pra dentro), nunca
+    // loopback/link-local/multicast; IP privado só na mesma rede
+    // de casa (/24) deste PC, onde par de LAN é legítimo.
+    let target = address.strip_prefix("relay:").unwrap_or(address);
+    let Ok((host, _)) = parse_peer(target) else {
         return false;
     };
-    if host == "0.0.0.0" || host == "::" {
+    let Ok(ip) = host.parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    if ip.is_unspecified() || ip.is_multicast() {
         return false;
     }
-    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        if ip.is_loopback()
-            && std::env::var("DB_UNIVERSAL_ALLOW_LOOPBACK_CANDIDATES").as_deref() != Ok("1")
-        {
-            return false; // 127.0.0.1 nunca serve pra outro computador
-        }
-        if ip.is_unspecified() {
-            return false;
-        }
+    if ip.is_loopback() {
+        return std::env::var("DB_UNIVERSAL_ALLOW_LOOPBACK_CANDIDATES").as_deref() == Ok("1");
     }
-    true
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            if v4.is_link_local() {
+                return false;
+            }
+            if v4.is_private() {
+                let own = lan_address(0)
+                    .and_then(|lan| lan.rsplit_once(':').map(|(h, _)| h.to_string()))
+                    .and_then(|h| h.parse::<std::net::Ipv4Addr>().ok());
+                return own.is_some_and(|own| own.octets()[..3] == v4.octets()[..3]);
+            }
+            true
+        }
+        std::net::IpAddr::V6(v6) => !v6.is_unicast_link_local(),
+    }
 }
 
 /// Candidates do anúncio, em ordem de preferência: público observado
@@ -9336,12 +9502,14 @@ fn pipe_streams(a: TcpStream, b: TcpStream) {
     let Ok(mut b_write) = b.try_clone() else {
         return;
     };
+    // Teto de volume por sessão de relay: ajudante não vira banda infinita.
+    const RELAY_MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
     let forward = thread::spawn(move || {
-        let _ = std::io::copy(&mut a_read, &mut b_write);
+        let _ = std::io::copy(&mut a_read.take(RELAY_MAX_BYTES), &mut b_write);
         let _ = b_write.shutdown(std::net::Shutdown::Write);
     });
     let (mut b_read, mut a_write) = (b, a);
-    let _ = std::io::copy(&mut b_read, &mut a_write);
+    let _ = std::io::copy(&mut b_read.take(RELAY_MAX_BYTES), &mut a_write);
     let _ = a_write.shutdown(std::net::Shutdown::Write);
     let _ = forward.join();
 }
@@ -9470,7 +9638,19 @@ fn relay_register_loop(relay: String, identity: NodeIdentity, control: Arc<Local
             let relay = relay.clone();
             let identity = identity.clone();
             let control = Arc::clone(&control);
+            static RELAY_INCOMING_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+            if RELAY_INCOMING_ACTIVE.fetch_add(1, Ordering::Relaxed) >= 32 {
+                RELAY_INCOMING_ACTIVE.fetch_sub(1, Ordering::Relaxed);
+                continue;
+            }
             thread::spawn(move || {
+                struct Guard;
+                impl Drop for Guard {
+                    fn drop(&mut self) {
+                        RELAY_INCOMING_ACTIVE.fetch_sub(1, Ordering::Relaxed);
+                    }
+                }
+                let _guard = Guard;
                 let _ = (|| -> Result<()> {
                     let (host, port) = parse_peer(&relay)?;
                     let mut back = connect_peer_direct(&host, port)?;
@@ -9605,7 +9785,10 @@ fn rendezvous_discover_super_peers(servers: &[String]) -> Vec<String> {
                 .get(&format!("{}/rendezvous.json", firebase_base(server)))
                 .timeout(std::time::Duration::from_secs(15))
                 .call()
-                .and_then(|response| response.into_string().map_err(ureq::Error::from))
+                .and_then(|response| {
+                    read_capped_string(response, 8 * 1024 * 1024)
+                        .map_err(|e| ureq::Error::from(std::io::Error::other(e)))
+                })
             {
                 if let Ok(board) = serde_json::from_str::<
                     std::collections::HashMap<String, serde_json::Value>,
@@ -9667,7 +9850,10 @@ fn rendezvous_super_peer_announcements(servers: &[String]) -> Vec<RendezvousAnno
                 .get(&format!("{}/rendezvous.json", firebase_base(server)))
                 .timeout(std::time::Duration::from_secs(15))
                 .call()
-                .and_then(|response| response.into_string().map_err(ureq::Error::from))
+                .and_then(|response| {
+                    read_capped_string(response, 8 * 1024 * 1024)
+                        .map_err(|e| ureq::Error::from(std::io::Error::other(e)))
+                })
             {
                 if let Ok(board) = serde_json::from_str::<
                     std::collections::HashMap<String, serde_json::Value>,
@@ -9797,10 +9983,8 @@ fn firebase_query(
         .timeout(std::time::Duration::from_secs(15))
         .call()
         .map_err(|error| anyhow::anyhow!("Firebase não respondeu: {error}"))?;
-    let body = response.into_string()?;
-    if body.len() > 8 * 1024 * 1024 {
-        bail!("quadro de anúncios grande demais");
-    }
+    let body = read_capped_string(response, 8 * 1024 * 1024)
+        .map_err(|_| anyhow::anyhow!("quadro de anúncios grande demais"))?;
     Ok(parse_firebase_board(&body, content_hash, own_node_id))
 }
 
@@ -9818,8 +10002,9 @@ fn parse_firebase_board(
     let banned = load_banlist_node_ids();
     let mut peers = Vec::new();
     for (path_node_id, value) in board.into_iter().take(1000) {
+        // Anúncio inválido no caminho de outro NÃO quarentena o dono
+        // do caminho: quem forjou sobrescrevendo não é ele.
         let Ok(announcement) = serde_json::from_value::<RendezvousAnnouncement>(value) else {
-            note_abusive_node(&path_node_id);
             continue;
         };
         // Anúncio só vale no caminho do próprio node_id.
@@ -9831,7 +10016,6 @@ fn parse_firebase_board(
             continue;
         }
         if validate_rendezvous_announcement(&announcement, now).is_err() {
-            note_abusive_node(&announcement.node_id);
             continue;
         }
         if let Some(content) = content_hash {
@@ -9868,7 +10052,7 @@ fn firebase_ping(base: &str) -> Result<RendezvousResponse> {
         .timeout(std::time::Duration::from_secs(10))
         .call()
         .map_err(|error| anyhow::anyhow!("Firebase não respondeu: {error}"))?;
-    let body = response.into_string()?;
+    let body = read_capped_string(response, 1024 * 1024)?;
     let known = serde_json::from_str::<std::collections::HashMap<String, serde_json::Value>>(&body)
         .map(|board| board.len())
         .unwrap_or(0);
@@ -9947,7 +10131,11 @@ fn sign_banlist(mut list: BanList, secret: &str) -> Result<BanList> {
 }
 
 fn validate_banlist(list: &BanList, now: u64) -> Result<()> {
-    if list.version != "db-banlist/1" || list.expires_at <= now || list.banned.len() > 10_000 {
+    if list.version != "db-banlist/1"
+        || list.expires_at <= now
+        || list.issued_at > now + 300
+        || list.banned.len() > 10_000
+    {
         bail!("lista de banidos inválida ou expirada");
     }
     for node_id in &list.banned {
@@ -10073,6 +10261,15 @@ fn discovery_signature(
 }
 
 fn decode_hash(value: &str, field: &str) -> Result<[u8; 32]> {
+    // Hex canônico minúsculo: maiúscula é a mesma chave mas outra
+    // "pessoa" nas comparações por string (furo de ban/rating).
+    if value.len() != 64
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        bail!("{field} deve ser hexadecimal minúsculo de 32 bytes");
+    }
     let bytes = hex::decode(value).with_context(|| format!("{field} não é hexadecimal válido"))?;
     bytes
         .try_into()
@@ -11452,6 +11649,13 @@ fn policy_verify(input: &Path) -> Result<()> {
     Ok(())
 }
 
+fn now_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
 fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -12041,10 +12245,17 @@ fn validate_admin_state(state: &AdminState) -> Result<()> {
             proposal.kind == "add_category"
                 && proposal.category_id.as_deref() == Some(category.id.as_str())
                 && proposal.category_label.as_deref().map(str::trim) == Some(category.label.trim())
-                && (proposal.status == "applied"
-                    || proposal.votes.iter().filter(|v| v.approve).count() as u32 >= needed
+                && (proposal
+                    .votes
+                    .iter()
+                    .filter(|v| v.approve && admin_eligible(&state.governance, &v.voter))
+                    .count() as u32
+                    >= needed
                     || (admin_eligible(&state.governance, &proposal.proposer)
-                        && proposal.votes.iter().any(|v| v.approve)))
+                        && proposal
+                            .votes
+                            .iter()
+                            .any(|v| v.approve && v.voter == proposal.proposer)))
         });
         if !approved {
             bail!("categoria sem aprovação da governança");
@@ -12856,7 +13067,7 @@ const CHAT_POW_BITS: u32 = 10;
 const CHAT_RATE_MAX: usize = 10;
 const CHAT_RATE_WINDOW_SECS: u64 = 60;
 const CHAT_CLOCK_SKEW_SECS: u64 = 300;
-const CHAT_MAX_AGE_SECS: u64 = 90 * 86_400;
+const CHAT_MAX_AGE_SECS: u64 = 7 * 86_400;
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 struct ChatWrappedKey {
@@ -13519,6 +13730,25 @@ impl LocalControl {
                 message.created_at,
             )
             .is_some()
+            || self
+                .chat_user_blocked_at(
+                    store,
+                    governance,
+                    &message.public_key,
+                    &message.node_id,
+                    now,
+                )
+                .is_some()
+        {
+            return false;
+        }
+        // Cota por autor no acervo: flood retrodatado não expulsa a sala.
+        if store
+            .messages
+            .iter()
+            .filter(|item| item.public_key == message.public_key)
+            .count()
+            >= 100
         {
             return false;
         }
@@ -14211,11 +14441,25 @@ impl LocalControl {
         // se o autor já cancelou depois) e earn_credit dedupa pelo
         // id, então reingerir não duplica o saldo.
         if let Some(stored) = stored {
+            let fulfillment_proof = self.community.lock().ok().is_some_and(|store| {
+                store.fulfillments.iter().any(|item| {
+                    item.request_id == stored.id
+                        && item.fulfiller == self.public_key
+                        && Some(&item.content_hash) == stored.fulfilled_item_hash.as_ref()
+                })
+            });
             if stored.status == "fulfilled"
+                && stored.revision >= 2
+                && fulfillment_proof
                 && stored.fulfilled_by.as_deref() == Some(self.public_key.as_str())
                 && stored.author != self.public_key
             {
                 if let Some(item_hash) = &stored.fulfilled_item_hash {
+                    if self.package_for_hash(Some(item_hash)).is_none()
+                        && self.known_catalog_item(item_hash).is_none()
+                    {
+                        return Ok(changed);
+                    }
                     self.earn_credit(
                         format!("earn:request:{}", stored.id),
                         REQUEST_FULFILLED_CREDIT,
@@ -15200,6 +15444,16 @@ fn base64_encode(bytes: &[u8]) -> String {
 }
 
 /// Resumo curto de um registro pro pedido incremental ("já tenho estes").
+fn proposal_sync_digest(proposal: &AdminProposal) -> String {
+    // Status/decisão são derivados localmente (não assinados): fora do
+    // resumo, senão o incremental reenvia a proposta pra sempre.
+    let mut clean = proposal.clone();
+    clean.status = "open".into();
+    clean.decided_at = None;
+    clean.decision_note = None;
+    sync_digest(&clean)
+}
+
 fn sync_have_key(kind: &str, digest: &str) -> String {
     format!("{kind}:{}", &digest[..20.min(digest.len())])
 }
@@ -15294,6 +15548,7 @@ impl LocalControl {
                             source_public_key: self.public_key.clone(),
                             source_node_id: self.node_id.clone(),
                             last_seen: now_secs(),
+                            first_seen_ms: now_millis(),
                         });
                         changed = true;
                     }
@@ -15312,7 +15567,7 @@ impl LocalControl {
             if let Some(state) = admin.as_ref() {
                 have.push(sync_have_key("g", &sync_digest(&state.governance)));
                 for proposal in state.proposals.iter().rev().take(100) {
-                    have.push(sync_have_key("p", &sync_digest(proposal)));
+                    have.push(sync_have_key("p", &proposal_sync_digest(proposal)));
                 }
                 for decision in state.history.iter().rev().take(50) {
                     have.push(sync_have_key("h", &sync_digest(decision)));
@@ -15396,7 +15651,7 @@ impl LocalControl {
                 admin.proposals = state
                     .proposals
                     .iter()
-                    .filter(|proposal| missing("p", &sync_digest(proposal)))
+                    .filter(|proposal| missing("p", &proposal_sync_digest(proposal)))
                     .take(SYNC_MAX_PROPOSALS)
                     .cloned()
                     .collect();
@@ -15668,6 +15923,22 @@ impl LocalControl {
                         return;
                     }
                 } else if governance.sequence > state.governance.sequence {
+                    // Transição só vale assinada por quem já manda aqui
+                    // (master ou conselho atual) e sem salto absurdo de
+                    // sequence (travaria a rede pra sempre).
+                    let signer_authorized = governance.signed_by
+                        == state.governance.master_public_key
+                        || state
+                            .governance
+                            .council
+                            .iter()
+                            .any(|member| member.public_key == governance.signed_by);
+                    if !signer_authorized
+                        || governance.sequence > state.governance.sequence + 10_000
+                    {
+                        report.invalid += 1;
+                        return;
+                    }
                     state.governance = governance.clone();
                     if let Some(rules) = &remote.rules {
                         state.rules = rules.clone();
@@ -15714,9 +15985,15 @@ impl LocalControl {
                 {
                     None => {
                         let mut clean = proposal.clone();
-                        clean.votes.retain(|vote| {
-                            admin_eligible(&governance, &vote.voter) || clean.status != "open"
-                        });
+                        // Status não é assinado: proposta que chega de
+                        // outro PC entra aberta; quem fecha é a
+                        // recontagem local de votos elegíveis.
+                        clean.status = "open".into();
+                        clean.decided_at = None;
+                        clean.decision_note = None;
+                        clean
+                            .votes
+                            .retain(|vote| admin_eligible(&governance, &vote.voter));
                         report.votes += clean.votes.len();
                         if clean.status == "open" {
                             apply_ids.push(clean.proposal_id.clone());
@@ -15730,9 +16007,7 @@ impl LocalControl {
                             if existing.votes.iter().any(|item| item.voter == vote.voter) {
                                 continue;
                             }
-                            if !admin_eligible(&governance, &vote.voter)
-                                && existing.status == "open"
-                            {
+                            if !admin_eligible(&governance, &vote.voter) {
                                 report.invalid += 1;
                                 continue;
                             }
@@ -15740,18 +16015,11 @@ impl LocalControl {
                             report.votes += 1;
                             changed = true;
                         }
-                        // Estado encerrado vence aberto; conflito de
-                        // encerramento mantém o local e conta como lixo.
-                        if existing.status == "open" && proposal.status != "open" {
-                            existing.status = proposal.status.clone();
-                            existing.decided_at = proposal.decided_at;
-                            existing.decision_note = proposal.decision_note.clone();
-                            changed = true;
-                        } else if existing.status != "open"
-                            && proposal.status != "open"
-                            && existing.status != proposal.status
-                        {
-                            report.invalid += 1;
+                        // Status vindo do peer é ignorado (não é
+                        // assinado): não fecha votação alheia nem
+                        // aprova nada. Fechamento é local, por quórum.
+                        if proposal.status != "open" && existing.status == "open" {
+                            apply_ids.push(existing.proposal_id.clone());
                         }
                         if changed {
                             report.proposals += 1;
@@ -15821,10 +16089,17 @@ impl LocalControl {
                         && proposal.category_id.as_deref() == Some(category.id.as_str())
                         && proposal.category_label.as_deref().map(str::trim)
                             == Some(category.label.trim())
-                        && (proposal.status == "applied"
-                            || proposal.votes.iter().filter(|v| v.approve).count() as u32 >= needed
+                        && (proposal
+                            .votes
+                            .iter()
+                            .filter(|v| v.approve && admin_eligible(&governance, &v.voter))
+                            .count() as u32
+                            >= needed
                             || (admin_eligible(&governance, &proposal.proposer)
-                                && proposal.votes.iter().any(|v| v.approve)))
+                                && proposal
+                                    .votes
+                                    .iter()
+                                    .any(|v| v.approve && v.voter == proposal.proposer)))
                 });
                 if approved
                     && valid_category_id(&category.id)
@@ -15844,10 +16119,17 @@ impl LocalControl {
                 .iter()
                 .filter(|proposal| {
                     proposal.kind == "add_category"
-                        && (proposal.status == "applied"
-                            || proposal.votes.iter().filter(|v| v.approve).count() as u32 >= needed
+                        && (proposal
+                            .votes
+                            .iter()
+                            .filter(|v| v.approve && admin_eligible(&governance, &v.voter))
+                            .count() as u32
+                            >= needed
                             || (admin_eligible(&governance, &proposal.proposer)
-                                && proposal.votes.iter().any(|v| v.approve)))
+                                && proposal
+                                    .votes
+                                    .iter()
+                                    .any(|v| v.approve && v.voter == proposal.proposer)))
                 })
                 .filter_map(|proposal| {
                     let id = proposal.category_id.clone()?;
@@ -15873,7 +16155,16 @@ impl LocalControl {
             if let Some(latest) = state
                 .proposals
                 .iter()
-                .filter(|proposal| proposal.kind == "change_rule" && proposal.status == "applied")
+                .filter(|proposal| {
+                    proposal.kind == "change_rule"
+                        && proposal.status == "applied"
+                        && proposal
+                            .votes
+                            .iter()
+                            .filter(|v| v.approve && admin_eligible(&governance, &v.voter))
+                            .count() as u32
+                            >= needed
+                })
                 .max_by_key(|proposal| proposal.decided_at.unwrap_or(0))
             {
                 if let Some(rules) = latest
@@ -15942,6 +16233,15 @@ impl LocalControl {
                 continue;
             }
             if let Ok(mut records) = self.catalog_records.lock() {
+                if records.len() >= 20_000
+                    && !records.iter().any(|item| {
+                        item.record.content_hash == record.content_hash
+                            && item.record.publisher == record.publisher
+                    })
+                {
+                    report.invalid += 1;
+                    continue;
+                }
                 // Cada computador que guarda tem seu registro assinado:
                 // é assim que a rede conta quantas cópias existem.
                 match records.iter_mut().find(|item| {
@@ -15949,12 +16249,26 @@ impl LocalControl {
                         && item.record.publisher == record.publisher
                 }) {
                     None => {
+                        let own_source = record.publisher == bundle.from_public_key;
                         records.push(KnownCatalogItem {
                             record,
-                            source_address: source_address.to_string(),
-                            source_public_key: bundle.from_public_key.clone(),
-                            source_node_id: bundle.from_node_id.clone(),
+                            source_address: if own_source {
+                                source_address.to_string()
+                            } else {
+                                String::new()
+                            },
+                            source_public_key: if own_source {
+                                bundle.from_public_key.clone()
+                            } else {
+                                String::new()
+                            },
+                            source_node_id: if own_source {
+                                bundle.from_node_id.clone()
+                            } else {
+                                String::new()
+                            },
                             last_seen: now_secs(),
+                            first_seen_ms: now_millis(),
                         });
                         report.catalog += 1;
                     }
@@ -16021,7 +16335,12 @@ impl LocalControl {
                         .map(|current| list.issued_at > current.issued_at)
                 })
                 .unwrap_or(true);
-            if authorized && newer && validate_banlist(&list, now_secs()).is_ok() {
+            let bans_master = governance.as_ref().is_some_and(|governance| {
+                decode_hash(&governance.master_public_key, "master")
+                    .map(|key| hex_hash(hash(&key)))
+                    .is_ok_and(|master_node| list.banned.contains(&master_node))
+            });
+            if authorized && newer && !bans_master && validate_banlist(&list, now_secs()).is_ok() {
                 if let Some(parent) = self.banlist_path.parent() {
                     let _ = fs::create_dir_all(parent);
                 }
@@ -16041,6 +16360,7 @@ impl LocalControl {
                 continue;
             }
             if let Ok(mut stats) = self.stats.lock() {
+                let ratings_full = stats.ratings.len() >= 20_000;
                 let existing = stats.ratings.iter_mut().find(|item| {
                     item.content_hash == rating.content_hash && item.rater == rating.rater
                 });
@@ -16050,7 +16370,7 @@ impl LocalControl {
                         report.ratings += 1;
                         self.persist_stats(&stats);
                     }
-                    None => {
+                    None if !ratings_full => {
                         stats.ratings.push(rating);
                         report.ratings += 1;
                         self.persist_stats(&stats);
@@ -16338,7 +16658,7 @@ impl LocalControl {
 }
 
 fn validate_manifest(manifest: &Manifest) -> Result<()> {
-    if manifest.chunk_size == 0 || manifest.chunk_size > 64 * 1024 * 1024 {
+    if manifest.chunk_size != CHUNK_SIZE || manifest.chunks > P2P_MAX_CHUNKS_PER_ASSEMBLY {
         bail!("chunk_size fora do limite seguro");
     }
     let expected_chunks = if manifest.size == 0 {
@@ -16719,7 +17039,26 @@ fn validate_folder_path(path: &str) -> Result<()> {
         bail!("caminho de pasta inválido: {path}");
     }
     for component in path.split('/') {
-        if component.is_empty() || component == "." || component == ".." {
+        // Windows: "C:/..." é absoluto e o join descarta o destino;
+        // ":" também é ADS; ponto/espaço final é removido pelo Windows
+        // (".. " vira ".."); CON/NUL/COM1 são dispositivos.
+        let stem = component
+            .split('.')
+            .next()
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+            || (stem.len() == 4
+                && (stem.starts_with("COM") || stem.starts_with("LPT"))
+                && stem.as_bytes()[3].is_ascii_digit());
+        if component.is_empty()
+            || component == "."
+            || component == ".."
+            || component.contains(':')
+            || component.ends_with('.')
+            || component.ends_with(' ')
+            || reserved
+        {
             bail!("caminho de pasta malicioso ou inválido: {path}");
         }
     }
@@ -16902,7 +17241,7 @@ fn restore_folder_archive(path: &Path) -> Result<bool> {
     let mut length_bytes = [0_u8; 8];
     file.read_exact(&mut length_bytes)?;
     let header_len = u64::from_be_bytes(length_bytes);
-    if header_len == 0 || header_len > 256 * 1024 * 1024 {
+    if header_len == 0 || header_len > 256 * 1024 * 1024 || header_len > file.metadata()?.len() {
         bail!("índice de pasta fora do limite");
     }
     let mut header_json = vec![0_u8; header_len as usize];
@@ -16980,7 +17319,7 @@ fn normalize_folder_stream(input: &Path, output: &Path) -> Result<FolderIndex> {
     let mut length_bytes = [0_u8; 8];
     file.read_exact(&mut length_bytes)?;
     let header_len = u64::from_be_bytes(length_bytes);
-    if header_len == 0 || header_len > 256 * 1024 * 1024 {
+    if header_len == 0 || header_len > 256 * 1024 * 1024 || header_len > file.metadata()?.len() {
         bail!("índice de pasta fora do limite");
     }
     let mut header_json = vec![0_u8; header_len as usize];
@@ -17079,7 +17418,7 @@ fn finalize_folder_chunks(
             .try_into()
             .map_err(|_| anyhow::anyhow!("cabeçalho de pasta inválido"))?,
     );
-    if header_len == 0 || header_len > 256 * 1024 * 1024 {
+    if header_len == 0 || header_len > 256 * 1024 * 1024 || header_len > size {
         bail!("índice de pasta fora do limite");
     }
     let header_total = (FOLDER_MAGIC.len() as u64 + 8 + header_len).div_ceil(CHUNK_SIZE as u64)
@@ -19036,7 +19375,7 @@ fn http_response(
     } else {
         ""
     };
-    write!(stream, "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, OPTIONS\r\nAccess-Control-Allow-Headers: X-DB-Request-ID\r\nAllow: GET, OPTIONS\r\nX-Content-Type-Options: nosniff\r\n{image_headers}X-DB-Protocol: {PROTOCOL_VERSION}\r\nX-DB-Node-ID: {node_id}\r\nX-DB-Public-Key: {public_key}\r\nX-DB-Request-ID: {request_id}\r\nX-DB-Signature: {signature}\r\nConnection: close\r\n\r\n", body.len())?;
+    write!(stream, "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nAccess-Control-Allow-Methods: GET, OPTIONS\r\nAccess-Control-Allow-Headers: X-DB-Request-ID\r\nAllow: GET, OPTIONS\r\nX-Content-Type-Options: nosniff\r\n{image_headers}X-DB-Protocol: {PROTOCOL_VERSION}\r\nX-DB-Node-ID: {node_id}\r\nX-DB-Public-Key: {public_key}\r\nX-DB-Request-ID: {request_id}\r\nX-DB-Signature: {signature}\r\nConnection: close\r\n\r\n", body.len())?;
     if let Some(rate) = max_upload_bytes_per_sec.filter(|rate| *rate > 0) {
         let started = std::time::Instant::now();
         for chunk in body.chunks(16 * 1024) {
@@ -19072,8 +19411,13 @@ fn serve_p2p_connection(
     public_key: &str,
     secret: &str,
     control: &LocalControl,
+    max_upload_bytes_per_sec: Option<u64>,
+    delay_ms: u64,
 ) -> Result<()> {
     let peer_hello = read_p2p_hello(&mut stream)?;
+    if control.banned_node_ids().contains(&peer_hello.node_id) {
+        bail!("computador banido da rede foi ignorado");
+    }
     validate_p2p_hello(&peer_hello)?;
     let mut registry = P2pSessionRegistry::default();
     if !accept_p2p_session(&mut registry, &peer_hello)? {
@@ -19201,7 +19545,15 @@ fn serve_p2p_connection(
                 },
                 secret,
             )?;
+            if delay_ms > 0 {
+                thread::sleep(std::time::Duration::from_millis(delay_ms));
+            }
             write_p2p_chunk_response(&mut stream, &response)?;
+            if let Some(rate) = max_upload_bytes_per_sec.filter(|rate| *rate > 0) {
+                let wait =
+                    std::time::Duration::from_secs_f64(response.data.len() as f64 / rate as f64);
+                thread::sleep(wait);
+            }
             end_p2p_transfer(&mut registry, &session_id);
         } else if value.get("request_id").is_some() {
             let request: P2pManifestRequest = serde_json::from_value(value)?;
@@ -19239,8 +19591,13 @@ fn local_http_response(
     body: &[u8],
     origin: Option<&str>,
 ) -> Result<()> {
-    let allow_origin = origin.unwrap_or("null");
-    write!(stream, "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: {allow_origin}\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, X-DB-Local-Control\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n", body.len())?;
+    let allow_origin = origin
+        .filter(|value| {
+            !value.contains(['\r', '\n'])
+                && local_request_allowed(true, Some("127.0.0.1"), Some(value))
+        })
+        .unwrap_or("http://127.0.0.1");
+    write!(stream, "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: {allow_origin}\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, X-DB-Local-Control\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: frame-ancestors 'none'\r\nX-Frame-Options: DENY\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n", body.len())?;
     stream.write_all(body)?;
     Ok(())
 }
@@ -19368,7 +19725,36 @@ fn handle_upload_begin(
     if begin.size == 0 {
         return local_error(stream, "400 Bad Request", "arquivo vazio", origin);
     }
-    if let Some((status, message)) = upload_space_check(control, begin.size) {
+    // Teto de sessões, expiração de abandonadas e espaço reservado
+    // das abertas contam na checagem (N sessões não enchem o disco).
+    let reserved: u64 = {
+        let now = now_secs();
+        let mut uploads = control.uploads.lock().unwrap_or_else(|e| e.into_inner());
+        let expired: Vec<String> = uploads
+            .iter()
+            .filter(|(_, session)| now.saturating_sub(session.created_at) > 3600)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in expired {
+            if let Some(session) = uploads.remove(&id) {
+                if let Some(parent) = session.directory.parent() {
+                    let _ = fs::remove_dir_all(parent);
+                }
+            }
+        }
+        if uploads.len() >= 4 {
+            return local_error(
+                stream,
+                "429 Too Many Requests",
+                "já há envios abertos demais; termine ou cancele um antes",
+                origin,
+            );
+        }
+        uploads.values().map(|session| session.size).sum()
+    };
+    if let Some((status, message)) =
+        upload_space_check(control, begin.size.saturating_add(reserved))
+    {
         return local_error(stream, &status, &message, origin);
     }
     let name = sanitize_upload_name(&begin.name);
@@ -19382,6 +19768,7 @@ fn handle_upload_begin(
         .join("package");
     fs::create_dir_all(directory.join("chunks"))?;
     let session = UploadSession {
+        created_at: now_secs(),
         name,
         kind: if begin.kind == "folder" {
             "folder".into()
@@ -19871,10 +20258,13 @@ fn serve_connection(
 ) -> Result<()> {
     stream.set_read_timeout(Some(std::time::Duration::from_secs(NETWORK_TIMEOUT_SECS)))?;
     stream.set_write_timeout(Some(std::time::Duration::from_secs(NETWORK_TIMEOUT_SECS)))?;
-    let peer_is_loopback = stream
-        .peer_addr()
-        .map(|address| address.ip().is_loopback())
-        .unwrap_or(false);
+    // Na porta de pares (external_only) quem chega pelo loopback é
+    // relay de estranho, não o dono: nunca tratar como confiável.
+    let peer_is_loopback = !external_only
+        && stream
+            .peer_addr()
+            .map(|address| address.ip().is_loopback())
+            .unwrap_or(false);
     let mut probe = [0u8; 4];
     let available = stream.peek(&mut probe)?;
     let looks_like_http = available >= 4
@@ -19886,7 +20276,10 @@ fn serve_connection(
             || probe == *b"PATC"
             || probe == *b"DELE");
     if available >= 4 && !looks_like_http {
-        if control.paused.load(Ordering::Relaxed) {
+        if control.paused.load(Ordering::Relaxed)
+            || !contribution_enabled
+            || !contribution_allowed(allowed_hours_utc)
+        {
             bail!("compartilhamento pausado neste computador");
         }
         return serve_p2p_connection(
@@ -19898,12 +20291,18 @@ fn serve_connection(
             public_key,
             secret,
             control,
+            max_upload_bytes_per_sec,
+            delay_ms,
         );
     }
     // Lê só os cabeçalhos primeiro; o corpo (upload) é tratado em fluxo.
     let mut raw = Vec::new();
     let mut buffer = [0_u8; 4096];
+    let header_deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     let header_end = loop {
+        if std::time::Instant::now() > header_deadline {
+            bail!("requisição lenta demais");
+        }
         if let Some(position) = raw.windows(4).position(|window| window == b"\r\n\r\n") {
             break position + 4;
         }
@@ -19969,7 +20368,11 @@ fn serve_connection(
     // Controle local: nunca faz parte da API pública somente leitura.
     if path.starts_with("/local/v1/") {
         let origin = header("origin");
-        if external_only || !local_request_allowed(peer_is_loopback, header("host"), origin) {
+        let sec_fetch_cross = matches!(header("sec-fetch-site"), Some("cross-site" | "same-site"));
+        if external_only
+            || sec_fetch_cross
+            || !local_request_allowed(peer_is_loopback, header("host"), origin)
+        {
             return local_http_response(
                 &mut stream,
                 "403 Forbidden",
@@ -21574,9 +21977,22 @@ fn serve_connection(
             None => br#"{"version":"db-banlist/1","banned":[]}"#.to_vec(),
         }
     } else if route_path == "/catalog" {
+        // API pública nunca vaza caminho local nem estado da tela.
+        let items = control
+            .catalog_items()
+            .into_iter()
+            .map(|mut item| {
+                item.original_path.clear();
+                item.my_rating = None;
+                item.downloads_local = 0;
+                item.can_delete = false;
+                item.can_edit_meta = false;
+                item
+            })
+            .collect();
         serde_json::to_vec(&CatalogResponse {
             scope: "connected-node".to_string(),
-            items: control.catalog_items(),
+            items,
         })?
     } else if route_path == "/item-meta" {
         // Registro assinado de capa/descrição, pra outro nó importar e
@@ -22608,7 +23024,9 @@ fn request_with_identity_address(address: &str, path: &str) -> Result<(Vec<u8>, 
         peer_host,
     )?;
     let mut response = Vec::new();
-    stream.read_to_end(&mut response)?;
+    stream
+        .take(MAX_HTTP_RESPONSE as u64 + 1)
+        .read_to_end(&mut response)?;
     if response.len() > MAX_HTTP_RESPONSE {
         bail!("resposta do peer excede o limite permitido");
     }
@@ -22686,7 +23104,9 @@ fn http_get_address(address: &str, path: &str, headers: &[(String, String)]) -> 
     request.push_str("Connection: close\r\n\r\n");
     stream.write_all(request.as_bytes())?;
     let mut response = Vec::new();
-    stream.read_to_end(&mut response)?;
+    stream
+        .take(16 * 1024 * 1024 + 1)
+        .read_to_end(&mut response)?;
     if response.len() > 16 * 1024 * 1024 {
         bail!("resposta do peer excede o limite permitido");
     }
@@ -24139,7 +24559,12 @@ impl FoundAccount {
 /// Só lê o cofre (formato) e o nick dos ajustes — não abre nada.
 fn account_marker(root: &Path) -> Option<FoundAccount> {
     let vault = root.join("data/master-identity.vault");
-    let bytes = fs::read(&vault).ok()?;
+    let mut bytes = Vec::new();
+    File::open(&vault)
+        .ok()?
+        .take(1024 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
     if bytes.len() > 1024 * 1024 {
         return None;
     }
@@ -24155,7 +24580,7 @@ fn account_marker(root: &Path) -> Option<FoundAccount> {
         .ok()
         .and_then(|raw| serde_json::from_slice::<LocalSettings>(&raw).ok())
         .and_then(|settings| settings.chat_nick)
-        .filter(|nick| !nick.trim().is_empty());
+        .and_then(|nick| sanitize_chat_nick(&nick).ok());
     let modified = fs::metadata(&vault).and_then(|meta| meta.modified()).ok();
     Some(FoundAccount {
         root: root.to_path_buf(),
@@ -29834,10 +30259,20 @@ mod tests {
 
     #[test]
     fn local_control_only_accepts_loopback_requests() {
-        assert!(local_request_allowed(
+        assert!(!local_request_allowed(
             true,
             Some("127.0.0.1:7000"),
             Some("null")
+        ));
+        assert!(!local_request_allowed(
+            true,
+            Some("127.0.0.1:7000"),
+            Some("http://127.0.0.1.evil.example")
+        ));
+        assert!(!local_request_allowed(
+            true,
+            Some("127.0.0.1:7000"),
+            Some("http://localhost.evil.example")
         ));
         assert!(local_request_allowed(true, Some("localhost:7000"), None));
         assert!(local_request_allowed(
@@ -29852,6 +30287,59 @@ mod tests {
             Some("127.0.0.1:7000"),
             Some("https://evil.example")
         ));
+    }
+
+    #[test]
+    fn audit_adversarial_regressions() {
+        // Pasta maliciosa estilo Windows não escapa do destino.
+        for bad in [
+            "C:/Users/x/AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup/evil.exe",
+            "pasta/.. /evil.exe",
+            "pasta/arquivo.txt:oculto",
+            "CON",
+            "pasta/COM1.txt",
+            "../evil.exe",
+        ] {
+            assert!(validate_folder_path(bad).is_err(), "{bad}");
+        }
+        assert!(validate_folder_path("jogo/fase1/mapa.dat").is_ok());
+        // SSRF: hostname, loopback, link-local e relay loopback fora.
+        for bad in [
+            "localhost:7000",
+            "127.0.0.1:7000",
+            "169.254.169.254:80",
+            "relay:127.0.0.1:7001",
+            "evil.example:7000",
+            "0.0.0.0:7000",
+        ] {
+            assert!(!candidate_is_usable(bad), "{bad}");
+        }
+        assert!(candidate_is_usable("203.0.113.10:7001"));
+        // Hex maiúsculo não é outra identidade.
+        assert!(decode_hash(&"AB".repeat(32), "x").is_err());
+        assert!(decode_hash(&"ab".repeat(32), "x").is_ok());
+        // Manifesto com chunk minúsculo é recusado.
+        let mut manifest = manifest_from_bytes("jogo.zip".into(), b"conteudo");
+        manifest.chunk_size = 1;
+        assert!(validate_manifest(&manifest).is_err());
+        // Atualização: host fora do GitHub e sem hash são recusados
+        // antes de qualquer download.
+        assert!(download_update_package(
+            "https://evil.example/db.zip",
+            None,
+            Some(&format!("sha256:{}", "a".repeat(64)))
+        )
+        .is_err());
+        assert!(download_update_package(
+            "http://127.0.0.1.evil.example/db.zip",
+            None,
+            Some(&format!("sha256:{}", "a".repeat(64)))
+        )
+        .is_err());
+        assert!(download_update_package("https://github.com/x/y.zip", None, None).is_err());
+        // Nome de upload reservado/ADS neutralizado.
+        assert_eq!(sanitize_upload_name("CON"), "arquivo");
+        assert_eq!(sanitize_upload_name("a.txt:ads"), "a.txt_ads");
     }
 
     #[test]
@@ -30679,13 +31167,14 @@ mod tests {
                 source_public_key: identity.public_key.clone(),
                 source_node_id: identity.node_id.clone(),
                 last_seen: now_secs(),
+                first_seen_ms: updated_at.saturating_mul(1000),
             }
         };
         // A é o registro mais antigo (publicador original); B, cópia depois.
         for control in [&control_a, &control_b, &control_c] {
             let mut records = control.catalog_records.lock().unwrap();
-            records.push(catalog_record(&a, 1_000));
-            records.push(catalog_record(&b, 2_000));
+            records.push(catalog_record(&a, 1_768_000_000));
+            records.push(catalog_record(&b, 1_768_001_000));
         }
         let png = test_png();
         // B (semeando) tenta editar aqui: recusado, e sem botão na tela.
@@ -31081,12 +31570,13 @@ mod tests {
                 source_public_key: identity.public_key.clone(),
                 source_node_id: identity.node_id.clone(),
                 last_seen: now_secs(),
+                first_seen_ms: updated_at.saturating_mul(1000),
             }
         };
         for control in [&control_a, &control_b, &control_c] {
             let mut records = control.catalog_records.lock().unwrap();
-            records.push(catalog_record(&a, 1_000));
-            records.push(catalog_record(&b, 2_000));
+            records.push(catalog_record(&a, 1_768_000_000));
+            records.push(catalog_record(&b, 1_768_001_000));
         }
 
         // Categoria fora da lista não entra nem assinada pelo dono.
@@ -31937,6 +32427,7 @@ mod tests {
             source_public_key: identity.public_key.clone(),
             source_node_id: identity.node_id.clone(),
             last_seen: now_secs(),
+            first_seen_ms: now_millis(),
         }
     }
 
@@ -32220,8 +32711,13 @@ mod tests {
             .restore_account_backup(&backup, "senha-master-forte", false)
             .unwrap();
         assert_eq!(restored.identity.public_key, identity.public_key);
+        // Restore grava COFRE cifrado, nunca identidade em claro.
+        let vault_bytes = fs::read(&identity_path).unwrap();
+        assert!(!String::from_utf8_lossy(&vault_bytes).contains(&identity.secret));
         assert_eq!(
-            read_identity(&identity_path).unwrap().node_id,
+            unlock_identity_vault(&identity_path, "senha-master-forte")
+                .unwrap()
+                .node_id,
             identity.node_id
         );
         assert!(fresh
@@ -32316,9 +32812,9 @@ mod tests {
                 receiver_public_key: other.public_key.clone(),
                 receiver_node_id: other.node_id.clone(),
                 content_hash: manifest.content_hash.clone(),
-                chunk_indexes: vec![0, 1],
-                chunk_hashes: vec![chunk_hash.clone(), chunk_hash.clone()],
-                amount: 2,
+                chunk_indexes: vec![0],
+                chunk_hashes: vec![chunk_hash.clone()],
+                amount: 1,
                 created_at: now_secs(),
                 signature: String::new(),
             },
@@ -32330,7 +32826,7 @@ mod tests {
         assert!(control.ingest_credit_receipt(forged, &me.secret).is_err());
         assert!(control.ingest_credit_receipt(receipt, &me.secret).unwrap());
         let metrics = control.profile_metrics_for(&me.public_key);
-        assert_eq!(metrics.get("chunks_served"), 2);
+        assert_eq!(metrics.get("chunks_served"), 1);
         assert!(metrics.get("xp") > 0);
         let view = control.profile_view(&me.public_key);
         assert!(view["achievements_unlocked"].as_u64().unwrap() > unlocked_before);
@@ -32355,7 +32851,7 @@ mod tests {
         let view_b = control_b.profile_view(&me.public_key);
         assert_eq!(view_b["nick"], "rafael");
         assert_eq!(control_b.avatar_bytes_for(&me.public_key).unwrap().0, jpeg);
-        assert_eq!(view_b["stats"]["chunks_served"], 2);
+        assert_eq!(view_b["stats"]["chunks_served"], 1);
         // Perfil adulterado não entra no outro nó.
         let mut forged_profile = record.clone();
         forged_profile.nick = "impostor".into();
@@ -32535,7 +33031,7 @@ mod tests {
             std::process::id(),
             now_secs()
         ));
-        let manifest = manifest_from_bytes("jogo.zip".into(), b"conteudo");
+        let manifest = manifest_from_bytes("jogo.zip".into(), &vec![7_u8; CHUNK_SIZE * 4 + 5]);
         let helper = rendezvous_test_identity(0xd1);
         let receiver_a = rendezvous_test_identity(0xd2);
         let receiver_b = rendezvous_test_identity(0xd3);
@@ -32568,7 +33064,7 @@ mod tests {
                     receiver_node_id: receiver.node_id.clone(),
                     content_hash: manifest.content_hash.clone(),
                     chunk_indexes: vec![0, 1, 2, 3, 4],
-                    chunk_hashes: vec![hex_hash(hash(b"a")); 5],
+                    chunk_hashes: manifest.chunk_hashes.clone(),
                     amount: 5,
                     created_at: now,
                     signature: String::new(),

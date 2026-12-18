@@ -1,5 +1,57 @@
 # DB Universal — Status de Continuidade
 
+## 2026-12-18 — v0.5.9 (não publicada) — AUDITORIA adversarial
+- Rafael pediu fuçar erros/brechas e se participante malicioso consegue
+  acessar o PC de quem está na rede. Três varreduras (HTTP/update,
+  assinaturas/governança, créditos/P2P) + correções dos graves/médios.
+- INVASÃO DO PC: (1) CSRF no controle local fechado — Origin loopback
+  EXATO (127.0.0.1.evil.com não passa), Origin "null" recusado,
+  Sec-Fetch-Site cross-site recusado, sem refletir Origin, headers
+  nosniff/frame-ancestors; site/arquivo html malicioso não controla
+  mais o nó nem publica arquivo do disco. (2) Pasta maliciosa estilo
+  Windows ("C:/.../Startup/evil.exe", ".. ", ADS ":", CON/COM1)
+  recusada no núcleo e na tela — baixar pasta não grava fora do
+  destino. (3) Relay chega como externo (não loopback confiável):
+  pausa/rate-limit valem, teto de threads de relay e volume/sessão.
+  (4) SSRF: candidate só IP literal, sem loopback/link-local/hostname,
+  privado só na mesma /24 de casa. (5) API pública não vaza mais
+  caminho local do original nem estado da tela; sem CORS aberto.
+- GOVERNANÇA: governança forjada por não-ADM não é mais adotada
+  (transição só assinada por master/conselho atual, sem salto de
+  sequence); status de proposta (não assinado) não aprova categoria/
+  regra nem fecha votação — recontagem de votos elegíveis; posse de
+  publicador original por primeira observação local (updated_at=0 não
+  rouba capa/categoria/apagar); hex maiúsculo não é outra identidade;
+  banlist não bane o master nem vence com issued_at futuro.
+- CONTA/CRÉDITOS: restore grava cofre RECIFRADO (antes: segredo em
+  claro no arquivo do cofre e conta quebrava na reabertura) e não
+  importa consentimentos do backup; recibo de item inventado/fora do
+  manifesto não paga; pedido "atendido" exige atendimento assinado +
+  item conhecido; crédito de rendezvous não re-paga acumulado por
+  hora; poda do extrato consolida saldo e ids pagos (replay não paga).
+- ROBUSTEZ/DoS: chunk de réplica com comprimento exato (disco não
+  enche além do limite), chunk_size fixo 1 MiB em manifesto/catálogo,
+  leituras de peer/Firebase com teto antes de alocar (OOM), upload
+  com teto de sessões/expiração/reserva, slowloris com deadline,
+  rendezvous com teto de conexões, P2P respeita pausa/horário/teto de
+  upload e banido, tetos totais de catálogo/ratings, chat sem
+  retrodatação de banido e cota por autor, idade máx. 7 dias.
+- ATUALIZAÇÃO: só HTTPS do GitHub (allowlist), hash sha256
+  OBRIGATÓRIO, asset por nome exato. RESIDUAL: hash vem da mesma
+  release — conta do GitHub comprometida ainda troca o binário;
+  assinatura própria com chave embutida é o próximo passo (precisa
+  chave do Rafael). Firebase: regras ganharam tetos
+  (candidates<=8, contents<=128) — RAFAEL precisa republicar as
+  regras no console; sem auth, overwrite de anúncio alheio continua
+  possível no quadro (cliente não quarentena mais a vítima).
+  RESIDUAIS conhecidos: Sybil ainda infla crédito/Pro/rating (custo
+  de identidade é desenho futuro), ADM individual ainda tem poderes
+  diretos (banlist/tombstone/chat), primeiro contato adota fundador
+  do peer (pin DB_MASTER_PUBLIC_KEY existe), processo local de outro
+  usuário do mesmo PC ainda chama /local/v1 (token futuro).
+- Testes: cargo 111/111 (novo audit_adversarial_regressions).
+  Próxima release: v0.5.9 (aguarda aprovação).
+
 ## 2026-12-18 — v0.5.7 (não publicada)
 - Categorias (Rafael: faltam muitas): lista inicial de 13 -> 35
   (NES, Game Boy, GBA, GameCube, Wii, Switch, Saturn, Dreamcast,
