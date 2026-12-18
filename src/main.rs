@@ -3008,6 +3008,16 @@ fn version_newer(latest: &str, current: &str) -> bool {
     }
 }
 
+/// Nome do pacote Windows na release. O build do Windows 7
+/// (target x86_64-win7-windows-msvc) atualiza pelo pacote dele.
+fn windows_update_asset(windows7: bool) -> &'static str {
+    if windows7 {
+        "db-universal-windows7-x64.zip"
+    } else {
+        "db-universal-windows-x64.zip"
+    }
+}
+
 /// Monta a resposta do /local/v1/update-check a partir do JSON da
 /// release (GitHub). Sem rede aqui: função pura, testável.
 /// `os` é std::env::consts::OS ("windows", "linux", ...); só
@@ -3035,7 +3045,12 @@ fn update_info_from_json(json: &serde_json::Value, current: &str, os: &str) -> s
             .and_then(|value| value.as_array())
             .and_then(|assets| {
                 let wanted = if os == "windows" {
-                    "db-universal-windows-x64.zip"
+                    // O pacote comum exige Windows 10+ (a std atual do
+                    // Rust usa ProcessPrng). Quem está no pacote do
+                    // Windows 7 tem que atualizar pelo pacote dele,
+                    // senão a atualização troca um programa que abre
+                    // por um que nem inicia no PC da pessoa.
+                    windows_update_asset(cfg!(target_vendor = "win7"))
                 } else {
                     "db-universal-linux-x64.tar.gz"
                 };
@@ -4269,6 +4284,23 @@ fn extra_copy_pids(candidates: &[(u32, PathBuf)], target_exe: &Path, own_pid: u3
         .collect()
 }
 
+/// Script PowerShell que encerra as outras cópias do DB. Aspas
+/// simples do caminho são escapadas dobrando, como manda o
+/// PowerShell. Get-CimInstance só existe do PowerShell 3 (Windows 8)
+/// pra cima; no Windows 7 (PowerShell 2) o caminho é Get-WmiObject —
+/// sem a reserva, a atualização no Win7 nunca encerrava a cópia da
+/// bandeja e a troca do exe era negada.
+fn windows_kill_extra_copies_script(own_pid: u32, target_exe: &Path) -> String {
+    let exe = target_exe.display().to_string().replace('\'', "''");
+    format!(
+        "$me={own_pid}; $exe='{exe}'; \
+         $procs = if (Get-Command Get-CimInstance -ErrorAction SilentlyContinue) \
+         {{ Get-CimInstance Win32_Process }} else {{ Get-WmiObject Win32_Process }}; \
+         $procs | Where-Object {{ $_.ProcessId -ne $me -and $_.ExecutablePath -eq $exe }} \
+         | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}"
+    )
+}
+
 /// Encerra cópia extra do próprio DB (ex.: a que o autostart deixou
 /// na bandeja) antes da troca — no Windows ela segura o exe e a
 /// renomeação é negada. Nunca mata esta instância. Melhor esforço:
@@ -4277,14 +4309,8 @@ fn kill_extra_copies(target_exe: &Path) {
     #[cfg(windows)]
     {
         // Sem dependência nova: PowerShell já vem no Windows e sabe
-        // o caminho do exe de cada processo. Aspas simples do
-        // caminho são escapadas dobrando, como manda o PowerShell.
-        let exe = target_exe.display().to_string().replace('\'', "''");
-        let script = format!(
-            "$me={}; $exe='{}'; Get-CimInstance Win32_Process | Where-Object {{ $_.ProcessId -ne $me -and $_.ExecutablePath -eq $exe }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}",
-            std::process::id(),
-            exe
-        );
+        // o caminho do exe de cada processo.
+        let script = windows_kill_extra_copies_script(std::process::id(), target_exe);
         let _ = hidden_command("powershell")
             .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
             .output();
@@ -39315,6 +39341,16 @@ mod tests {
     #[test]
     fn update_version_parse_compare_and_info() {
         assert_eq!(APP_VERSION, env!("CARGO_PKG_VERSION"));
+        // Windows 7 atualiza pelo pacote dele; o comum nem abre lá.
+        assert_eq!(windows_update_asset(true), "db-universal-windows7-x64.zip");
+        assert_eq!(windows_update_asset(false), "db-universal-windows-x64.zip");
+        // PowerShell 2 (Windows 7) não tem Get-CimInstance: o script
+        // precisa da reserva Get-WmiObject e escapar aspas do caminho.
+        let script =
+            windows_kill_extra_copies_script(42, Path::new("C:\\Users\\o'brien\\DB Universal.exe"));
+        assert!(script.contains("Get-WmiObject Win32_Process"));
+        assert!(script.contains("o''brien"));
+        assert!(script.contains("$me=42"));
         assert_eq!(parse_version("0.3.0"), Some((0, 3, 0)));
         assert_eq!(parse_version("v0.4.0"), Some((0, 4, 0)));
         assert_eq!(parse_version("lixo"), None);

@@ -4,6 +4,9 @@ Uma loja dos seus arquivos, como a Epic Games ou a Steam. Sem comandos.
 
 ## Windows
 
+Computador com **Windows 7**? Baixe o pacote **`db-universal-windows7-x64.zip`**
+(o pacote comum do Windows só abre no Windows 10 pra cima). O resto é igual.
+
 1. Baixe o ZIP do Windows e **extraia tudo** para uma pasta (não abra de dentro do ZIP).
 2. Clique duas vezes em **`DB Universal.exe`**.
 3. Abre uma **janela do programa** (sem tela preta): se você já tem conta

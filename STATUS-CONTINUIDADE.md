@@ -1,5 +1,36 @@
 # DB Universal — Status de Continuidade
 
+## 2026-12-18 — v0.5.19 (não publicada) — pacote Windows 7
+- Rafael abriu a v0.5.18 num notebook Windows 7: "ponto de entrada
+  ProcessPrng não encontrado em bcryptprimitives.dll" — a std
+  atual do Rust exige Windows 10+, o programa nem inicia.
+- Solução: target x86_64-win7-windows-msvc (tier 3) com nightly +
+  `-Z build-std=std` SÓ nesse pacote; workflow portable.yml ganha
+  a entrada "Windows 7 x64" gerando db-universal-windows7-x64.zip
+  na mesma release. Pacotes Windows comum e Linux seguem no
+  stable, intocados. Toolchain antiga (1.77) descartada: as
+  dependências atuais pedem rustc novo.
+- Atualização: build Win7 (cfg target_vendor="win7") procura o
+  asset windows7 na release — nunca troca pelo pacote que não
+  abre no PC da pessoa.
+- Auditoria pós-Win7: GUI usa só APIs antigas (DwmSetWindowAttribute
+  attrs 20/33 falham em silêncio no Win7, retorno ignorado);
+  firewall netsh advfirewall e autostart reg.exe existem no Win7;
+  TLS é rustls+ring+webpki-roots (sem SChannel); getrandom 0.4.4
+  tem backend legado pro target win7 (RtlGenRandom) e o 0.2 usa
+  BCryptGenRandom (Vista+); socket2 WSASendMsg é Vista+.
+  Único problema real: Get-CimInstance é PowerShell 3+ (Win8+) e o
+  Win7 tem PowerShell 2 — script de encerrar cópias extras ganhou
+  reserva Get-WmiObject. Seletor/firewall/disco já eram PS2.
+- LEIA-ME avisa qual pacote baixar no Windows 7.
+- Testes: cargo test --release 136/136; cargo fmt limpo; YAML do
+  workflow válido. Local: nightly + build-std compilou a std do
+  target win7 até onde deu (core ok); build completo local não
+  fechou porque o ring precisa do compilador/headers MSVC, que só
+  o runner Windows do GitHub tem — pacote Win7 se prova na
+  primeira release/tag (ou workflow_dispatch). Navegador da loja
+  no Win7 precisa ser razoavelmente atual (ex.: Firefox ESR).
+
 ## 2026-12-18 — v0.5.18 (não publicada) — card Rede largo na tela Meu PC
 - Pedido do Rafael com foto: o card REDE era o 5º da grade de
   métricas e caía sozinho numa coluna estreita e alta, texto

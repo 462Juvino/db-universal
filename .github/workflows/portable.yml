@@ -23,22 +23,45 @@ jobs:
           - name: Windows x64
             os: windows-latest
             target: x86_64-pc-windows-msvc
+            toolchain: stable
+            build_args: ''
             binary: db-fase0.exe
             friendly: DB Universal.exe
             archive: db-universal-windows-x64.zip
+          # Windows 7: a std atual do Rust exige Windows 10+ (usa
+          # ProcessPrng, que não existe no Win7 — o programa nem
+          # abre). O target x86_64-win7-windows-msvc é tier 3 (sem
+          # std pronta), então compila a std do código-fonte com
+          # nightly + build-std. Só este pacote usa nightly; os
+          # outros seguem no stable de sempre.
+          - name: Windows 7 x64
+            os: windows-latest
+            target: x86_64-win7-windows-msvc
+            toolchain: nightly
+            build_args: '-Z build-std=std'
+            binary: db-fase0.exe
+            friendly: DB Universal.exe
+            archive: db-universal-windows7-x64.zip
           - name: Linux x64
             os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
+            toolchain: stable
+            build_args: ''
             binary: db-fase0
             friendly: DB Universal
             archive: db-universal-linux-x64.tar.gz
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - if: matrix.toolchain == 'stable'
+        uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+      - if: matrix.toolchain == 'nightly'
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
       - name: Build
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --release --target ${{ matrix.target }} ${{ matrix.build_args }}
       - name: Assemble portable folder
         shell: bash
         run: |
