@@ -1,5 +1,20 @@
 # DB Universal — Status de Continuidade
 
+## 2026-12-18 — v0.5.6 (não publicada)
+- Adicionar em 3 passos (Rafael: "não encontro botão de submeter"):
+  escolher/arrastar/colar caminho só PREPARA o item (nome, tamanho,
+  modo, "ainda não subiu", Trocar/Remover); passo 2 categoria/capa/
+  descrição opcionais; rodapé fixo com botão grande "Subir pra rede"
+  desabilitado com o motivo ao lado. Publicar só no botão final, nos
+  dois modos (duplicar e original), com trava de clique duplo,
+  progresso/pausar/cancelar e sucesso "Arquivo publicado na rede"
+  + Ver na loja / Adicionar outro. Novo POST /local/v1/original/prepare
+  só descreve (seletor ou caminho), não publica.
+- Testes: cargo 106/106 (novo: prepare descreve arquivo/pasta e
+  recusa inexistente/vazio), JS OK, test_add_flow.sh ADD_FLOW_OK
+  (UI + preparar não publica + botão final publica), ORIGINAL_OK,
+  CATEGORY_OK, COVER_OK. Próxima release: v0.5.6.
+
 ## 2026-12-18 — v0.5.5 (não publicada)
 - Seletor nativo ("Usar o arquivo onde ele está", Meu PC, Apontar de
   novo) não abria na frente no Windows do Rafael: diálogo sem janela

@@ -278,6 +278,30 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0d1015;border:1px so
 .step b{color:var(--accent-hi);font-size:13.5px}
 .step p{color:var(--muted);margin:4px 0 0;font-size:13px}
 
+/* Adicionar em 3 passos: escolher só prepara; quem publica é o
+   botão grande do rodapé fixo (Rafael não achava onde submeter). */
+.add-step-head{display:flex;align-items:center;gap:10px;text-align:left;margin:0 0 12px}
+.add-step-head .n{width:28px;height:28px;border-radius:50%;background:var(--accent);
+ color:#fff;font-weight:700;display:grid;place-items:center;flex:none;font-size:14px}
+.add-step-head b{font-size:15.5px}
+.add-step-head span{color:var(--muted);font-size:12.5px}
+.add-step-box{border:1px solid var(--line);border-radius:10px;background:var(--panel);
+ padding:18px 20px;margin-top:14px;text-align:left}
+.staged{border:1px solid var(--accent);background:#122019;border-radius:8px;
+ padding:13px 15px;margin:14px auto 0;max-width:640px;text-align:left;
+ display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+.staged b{overflow-wrap:anywhere}
+.staged .meta{display:block;margin-top:2px}
+.add-footer{position:sticky;bottom:0;z-index:5;margin-top:14px;
+ background:var(--bg2);border:1px solid var(--line);border-radius:10px;
+ padding:14px 18px;display:flex;align-items:center;gap:16px;flex-wrap:wrap;
+ box-shadow:0 -8px 24px rgba(0,0,0,.35)}
+.add-footer .why{color:var(--muted);font-size:13px;flex:1;min-width:220px}
+#submitAdd{font-size:16px;padding:13px 30px;border-radius:8px}
+.add-done{border:1px solid var(--accent);background:#122019;border-radius:10px;
+ padding:18px 20px;margin-top:14px;text-align:left}
+.add-done b{font-size:16px;color:var(--accent-hi)}
+
 /* ---------- chat ---------- */
 .chat-layout{display:grid;grid-template-columns:230px 1fr;border:1px solid var(--line);
  border-radius:8px;overflow:hidden;background:var(--bg2);height:calc(100dvh - 240px);min-height:420px}
@@ -538,11 +562,12 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0d1015;border:1px so
 
   <section class="screen" id="biblioteca" data-screen="biblioteca"><div class="screen-inner"><div class="screen-head"><div><h2>Minha biblioteca</h2><p>Arquivos guardados neste computador e downloads desta tela.</p></div></div>
     <div id="library"></div></div></section>
-  <section class="screen" id="adicionar" data-screen="adicionar"><div class="screen-inner"><div class="screen-head"><div><h2>Adicionar um arquivo ou pasta</h2><p>Arraste para cá ou escolha no computador. Pasta entra inteira, com subpastas e arquivos nos lugares. A gente cuida do resto.</p></div></div>
+  <section class="screen" id="adicionar" data-screen="adicionar"><div class="screen-inner"><div class="screen-head"><div><h2>Adicionar um arquivo ou pasta</h2><p>São 3 passos: escolher, caprichar se quiser e apertar o botão de subir. Escolher ainda não publica nada.</p></div></div>
     <div class="drop" id="dropZone">
+      <div class="add-step-head"><span class="n">1</span><b>Escolha o arquivo ou a pasta</b><span>arraste pra cá ou use os botões — isso só prepara, ainda não sobe</span></div>
       <div class="drop-icon" aria-hidden="true"><svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M12 16V4m0 0 4 4m-4-4L8 8"/><path d="M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/></svg></div>
       <h3>Solte o arquivo ou a pasta aqui</h3>
-      <p>Ele é dividido em pedaços, conferido e guardado para poder ser baixado de novo. Sem limite de tamanho: pode ser um filme, um jogo ou um arquivo de 1 TB — o único limite é o espaço livre no seu disco. Se não couber, a gente avisa antes de começar.</p>
+      <p>Sem limite de tamanho: pode ser um filme, um jogo ou um arquivo de 1 TB — o único limite é o espaço livre no seu disco. Pasta entra inteira, com subpastas e arquivos nos lugares.</p>
       <input id="fileInput" type="file" hidden>
       <input id="folderInput" type="file" webkitdirectory hidden>
       <div style="text-align:left;max-width:640px;margin:14px auto">
@@ -557,11 +582,18 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0d1015;border:1px so
         <p class="meta" style="margin:0 0 6px">O seletor não abriu? Cole aqui o caminho do arquivo ou da pasta (no Explorador de Arquivos: botão direito no item → “Copiar como caminho”) e clique em usar:</p>
         <div style="display:flex;gap:8px"><input id="originalManualPath" type="text" placeholder="Ex.: D:\Jogos\3 Ninjas Kick Back.zip" style="flex:1" aria-label="Caminho do arquivo ou pasta"><button id="originalManualUse" type="button">Usar este caminho</button></div>
       </div>
-      <div class="cover-panel">
+      <div class="staged" id="stagedBox" hidden>
+        <div style="flex:1;min-width:220px"><b id="stagedName"></b><span class="meta" id="stagedMeta"></span></div>
+        <button id="stagedSwap" type="button">Trocar</button>
+        <button id="stagedRemove" class="ghost" type="button">Remover</button>
+      </div>
+    </div>
+    <div class="add-step-box">
+      <div class="add-step-head"><span class="n">2</span><b>Categoria, capa e descrição</b><span>opcional — pode pular direto pro passo 3</span></div>
+      <div class="cover-panel" style="margin-top:0">
         <div class="cover-preview" id="coverPreview">Sem capa</div>
         <div>
-          <b>Capa, descrição e categoria (opcional)</b>
-          <p style="margin:6px 0">Escolha uma imagem JPG, PNG ou WebP pra aparecer no cartão da loja, igual Steam/Epic. A gente reduz pra ~800px aqui no navegador. Vale pro próximo arquivo/pasta que você adicionar; sem capa, fica o fundo colorido.</p>
+          <p style="margin:0 0 6px;color:var(--muted);font-size:13.5px">Capa JPG, PNG ou WebP pra aparecer no cartão da loja, igual Steam/Epic. Sem capa, fica o fundo colorido.</p>
           <input id="coverInput" type="file" accept="image/jpeg,image/png,image/webp" hidden>
           <button id="chooseCover" type="button">Escolher capa</button>
           <button id="clearCover" class="ghost" type="button" hidden>Remover capa</button>
@@ -571,16 +603,23 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0d1015;border:1px so
           <p class="meta" id="categoryHint" style="margin:6px 0 0"></p>
         </div>
       </div>
-      <div class="progress" id="uploadProgress" style="max-width:520px;margin:18px auto 0;text-align:left">
+    </div>
+    <div class="add-done" id="addDone" hidden>
+      <b>Arquivo publicado na rede ✓</b>
+      <p class="meta" id="addDoneMeta" style="margin:6px 0 12px"></p>
+      <button class="primary" id="addDoneStore" type="button">Ver na loja</button>
+      <button id="addDoneAnother" type="button">Adicionar outro</button>
+    </div>
+    <div class="add-footer">
+      <div class="add-step-head" style="margin:0"><span class="n">3</span><b>Subir pra rede</b></div>
+      <span class="why" id="submitWhy">Escolha um arquivo ou pasta no passo 1 pra liberar o botão.</span>
+      <button class="primary" id="submitAdd" type="button" disabled>Subir pra rede</button>
+      <div class="progress" id="uploadProgress" style="flex-basis:100%;text-align:left">
         <small id="uploadLabel">Enviando…</small><div class="track"><div class="fill" id="uploadFill"></div></div>
         <div style="display:flex;gap:8px;margin-top:10px"><button id="uploadPause" type="button">Pausar envio</button><button id="uploadCancel" class="ghost" type="button">Cancelar</button></div>
       </div>
     </div>
-    <div class="steps">
-      <div class="step"><b>1. Você escolhe</b><p>Foto, documento, vídeo, jogo ou qualquer outro arquivo.</p></div>
-      <div class="step"><b>2. O DB prepara</b><p>Divide, confere se está tudo íntegro e guarda os pedaços.</p></div>
-      <div class="step"><b>3. Fica na loja</b><p>O arquivo aparece na vitrine, pronto para baixar quando precisar.</p></div>
-    </div></div></section>
+  </div></section>
   <section class="screen" id="chat" data-screen="chat"><div class="screen-inner" style="max-width:none"><div class="screen-head"><div><h2>Chat</h2><p>Conversa da comunidade viajando entre os computadores, sem servidor central. Cada mensagem sai com o nick do seu perfil e é assinada pela sua conta — não dá pra mandar fingindo ser outra pessoa.</p></div></div>
 <div id="chatNotice" class="chat-notice" hidden></div>
 <div class="chat-layout">
@@ -924,7 +963,7 @@ function suggestCategory(name){
 }
 function suggestCategoryFor(name){
  const id=suggestCategory(name),sel=$("#itemCategory"),hint=$("#categoryHint");
- if(id&&sel){sel.value=id;if(hint)hint.textContent="Sugerimos “"+categoryLabel(id)+"” pelo nome do arquivo — se não for isso, troque aqui enquanto envia."}
+ if(id&&sel){sel.value=id;if(hint)hint.textContent="Sugerimos “"+categoryLabel(id)+"” pelo nome do arquivo — se não for isso, troque aqui antes de subir."}
  else if(hint)hint.textContent="";
 }
 
@@ -1595,7 +1634,7 @@ $("#coverInput").onchange=async()=>{
   pendingCoverUrl=URL.createObjectURL(pendingCoverBlob);
   showCoverPreview($("#coverPreview"),pendingCoverUrl);
   $("#clearCover").hidden=false;
-  toast("Capa pronta ✓ Ela entra junto do próximo arquivo/pasta que você adicionar.");
+  toast("Capa pronta ✓ Ela entra junto quando você apertar “Subir pra rede”.");
  }catch(e){notice(e.message,"bad")}
 };
 $("#clearCover").onclick=()=>{
@@ -1658,33 +1697,97 @@ $("#editMetaSave").onclick=async()=>{
  }catch(e){notice("Não consegui salvar: "+e.message,"bad")}
 };
 
-// Adicionar arquivo (arrastar ou escolher), um de cada vez, com progresso real.
+// Adicionar em 3 passos (Rafael, 2026-12-18: escolher enviava na
+// hora e não havia botão de submeter — ele achava que não subia).
+// Passo 1 só PREPARA o item (staged); capa/categoria são o passo 2;
+// quem publica é o botão grande "Subir pra rede" do rodapé fixo.
 const drop=$("#dropZone"),input=$("#fileInput");
 const addMode=()=>document.querySelector('input[name="addMode"]:checked')?.value||"duplicate";
+let staged=null;      // item preparado, ainda NÃO publicado
+let submitting=false; // trava contra clique duplo / envio duplicado
+let publishedName=""; // último publicado (tela de sucesso)
+function stagedSummary(){
+ if(!staged)return null;
+ const modeLabel=staged.mode==="original"?"usar onde ele está (sem cópia)":"duplicar pro DB";
+ if(staged.type==="files"){
+  const total=staged.files.reduce((sum,f)=>sum+f.size,0);
+  const name=staged.files.length===1?staged.files[0].name:staged.files.length+" arquivos";
+  return {name,meta:bytes(total)+" · "+modeLabel+" · ainda não subiu"};
+ }
+ if(staged.type==="folder"){
+  const total=staged.entries.reduce((sum,e)=>sum+(e.file?e.file.size:0),0);
+  return {name:staged.name,meta:"pasta · "+bytes(total)+" · "+modeLabel+" · ainda não subiu"};
+ }
+ return {name:staged.name,meta:(staged.kind==="folder"?"pasta · ":"")+bytes(staged.size)+" · "+modeLabel+" · ainda não subiu"};
+}
+function drawAddState(){
+ const box=$("#stagedBox"),summary=stagedSummary();
+ box.hidden=!summary;
+ if(summary){$("#stagedName").textContent=summary.name;$("#stagedMeta").textContent=summary.meta}
+ const btn=$("#submitAdd"),why=$("#submitWhy");
+ btn.disabled=!staged||submitting;
+ btn.textContent=submitting?"Subindo…":"Subir pra rede";
+ why.textContent=submitting
+  ?"Subindo pra rede — não aperte de novo, o progresso aparece aqui embaixo."
+  :staged
+   ?"Pronto pra subir: confira a categoria/capa no passo 2 (opcional) e aperte o botão."
+   :publishedName
+    ?"“"+publishedName+"” já está na rede. Pra subir outro, escolha no passo 1."
+    :"Escolha um arquivo ou pasta no passo 1 pra liberar o botão.";
+ $("#stagedSwap").disabled=submitting;
+ $("#stagedRemove").disabled=submitting;
+ $("#addDone").hidden=!publishedName||submitting;
+ if(publishedName)$("#addDoneMeta").textContent="“"+publishedName+"” já aparece na loja e pode ser baixado pela rede.";
+}
+function stageItem(item){
+ if(submitting)return;
+ staged=item;publishedName="";
+ suggestCategoryFor(item.type==="files"?item.files[0].name:item.name);
+ drawAddState();
+ toast("Preparado ✓ Agora confira o passo 2 (opcional) e aperte “Subir pra rede”.");
+}
+function clearStaged(){if(submitting)return;staged=null;drawAddState()}
 document.querySelectorAll('input[name="addMode"]').forEach(r=>r.onchange=()=>{
  const orig=addMode()==="original";
  $("#addModeHint").textContent=orig?"No modo original, use os botões Escolher arquivo/pasta (o programa abre o seletor do sistema pra saber onde o arquivo mora). Se o seletor não aparecer, cole o caminho no campo abaixo. Arrastar pra cá continua duplicando.":"";
  const man=$("#originalManual");if(man)man.hidden=!orig;
+ if(staged&&staged.mode!==addMode()){staged=null;notice("Modo trocado: escolha o arquivo de novo no passo 1.","")}
+ drawAddState();
 });
-async function addOriginal(kind,path){
+async function prepareOriginal(kind,path){
+ if(submitting)return;
  try{
   notice(path?"Conferindo o caminho…":"Abrindo o seletor do sistema (ele abre na frente desta janela)…","");
-  const r=await localPost("/local/v1/original/add",path?{kind,path}:{kind});
-  toast("“"+r.title+"” entrou usando o arquivo onde ele está ✓");
-  if(r.content_hash)await applyPendingMeta(r.content_hash).catch(e=>notice("O item entrou, mas a capa não: "+e.message,"bad"));
-  refresh();
- }catch(e){notice("Não consegui adicionar: "+e.message,"bad")}
+  const r=await localPost("/local/v1/original/prepare",path?{kind,path}:{kind});
+  stageItem({mode:"original",type:"original",kind:r.kind,path:r.path,name:r.name,size:r.size});
+ }catch(e){notice("Não consegui preparar: "+e.message,"bad")}
 }
-$("#chooseFile").onclick=()=>{if(addMode()==="original")addOriginal("file");else input.click()};
-$("#originalManualUse").onclick=()=>{const v=$("#originalManualPath").value.trim();if(!v){notice("Cole o caminho do arquivo ou da pasta primeiro.","bad");return}addOriginal("file",v)};
-input.onchange=()=>{if(input.files.length){suggestCategoryFor(input.files[0].name);uploadFiles([...input.files])}input.value=""};
+$("#chooseFile").onclick=()=>{if(submitting)return;if(addMode()==="original")prepareOriginal("file");else input.click()};
+$("#originalManualUse").onclick=()=>{const v=$("#originalManualPath").value.trim();if(!v){notice("Cole o caminho do arquivo ou da pasta primeiro.","bad");return}prepareOriginal("",v)};
+input.onchange=()=>{if(input.files.length)stageItem({mode:"duplicate",type:"files",files:[...input.files]});input.value=""};
 ["dragenter","dragover"].forEach(ev=>drop.addEventListener(ev,e=>{e.preventDefault();drop.classList.add("over")}));
 ["dragleave","drop"].forEach(ev=>drop.addEventListener(ev,e=>{e.preventDefault();drop.classList.remove("over")}));
 drop.addEventListener("drop",async e=>{
+ if(submitting)return;
  const folder=await entriesFromDrop(e.dataTransfer).catch(()=>null);
- if(folder&&folder.entries.length){suggestCategoryFor(folder.name);uploadFolder(folder.name,folder.entries);return}
- const files=[...e.dataTransfer.files];if(files.length){suggestCategoryFor(files[0].name);uploadFiles(files)}
+ if(folder&&folder.entries.length){stageItem({mode:"duplicate",type:"folder",name:folder.name,entries:folder.entries});return}
+ const files=[...e.dataTransfer.files];if(files.length)stageItem({mode:"duplicate",type:"files",files});
 });
+$("#stagedRemove").onclick=clearStaged;
+$("#stagedSwap").onclick=()=>{
+ if(!staged||submitting)return;
+ if(staged.mode==="original")prepareOriginal(staged.kind);
+ else if(staged.type==="folder")$("#folderInput").click();
+ else input.click();
+};
+$("#addDoneStore").onclick=()=>showScreen("loja");
+$("#addDoneAnother").onclick=()=>{
+ publishedName="";staged=null;
+ $("#clearCover").click();$("#itemDescription").value="";
+ if($("#itemCategory"))$("#itemCategory").value="";
+ if($("#categoryHint"))$("#categoryHint").textContent="";
+ drawAddState();showScreen("adicionar");
+};
 let currentUpload=null; // {file,uploadId,offset,partSize,paused,cancelled}
 $("#uploadPause").onclick=()=>{
  if(!currentUpload)return;
@@ -1697,18 +1800,47 @@ $("#uploadCancel").onclick=async()=>{
  currentUpload.cancelled=true;currentUpload.paused=false;
  try{await localPost("/local/v1/upload/cancel?upload_id="+encodeURIComponent(currentUpload.uploadId))}catch{}
 };
+// Botão final: único lugar que publica, nos dois modos.
+$("#submitAdd").onclick=async()=>{
+ if(!staged||submitting)return;
+ submitting=true;publishedName="";drawAddState();
+ const item=staged;
+ try{
+  let result=null,name="";
+  if(item.mode==="original"){
+   name=item.name;
+   result=await localPost("/local/v1/original/add",{kind:item.kind,path:item.path});
+  }else if(item.type==="folder"){
+   name=item.name;
+   result=await uploadFolder(item.name,item.entries);
+  }else{
+   name=item.files.length===1?item.files[0].name:item.files.length+" arquivos";
+   result=await uploadFiles(item.files);
+  }
+  if(!result)throw new Error("envio cancelado — nada foi publicado");
+  if(result.content_hash)await applyPendingMeta(result.content_hash)
+   .catch(e=>notice("O arquivo subiu, mas a capa/categoria não: "+e.message,"bad"));
+  staged=null;publishedName=name;
+  toast("Arquivo publicado na rede ✓");
+ }catch(e){
+  notice("Não consegui subir: "+e.message+" — o item continua preparado, é só tentar de novo.","bad");
+ }
+ submitting=false;currentUpload=null;
+ $("#uploadProgress").classList.remove("show");
+ drawAddState();refresh();
+};
 async function uploadFiles(files){
+ let last=null;
  for(const file of files){
-  if(file.size===0){notice("“"+file.name+"” está vazio e não foi adicionado.","bad");continue}
+  if(file.size===0)throw new Error("“"+file.name+"” está vazio");
   // Avisa antes se não couber: o limite é o disco, não um teto nosso.
   const free=localStatus?.disk_free_bytes,limit=localStatus?.disk_limit_bytes,used=localStatus?.disk_used_bytes||0;
-  if(limit&&used+file.size>limit){notice("“"+file.name+"” tem "+bytes(file.size)+" e não cabe no limite de "+bytes(limit)+" que você escolheu em “Meu PC”. Aumente o limite ou libere espaço.","bad");continue}
-  if(free!=null&&file.size>free){notice("“"+file.name+"” tem "+bytes(file.size)+", mas só há "+bytes(free)+" livres neste disco. Libere espaço e tente de novo.","bad");continue}
-  try{const r=await uploadOne(file);if(r){toast("“"+file.name+"” entrou na sua biblioteca ✓");if(r.content_hash)await applyPendingMeta(r.content_hash).catch(e=>notice("O arquivo entrou, mas a capa não: "+e.message,"bad"))}}
-  catch(e){notice("Não consegui adicionar “"+file.name+"”: "+e.message,"bad")}
+  if(limit&&used+file.size>limit)throw new Error("“"+file.name+"” tem "+bytes(file.size)+" e não cabe no limite de "+bytes(limit)+" que você escolheu em “Meu PC”");
+  if(free!=null&&file.size>free)throw new Error("“"+file.name+"” tem "+bytes(file.size)+", mas só há "+bytes(free)+" livres neste disco");
+  last=await uploadOne(file);
+  if(!last)return null; // cancelado
  }
- currentUpload=null;
- $("#uploadProgress").classList.remove("show");refresh();
+ return last;
 }
 // Envia em partes de 8 MB: nem a aba nem o programa guardam o arquivo
 // inteiro na memória. Dá para pausar, continuar e cancelar (o que já
@@ -1781,8 +1913,8 @@ async function uploadFolder(name,entries){
  });
  const total=segments.reduce((sum,x)=>sum+x.size,0);
  const free=localStatus?.disk_free_bytes,limit=localStatus?.disk_limit_bytes,used=localStatus?.disk_used_bytes||0;
- if(limit&&used+total>limit){notice("A pasta “"+name+"” tem "+bytes(total)+" e não cabe no limite de "+bytes(limit)+" que você escolheu em “Meu PC”.","bad");return}
- if(free!=null&&total>free){notice("A pasta “"+name+"” tem "+bytes(total)+", mas só há "+bytes(free)+" livres neste disco. Libere espaço e tente de novo.","bad");return}
+ if(limit&&used+total>limit)throw new Error("a pasta “"+name+"” tem "+bytes(total)+" e não cabe no limite de "+bytes(limit)+" que você escolheu em “Meu PC”");
+ if(free!=null&&total>free)throw new Error("a pasta “"+name+"” tem "+bytes(total)+", mas só há "+bytes(free)+" livres neste disco");
  const slice=(start,end)=>{
   const parts=[];let pos=0;
   for(const seg of segments){
@@ -1792,11 +1924,7 @@ async function uploadFolder(name,entries){
   }
   return new Blob(parts);
  };
- try{
-  const r=await uploadSource({name,kind:"folder",size:total,slice});
-  if(r){toast("Pasta “"+name+"” entrou na sua biblioteca ✓");if(r.content_hash)await applyPendingMeta(r.content_hash).catch(e=>notice("A pasta entrou, mas a capa não: "+e.message,"bad"))}
- }catch(e){notice("Não consegui adicionar a pasta “"+name+"”: "+e.message,"bad")}
- currentUpload=null;$("#uploadProgress").classList.remove("show");refresh();
+ return uploadSource({name,kind:"folder",size:total,slice});
 }
 function entriesFromFileList(files){
  const list=[...files];if(!list.length)return null;
@@ -1837,12 +1965,13 @@ async function entriesFromDrop(dataTransfer){
  return {name:root,entries:entries.filter(e=>e.path)};
 }
 const folderInput=$("#folderInput");
-$("#chooseFolder").onclick=()=>{if(addMode()==="original")addOriginal("folder");else folderInput.click()};
+$("#chooseFolder").onclick=()=>{if(submitting)return;if(addMode()==="original")prepareOriginal("folder");else folderInput.click()};
 folderInput.onchange=()=>{
  const folder=entriesFromFileList(folderInput.files);
  folderInput.value="";
- if(folder&&folder.entries.length){suggestCategoryFor(folder.name);uploadFolder(folder.name,folder.entries)}
+ if(folder&&folder.entries.length)stageItem({mode:"duplicate",type:"folder",name:folder.name,entries:folder.entries});
 };
+drawAddState();
 
 
 // Chat da comunidade + sala de ADMs + moderação.
@@ -1948,7 +2077,7 @@ setInterval(loadChat,15000);
 const tutorialSteps=[
  {title:"Bem-vindo ao DB Universal!",text:"Pense nele como uma loja dos seus próprios arquivos: tudo guardado, fácil de achar e de baixar de novo, sem comandos e sem palavras difíceis."},
  {title:"Na Loja você baixa",text:"Cada cartão é um arquivo guardado. Aperte o botão verde Baixar e ele vem para o seu computador, conferido pedaço por pedaço. Dá para pausar e continuar depois."},
- {title:"Adicionar é arrastar",text:"Solte um arquivo ou uma pasta inteira na área “Adicionar” ou aperte Escolher arquivo/pasta. O DB prepara, confere e coloca na sua biblioteca automaticamente, com as subpastas nos lugares."},
+ {title:"Adicionar em 3 passos",text:"Na área “Adicionar”: 1) escolha ou arraste o arquivo/pasta (isso só prepara); 2) categoria, capa e descrição se quiser; 3) aperte o botão grande “Subir pra rede” no rodapé. Só aí ele publica."},
  {title:"Capa igual loja de jogos",text:"Ao adicionar um arquivo ou pasta, você pode escolher uma imagem de capa e uma descrição curta. Elas aparecem no cartão da Loja pra todo mundo — e dá pra trocar depois no botão “Editar capa e descrição”."},
  {title:"Você manda no seu PC",text:"No topo, “Meu PC” mostra memória, espaço em disco e velocidade. Você escolhe quanto espaço o DB pode usar e pode pausar tudo com um clique."},
  {title:"Créditos: ajudar rende prioridade",text:"Quando seu computador entrega pedaços de arquivo para outras pessoas, você ganha créditos. Baixar gasta créditos; sem saldo o download vai pela fila lenta, nunca trava. Crédito não é dinheiro."},

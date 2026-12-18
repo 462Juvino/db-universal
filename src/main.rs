@@ -3020,6 +3020,64 @@ fn normalize_manual_path(raw: &str) -> PathBuf {
     PathBuf::from(trimmed)
 }
 
+/// Passo 1 da tela Adicionar no modo original: só DESCREVE o item
+/// escolhido (nome, tamanho, tipo) pra pessoa conferir e apertar
+/// "Subir pra rede" depois. Nada é publicado aqui — quem publica é
+/// /local/v1/original/add, chamado só pelo botão final. (Rafael,
+/// 2026-12-18: escolher enviava na hora e não havia botão de
+/// submeter, então ele achava que não tinha subido nada.)
+fn describe_original_path(path: &Path) -> Result<serde_json::Value> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let name = absolute
+        .file_name()
+        .and_then(|x| x.to_str())
+        .unwrap_or("arquivo")
+        .to_string();
+    if absolute.is_file() {
+        let size = fs::metadata(&absolute)?.len();
+        if size == 0 {
+            bail!("arquivo vazio");
+        }
+        return Ok(serde_json::json!({
+            "path": absolute.display().to_string(),
+            "name": name, "kind": "file", "size": size,
+        }));
+    }
+    if absolute.is_dir() {
+        // Soma dos arquivos da pasta, sem seguir atalhos (evita ciclo).
+        let mut size: u64 = 0;
+        let mut stack = vec![absolute.clone()];
+        let mut seen = 0usize;
+        while let Some(dir) = stack.pop() {
+            for entry in fs::read_dir(&dir)? {
+                let entry = entry?;
+                seen += 1;
+                if seen > 1_000_000 {
+                    bail!("pasta grande demais pra conferir agora");
+                }
+                let kind = entry.file_type()?;
+                if kind.is_dir() {
+                    stack.push(entry.path());
+                } else if kind.is_file() {
+                    size = size.saturating_add(entry.metadata()?.len());
+                }
+            }
+        }
+        if size == 0 {
+            bail!("pasta vazia");
+        }
+        return Ok(serde_json::json!({
+            "path": absolute.display().to_string(),
+            "name": name, "kind": "folder", "size": size,
+        }));
+    }
+    bail!("não achei esse arquivo ou pasta: {}", absolute.display())
+}
+
 /// Script do seletor do Windows. A janela dona invisível no topo é o
 /// ponto: sem ela o diálogo abre ATRÁS do navegador (processo sem
 /// janela, CREATE_NO_WINDOW) e o leigo acha que nada aconteceu —
@@ -20302,6 +20360,39 @@ fn serve_connection(
                     origin,
                 ),
             },
+            ("POST", "/local/v1/original/prepare") => {
+                // Só prepara (seletor ou caminho colado): devolve
+                // nome/tamanho/tipo pra tela mostrar. Publicar é
+                // outro passo, no botão "Subir pra rede".
+                let length = content_length.unwrap_or(0) as usize;
+                let body = read_exact_body(&mut stream, &initial_body, length, 16 * 1024)?;
+                #[derive(Deserialize)]
+                struct OriginalPrepare {
+                    #[serde(default)]
+                    path: String,
+                    #[serde(default)]
+                    kind: String,
+                }
+                let outcome = serde_json::from_slice::<OriginalPrepare>(&body)
+                    .map_err(|_| anyhow::anyhow!("pedido inválido"))
+                    .and_then(|request| {
+                        let path = if request.path.trim().is_empty() {
+                            pick_or_explain(request.kind == "folder")?
+                        } else {
+                            normalize_manual_path(&request.path)
+                        };
+                        describe_original_path(&path)
+                    });
+                match outcome {
+                    Ok(value) => local_json(&mut stream, value, origin),
+                    Err(error) => local_error(
+                        &mut stream,
+                        "400 Bad Request",
+                        &format!("{error:#}"),
+                        origin,
+                    ),
+                }
+            }
             ("POST", "/local/v1/original/add") => {
                 let length = content_length.unwrap_or(0) as usize;
                 let body = read_exact_body(&mut stream, &initial_body, length, 16 * 1024)?;
@@ -31563,6 +31654,31 @@ mod tests {
         );
     }
 
+    #[test]
+    fn prepare_original_only_describes_without_publishing() {
+        let root = std::env::temp_dir().join(format!(
+            "db-prepare-original-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("pasta/sub")).unwrap();
+        fs::write(root.join("jogo.zip"), b"12345").unwrap();
+        fs::write(root.join("pasta/a.bin"), b"abc").unwrap();
+        fs::write(root.join("pasta/sub/b.bin"), b"defg").unwrap();
+        let file = describe_original_path(&root.join("jogo.zip")).unwrap();
+        assert_eq!(file["name"], "jogo.zip");
+        assert_eq!(file["kind"], "file");
+        assert_eq!(file["size"], 5);
+        let folder = describe_original_path(&root.join("pasta")).unwrap();
+        assert_eq!(folder["kind"], "folder");
+        assert_eq!(folder["size"], 7);
+        assert!(describe_original_path(&root.join("nada.zip")).is_err());
+        fs::write(root.join("vazio.zip"), b"").unwrap();
+        assert!(describe_original_path(&root.join("vazio.zip")).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
     fn base64_decode_for_test(text: &str) -> Vec<u8> {
         let value = |c: u8| match c {
             b'A'..=b'Z' => c - b'A',
@@ -31588,7 +31704,7 @@ mod tests {
 
     #[test]
     fn update_version_parse_compare_and_info() {
-        assert_eq!(APP_VERSION, "0.5.5");
+        assert_eq!(APP_VERSION, "0.5.6");
         assert_eq!(parse_version("0.3.0"), Some((0, 3, 0)));
         assert_eq!(parse_version("v0.4.0"), Some((0, 4, 0)));
         assert_eq!(parse_version("lixo"), None);
