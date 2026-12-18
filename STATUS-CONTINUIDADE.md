@@ -1,5 +1,23 @@
 # DB Universal — Status de Continuidade
 
+## 2026-12-18 — v0.5.20 (não publicada) — anúncio com motivo + ajudante + casa
+- Notebook Win7 abriu a v0.5.19 mas não anunciava no quadro; a tela
+  só dizia "confira a internet" e o detalhe morria no eprintln
+  (GUI sem console). Agora presence_error traz o motivo exato em
+  português simples (HTTP recusado = relógio provável, DNS, TLS,
+  timeout, proxy) e, com proxy de ambiente, tenta de novo direto.
+- Rede é MUNDIAL e descentralizada (Rafael rejeitou relay de
+  empresa): PC alcançável sem consentimento ganha convite visível
+  na tela Meu PC pra virar ajudante (super peer) — é o caminho do
+  PC atrás de NAT simétrico: ele registra no ajudante pra fora e
+  o mundo chega por ele. Sem ajudante alcançável online, não há
+  caminho — depende de usuários alcançáveis aceitando ajudar.
+- Bônus casa: descoberta local estava quebrada (anunciava
+  127.0.0.1:7000 e a sincronização automática nunca chamava a
+  descoberta). Agora anuncia IP de casa + porta de pares assinado,
+  multicast+broadcast na porta 7009 (legado 7001), pacote forjado
+  ignorado e sync automática inclui vizinhos de casa.
+
 ## 2026-12-18 — v0.5.19 (não publicada) — pacote Windows 7
 - Rafael abriu a v0.5.18 num notebook Windows 7: "ponto de entrada
   ProcessPrng não encontrado em bcryptprimitives.dll" — a std

@@ -842,6 +842,11 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0d1015;border:1px so
       <span class="network-detail" id="syncHint">procurando outros computadores</span>
       <p class="network-note">Você não precisa mexer no roteador: o programa fura caminho sozinho quando outro computador aparece e, se não der, usa um ajudante reserva. Se o Windows perguntar sobre o firewall, permita o DB Universal — ou use o botão acima.</p>
       <p id="firewallResult"></p>
+      <div id="helperInvite" style="display:none;margin-top:10px;padding:12px;border:1px solid var(--line);border-radius:12px">
+        <b>🤝 Seu PC é alcançável da internet — ele pode ajudar a rede mundial</b>
+        <p class="network-note">Computadores atrás de operadora que bloqueia conexão direta só alcançam a rede por um ajudante alcançável como o seu. Ajudar só apresenta os computadores e repassa a conversa: não guarda arquivo de ninguém, usa pouca internet e ganha créditos + selo Pro. Pausar aqui pausa a ajuda.</p>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px"><button class="primary" id="helperInviteAccept" type="button">Aceito ajudar</button><button class="ghost" id="helperInviteDecline" type="button">Agora não</button></div>
+      </div>
     </div>
     <div class="limit">
       <label for="diskLimit">Usar no máximo</label>
@@ -1385,6 +1390,10 @@ function drawStatus(){
  const syncLabels={sincronizado:"✓ Rede sincronizada",sincronizando:"↻ Sincronizando…",aguardando:"Procurando a rede…",pausado:"Pausado por você"};
  $("#syncValue").textContent=reachLabels[s.reachability_state]||presenceLabels[s.presence_state]||syncLabels[s.sync_state]||"—";
  $("#syncHint").textContent=s.presence_state==="erro"?(s.presence_error||"Confira a internet; o programa tenta de novo sozinho."):(s.reachability_detail||s.network_hint||"procurando outros computadores")+(s.p2p_public_address?" · seu endereço na rede: "+s.p2p_public_address:"")+(s.relay_state?" · "+s.relay_state:"");
+ const hi=$("#helperInvite");if(hi){hi.style.display=s.helper_invite?"block":"none";
+  const ha=$("#helperInviteAccept"),hd=$("#helperInviteDecline");
+  if(ha&&!ha.dataset.bound){ha.dataset.bound="1";ha.onclick=async()=>{try{await localPost("/local/v1/rendezvous",{action:"consent",accept:true});toast("Obrigado! Seu computador agora ajuda a ligar a rede mundial 🤝");hi.style.display="none"}catch(e){notice("Não consegui ligar: "+e.message,"bad")}}}
+  if(hd&&!hd.dataset.bound){hd.dataset.bound="1";hd.onclick=async()=>{try{await localPost("/local/v1/rendezvous",{action:"consent",accept:false});hi.style.display="none"}catch(e){notice(e.message,"bad")}}}}
  const pause=$("#pauseButton");pause.disabled=false;
  pause.textContent=s.paused?"Continuar tudo":"Pausar tudo";
  pause.className=s.paused?"primary":"danger";

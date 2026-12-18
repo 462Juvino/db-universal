@@ -34,7 +34,8 @@ use zeroize::Zeroize;
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const CHUNK_SIZE: usize = 1024 * 1024;
 const WORKERS: usize = 4;
-const DISCOVERY_PORT: u16 = 7001;
+const DISCOVERY_PORT: u16 = 7009;
+const DISCOVERY_LEGACY_PORT: u16 = 7001;
 const DISCOVERY_GROUP: &str = "239.255.0.1";
 const NETWORK_TIMEOUT_SECS: u64 = 15;
 const MAX_HTTP_RESPONSE: usize = 64 * 1024 * 1024 + 4096;
@@ -1003,6 +1004,11 @@ struct LocalStatus {
     // perguntou onde vê — antes só em Minha conta).
     #[serde(default)]
     app_version: String,
+    // Convite pra virar ajudante (super peer): PC alcançável da
+    // internet e ainda sem consentimento — a rede mundial precisa
+    // de ajudantes alcançáveis pros PCs atrás de NAT simétrico.
+    #[serde(default)]
+    helper_invite: bool,
 }
 
 fn default_true() -> bool {
@@ -6184,6 +6190,13 @@ impl LocalControl {
             original_unavailable,
             autostart: self.autostart_enabled(),
             app_version: APP_VERSION.into(),
+            helper_invite: self.rendezvous_consent().is_none()
+                && !self.paused.load(Ordering::Relaxed)
+                && self
+                    .reachability_state
+                    .lock()
+                    .map(|state| *state == "internet")
+                    .unwrap_or(false),
         }
     }
 
@@ -11201,6 +11214,21 @@ fn lan_address(port: u16) -> Option<String> {
     Some(format!("{ip}:{port}"))
 }
 
+/// IP de casa deste PC virado pra um destino (a interface certa
+/// quando há mais de uma rede). None se for loopback/indefinido.
+fn lan_address_toward(target: std::net::IpAddr, port: u16) -> Option<String> {
+    if target.is_loopback() {
+        return lan_address(port);
+    }
+    let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect((target, 9)).ok()?;
+    let ip = socket.local_addr().ok()?.ip();
+    if ip.is_loopback() || ip.is_unspecified() {
+        return None;
+    }
+    Some(format!("{ip}:{port}"))
+}
+
 fn read_capped_string(response: ureq::Response, limit: usize) -> Result<String> {
     let mut bytes = Vec::new();
     response
@@ -13492,21 +13520,84 @@ fn firebase_base(address: &str) -> String {
     address.trim_end_matches('/').to_string()
 }
 
+/// Traduz a falha do anúncio pro motivo exato em português simples:
+/// a tela nunca mais diz só "confira a internet" sem dizer o quê.
+fn announce_error_detail(error: &ureq::Error) -> String {
+    match error {
+        ureq::Error::Status(code, _response) => {
+            let body = String::new();
+            if *code == 400 || *code == 401 || *code == 403 {
+                format!(
+                    "o quadro de encontro recusou o anúncio (HTTP {code}). Causa comum: relógio deste PC errado — confira data e hora do Windows."
+                )
+            } else {
+                format!("o quadro de encontro respondeu erro HTTP {code}.")
+            }
+        }
+        ureq::Error::Transport(transport) => {
+            let message = transport.to_string();
+            let lower = message.to_lowercase();
+            if lower.contains("dns") || lower.contains("failed to lookup") {
+                format!(
+                    "não consegui achar o endereço do quadro de encontro (DNS). Detalhe: {message}"
+                )
+            } else if lower.contains("tls")
+                || lower.contains("certificate")
+                || lower.contains("ssl")
+            {
+                format!("a conexão segura com o quadro falhou (certificado/TLS) — relógio do PC errado causa isso. Detalhe: {message}")
+            } else if lower.contains("timed out") || lower.contains("timeout") {
+                format!("o quadro de encontro não respondeu a tempo (internet lenta ou barrada). Detalhe: {message}")
+            } else if lower.contains("proxy") {
+                format!("o proxy configurado neste PC barrou o anúncio. Detalhe: {message}")
+            } else {
+                format!("não consegui falar com o quadro de encontro. Detalhe: {message}")
+            }
+        }
+    }
+}
+
 fn firebase_announce(base: &str, announcement: &RendezvousAnnouncement) -> Result<usize> {
     let url = format!(
         "{}/rendezvous/{}.json",
         firebase_base(base),
         announcement.node_id
     );
-    let response = firebase_agent(base)
-        .put(&url)
-        .timeout(std::time::Duration::from_secs(10))
-        .send_json(serde_json::to_value(announcement)?)
-        .map_err(|error| anyhow::anyhow!("Firebase recusou o anúncio: {error}"))?;
+    let payload = serde_json::to_value(announcement)?;
+    let attempt = |agent: ureq::Agent| {
+        agent
+            .put(&url)
+            .timeout(std::time::Duration::from_secs(10))
+            .send_json(payload.clone())
+    };
+    // Com proxy de ambiente configurado, tenta por ele e, se o
+    // transporte falhar, de novo direto — proxy morto não pode
+    // deixar o PC invisível pra rede mundial.
+    let response = match attempt(firebase_agent(base)) {
+        Ok(response) => response,
+        Err(error @ ureq::Error::Transport(_))
+            if base.starts_with("https://") && proxy_env_present() =>
+        {
+            match attempt(ureq::AgentBuilder::new().build()) {
+                Ok(response) => response,
+                Err(_) => bail!("{}", announce_error_detail(&error)),
+            }
+        }
+        Err(error) => bail!("{}", announce_error_detail(&error)),
+    };
     if response.status() >= 300 {
-        bail!("Firebase recusou o anúncio (HTTP {})", response.status());
+        bail!(
+            "o quadro de encontro recusou o anúncio (HTTP {})",
+            response.status()
+        );
     }
     Ok(0)
+}
+
+fn proxy_env_present() -> bool {
+    ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
+        .iter()
+        .any(|name| std::env::var(name).is_ok_and(|value| !value.trim().is_empty()))
 }
 
 /// Lê o quadro inteiro (leitura sob demanda, sem conexão permanente:
@@ -20725,6 +20816,16 @@ impl LocalControl {
                 peers.push(peer);
             }
         }
+        // Bônus: quem está na mesma casa aparece mesmo sem quadro.
+        if let Ok(lan_peers) = discover_peers() {
+            for peer in lan_peers {
+                if peer.node_id != self.node_id
+                    && !peers.iter().any(|known| known.address == peer.address)
+                {
+                    peers.push(peer);
+                }
+            }
+        }
         let banned = self.banned_node_ids();
         // Agrupa por computador: tenta os endereços dele em ordem
         // (direto/furo primeiro, ajudante por último) e para no
@@ -27368,11 +27469,15 @@ fn serve_with_listener(
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("node-identity.json"));
     }
-    let advertised = bind.to_string();
+    // Descoberta na rede de casa (bônus local; a rede é mundial):
+    // responde quem pergunta na mesma rede com o endereço DE CASA
+    // deste PC + porta de pares, assinado. Antes anunciava o bind
+    // loopback (127.0.0.1:7000) — inútil pra outro computador.
     let discovery_node_id = node_id.clone();
     let discovery_public_key = public_key.clone();
     let discovery_secret = secret.clone();
     let discovery_control = Arc::clone(&control);
+    let discovery_bind = bind.to_string();
     thread::spawn(move || {
         let socket_result = (|| -> Result<UdpSocket> {
             let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
@@ -27381,20 +27486,6 @@ fn serve_with_listener(
             Ok(socket.into())
         })();
         if let Ok(socket) = socket_result {
-            let signature = discovery_signature(
-                &advertised,
-                &discovery_node_id,
-                &discovery_public_key,
-                &discovery_secret,
-            )
-            .unwrap_or_default();
-            let message = serde_json::to_vec(&DiscoveryAnnouncement {
-                address: advertised,
-                node_id: discovery_node_id,
-                public_key: discovery_public_key,
-                signature,
-            })
-            .unwrap_or_default();
             let _ = socket.join_multicast_v4(
                 &DISCOVERY_GROUP.parse().expect("grupo multicast válido"),
                 &std::net::Ipv4Addr::UNSPECIFIED,
@@ -27402,11 +27493,41 @@ fn serve_with_listener(
             let mut buffer = [0u8; 256];
             loop {
                 if let Ok((size, source)) = socket.recv_from(&mut buffer) {
-                    if &buffer[..size] == b"DBFASE0 DISCOVER"
-                        && !discovery_control.paused.load(Ordering::Relaxed)
+                    if &buffer[..size] != b"DBFASE0 DISCOVER"
+                        || discovery_control.paused.load(Ordering::Relaxed)
                     {
-                        let _ = socket.send_to(&message, source);
+                        continue;
                     }
+                    // Endereço que o outro PC consegue usar: IP de
+                    // casa virado pra quem perguntou + porta de pares.
+                    let p2p_port = discovery_control.p2p_port.load(Ordering::Relaxed) as u16;
+                    let port = if p2p_port > 0 {
+                        p2p_port
+                    } else {
+                        parse_peer(&discovery_bind)
+                            .map(|(_, p)| p + 1)
+                            .unwrap_or(7001)
+                    };
+                    let Some(address) =
+                        lan_address_toward(source.ip(), port).or_else(|| lan_address(port))
+                    else {
+                        continue;
+                    };
+                    let signature = discovery_signature(
+                        &address,
+                        &discovery_node_id,
+                        &discovery_public_key,
+                        &discovery_secret,
+                    )
+                    .unwrap_or_default();
+                    let message = serde_json::to_vec(&DiscoveryAnnouncement {
+                        address,
+                        node_id: discovery_node_id.clone(),
+                        public_key: discovery_public_key.clone(),
+                        signature,
+                    })
+                    .unwrap_or_default();
+                    let _ = socket.send_to(&message, source);
                 }
             }
         }
@@ -27945,7 +28066,9 @@ fn serve_with_listener(
                                     .join("; ");
                                 eprintln!("WARN announce_failed {detail}");
                                 if let Ok(mut error) = control.presence_error.lock() {
-                                    *error = "Não consegui anunciar seu computador na rede. Confira a internet; vou tentar de novo sozinho.".into();
+                                    *error = format!(
+                                        "Não consegui anunciar seu computador na rede mundial: {detail} Vou tentar de novo sozinho."
+                                    );
                                 }
                                 next_sleep_secs = 20;
                             }
@@ -28150,18 +28273,60 @@ fn parse_peer(peer: &str) -> Result<(String, u16)> {
     Ok((host, port))
 }
 
+/// Confere anúncio de descoberta de casa: assinatura, node_id da
+/// chave e endereço utilizável por outro PC (loopback de versão
+/// antiga não serve). None = ignorar o pacote.
+fn verify_discovery_announcement(
+    announcement: &DiscoveryAnnouncement,
+    now: u64,
+) -> Option<KnownPeer> {
+    let public_key = decode_hash(&announcement.public_key, "public_key").ok()?;
+    if hex_hash(hash(&public_key)) != announcement.node_id {
+        return None;
+    }
+    let signature = Signature::from_slice(&hex::decode(&announcement.signature).ok()?).ok()?;
+    let message = format!(
+        "DBFASE0 DISCOVER\n{}\n{}\n{}",
+        announcement.address, announcement.node_id, announcement.public_key
+    );
+    VerifyingKey::from_bytes(&public_key)
+        .and_then(|key| key.verify(message.as_bytes(), &signature).map(|_| key))
+        .ok()?;
+    let usable = parse_peer(&announcement.address)
+        .map(|(host, _)| host != "127.0.0.1" && host != "0.0.0.0")
+        .unwrap_or(false);
+    if !usable || peer_is_quarantined(&announcement.address, now) {
+        return None;
+    }
+    Some(KnownPeer {
+        address: announcement.address.clone(),
+        node_id: announcement.node_id.clone(),
+        public_key: announcement.public_key.clone(),
+        last_seen: now,
+    })
+}
+
 fn discover_peers() -> Result<Vec<KnownPeer>> {
+    if std::env::var("DB_UNIVERSAL_LAN_DISCOVERY").as_deref() == Ok("off") {
+        bail!("descoberta na rede de casa desligada");
+    }
     let socket = UdpSocket::bind(("0.0.0.0", 0))?;
-    socket.set_read_timeout(Some(std::time::Duration::from_millis(800)))?;
+    socket.set_read_timeout(Some(std::time::Duration::from_millis(900)))?;
     socket.set_multicast_loop_v4(true)?;
-    socket.send_to(b"DBFASE0 DISCOVER", (DISCOVERY_GROUP, DISCOVERY_PORT))?;
-    let _ = socket.send_to(b"DBFASE0 DISCOVER", ("127.0.0.1", DISCOVERY_PORT));
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
+    let _ = socket.set_broadcast(true);
+    // Multicast + broadcast (roteador que barra multicast ainda
+    // deixa broadcast passar) + porta antiga de versões anteriores.
+    for (host, port) in [
+        (DISCOVERY_GROUP, DISCOVERY_PORT),
+        ("255.255.255.255", DISCOVERY_PORT),
+        (DISCOVERY_GROUP, DISCOVERY_LEGACY_PORT),
+        ("127.0.0.1", DISCOVERY_PORT),
+    ] {
+        let _ = socket.send_to(b"DBFASE0 DISCOVER", (host, port));
+    }
+    let now = now_secs();
     let mut buffer = [0u8; 1024];
-    let mut peers = Vec::new();
+    let mut peers: Vec<KnownPeer> = Vec::new();
     loop {
         let (size, _) = match socket.recv_from(&mut buffer) {
             Ok(value) => value,
@@ -28171,32 +28336,18 @@ fn discover_peers() -> Result<Vec<KnownPeer>> {
             {
                 break
             }
-            Err(error) => return Err(error.into()),
+            Err(_) => break,
         };
-        if let Ok(announcement) = serde_json::from_slice::<DiscoveryAnnouncement>(&buffer[..size]) {
-            let public_key = decode_hash(&announcement.public_key, "public_key")?;
-            if hex_hash(hash(&public_key)) != announcement.node_id {
-                continue;
-            }
-            let signature = Signature::from_slice(&hex::decode(&announcement.signature)?)?;
-            let message = format!(
-                "DBFASE0 DISCOVER\n{}\n{}\n{}",
-                announcement.address, announcement.node_id, announcement.public_key
-            );
-            if VerifyingKey::from_bytes(&public_key)
-                .and_then(|key| key.verify(message.as_bytes(), &signature).map(|_| key))
-                .is_ok()
-                && !peer_is_quarantined(&announcement.address, now)
-                && !peers
-                    .iter()
-                    .any(|peer: &KnownPeer| peer.address == announcement.address)
-            {
-                peers.push(KnownPeer {
-                    address: announcement.address,
-                    node_id: announcement.node_id,
-                    public_key: announcement.public_key,
-                    last_seen: 0,
-                });
+        // Pacote forjado/estranho é ignorado, nunca derruba a busca.
+        let Ok(announcement) = serde_json::from_slice::<DiscoveryAnnouncement>(&buffer[..size])
+        else {
+            continue;
+        };
+        if let Some(peer) = verify_discovery_announcement(&announcement, now) {
+            if !peers.iter().any(|known: &KnownPeer| {
+                known.address == peer.address || known.node_id == peer.node_id
+            }) {
+                peers.push(peer);
             }
         }
     }
@@ -35848,6 +35999,28 @@ mod tests {
             .verifying_key()
             .verify(tampered.as_bytes(), &signature)
             .is_err());
+    }
+
+    #[test]
+    fn lan_discovery_accepts_home_address_rejects_loopback_and_tamper() {
+        let secret = "33".repeat(32);
+        let signing_key = SigningKey::from_bytes(&[0x33; 32]);
+        let public_key = hex::encode(signing_key.verifying_key().to_bytes());
+        let node_id = hex_hash(hash(&signing_key.verifying_key().to_bytes()));
+        let now = 1_800_000_000;
+        let make = |address: &str| DiscoveryAnnouncement {
+            address: address.into(),
+            node_id: node_id.clone(),
+            public_key: public_key.clone(),
+            signature: discovery_signature(address, &node_id, &public_key, &secret).unwrap(),
+        };
+        let peer = verify_discovery_announcement(&make("192.168.0.20:7001"), now)
+            .expect("endereço de casa assinado vale");
+        assert_eq!(peer.address, "192.168.0.20:7001");
+        assert!(verify_discovery_announcement(&make("127.0.0.1:7000"), now).is_none());
+        let mut tampered = make("192.168.0.20:7001");
+        tampered.address = "192.168.0.99:7001".into();
+        assert!(verify_discovery_announcement(&tampered, now).is_none());
     }
 
     #[test]
