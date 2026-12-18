@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-LAUNCHER="$ROOT/portable/start-unix.sh"
-chmod +x "$LAUNCHER" "$ROOT/db-fase0" 2>/dev/null || true
+LAUNCHER="$ROOT/DB Universal"
+chmod +x "$LAUNCHER" 2>/dev/null || true
 APPS="$HOME/.local/share/applications"
 mkdir -p "$APPS"
 cat > "$APPS/db-universal.desktop" <<DESKTOP
@@ -10,9 +10,10 @@ cat > "$APPS/db-universal.desktop" <<DESKTOP
 Type=Application
 Name=DB Universal
 Comment=Seus arquivos guardados, sem complicação
-Exec=$LAUNCHER
+Exec="$LAUNCHER"
 Path=$ROOT
 Terminal=true
+Icon=db-universal
 Categories=Utility;FileTools;
 DESKTOP
 chmod +x "$APPS/db-universal.desktop"

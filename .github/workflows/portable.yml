@@ -24,11 +24,13 @@ jobs:
             os: windows-latest
             target: x86_64-pc-windows-msvc
             binary: db-fase0.exe
+            friendly: DB Universal.exe
             archive: db-universal-windows-x64.zip
           - name: Linux x64
             os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             binary: db-fase0
+            friendly: DB Universal
             archive: db-universal-linux-x64.tar.gz
     steps:
       - uses: actions/checkout@v4
@@ -40,20 +42,20 @@ jobs:
       - name: Assemble portable folder
         shell: bash
         run: |
+          # Raiz do pacote: só o programa com nome óbvio + LEIA-ME curto.
+          # Scripts viram detalhe interno em extras/ (atalho opcional).
           rm -rf package
-          mkdir -p package/ui package/portable
-          cp target/${{ matrix.target }}/release/${{ matrix.binary }} package/${{ matrix.binary }}
-          cp -R ui/. package/ui/
-          cp portable/start-unix.sh package/portable/ 2>/dev/null || true
-          cp portable/start-windows.ps1 portable/install-windows.ps1 portable/Iniciar-DB-Universal.bat portable/Instalar-DB-Universal.bat portable/Instalar-DB-Universal.sh portable/Iniciar-DB-Universal.command portable/LEIA-ME.md package/portable/ 2>/dev/null || true
-          chmod +x package/${{ matrix.binary }} package/portable/start-unix.sh package/portable/Instalar-DB-Universal.sh package/portable/Iniciar-DB-Universal.command 2>/dev/null || true
-          cp README.md package/README.md
+          mkdir -p package/extras
+          cp "target/${{ matrix.target }}/release/${{ matrix.binary }}" "package/${{ matrix.friendly }}"
+          cp portable/LEIA-ME.md package/LEIA-ME.md
+          cp portable/install-windows.ps1 portable/Instalar-atalho.bat portable/Instalar-DB-Universal.sh portable/db-universal.png package/extras/ 2>/dev/null || true
+          chmod +x "package/${{ matrix.friendly }}" package/extras/Instalar-DB-Universal.sh 2>/dev/null || true
       - name: Archive
         shell: bash
         run: |
           mkdir -p dist
           if [[ "${{ runner.os }}" == "Windows" ]]; then
-            7z a "dist/${{ matrix.archive }}" package/*
+            cd package && 7z a "../dist/${{ matrix.archive }}" *
           else
             tar -czf "dist/${{ matrix.archive }}" -C package .
           fi

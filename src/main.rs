@@ -104,7 +104,7 @@ fn read_p2p_frame_limited<R: Read>(reader: &mut R, maximum: usize) -> Result<Vec
 )]
 struct Cli {
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
@@ -564,6 +564,13 @@ struct CatalogItem {
     publisher_pro_level: u8,
     #[serde(default)]
     publisher_pro_label: String,
+    // Perfil público de quem publicou/guarda: nick, nível e foto.
+    #[serde(default)]
+    publisher_nick: String,
+    #[serde(default)]
+    publisher_level: u64,
+    #[serde(default)]
+    publisher_avatar_url: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
@@ -1304,6 +1311,580 @@ fn pro_label(level: u8) -> &'static str {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Perfil público, nível/XP e conquistas.
+//
+// Perfil (db-profile/1): nick + foto (avatar) assinados pela própria
+// identidade, sincronizados como o resto. A foto é conteúdo endereçado
+// por hash (mesma validação de imagem da capa) e conferida na chegada;
+// sem foto, a tela desenha avatar padrão com a inicial do nick.
+//
+// Nível e conquistas NÃO são declarados por ninguém: são calculados em
+// cada computador só de registros assinados conhecidos (recibos de
+// entrega, atestados de apresentação, catálogo, notas, chat, governança).
+// Conquista forjada não existe — sem prova assinada, não desbloqueia.
+// O catálogo de conquistas é gerado por regras (famílias × marcos +
+// combinações), mirando mais de mil, a maioria difícil de zerar.
+// Perfil público nunca expõe endereço/IP: só nick, foto, nível, selo,
+// conquistas, itens publicados originalmente, itens que ajuda a guardar
+// e estatísticas de ajuda.
+// ---------------------------------------------------------------------------
+
+const PROFILES_FILE: &str = "profiles.json";
+const SYNC_MAX_PROFILES: usize = 100;
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+struct ProfileRecord {
+    version: String,
+    public_key: String,
+    node_id: String,
+    nick: String,
+    avatar_hash: Option<String>,
+    avatar_media_type: Option<String>,
+    avatar_size: Option<u64>,
+    revision: u64,
+    updated_at: u64,
+    signature: String,
+}
+
+fn profile_payload(record: &ProfileRecord) -> Vec<u8> {
+    let mut unsigned = record.clone();
+    unsigned.signature.clear();
+    let mut payload = b"db-profile/1\n".to_vec();
+    payload.extend_from_slice(&serde_json::to_vec(&unsigned).expect("perfil serializável"));
+    payload
+}
+
+fn sign_profile(record: &mut ProfileRecord, secret: &str) -> Result<()> {
+    record.signature = sign_with(secret, &profile_payload(record))?;
+    verify_profile(record)
+}
+
+fn verify_profile(record: &ProfileRecord) -> Result<()> {
+    if record.version != "db-profile/1" || record.revision == 0 {
+        bail!("perfil fora do formato");
+    }
+    sanitize_chat_nick(&record.nick)?;
+    let key = decode_hash(&record.public_key, "public_key")?;
+    if hex_hash(hash(&key)) != record.node_id {
+        bail!("perfil com identidade inconsistente");
+    }
+    match (
+        &record.avatar_hash,
+        &record.avatar_media_type,
+        record.avatar_size,
+    ) {
+        (None, None, None) => {}
+        (Some(avatar_hash), Some(media_type), Some(size)) => {
+            decode_hash(avatar_hash, "avatar_hash")?;
+            if !matches!(
+                media_type.as_str(),
+                "image/jpeg" | "image/png" | "image/webp"
+            ) || size == 0
+                || size > COVER_MAX_BYTES as u64
+            {
+                bail!("foto de perfil fora do formato");
+            }
+        }
+        _ => bail!("foto de perfil incompleta no registro"),
+    }
+    verify_signed(
+        &record.public_key,
+        &profile_payload(record),
+        &record.signature,
+    )
+}
+
+/// Métricas verificáveis de uma identidade, somadas dos registros
+/// assinados que este computador conhece. É a base do XP e das
+/// conquistas — nada aqui vem de declaração da própria pessoa.
+#[derive(Debug, Clone, Default)]
+struct ProfileMetrics {
+    values: std::collections::HashMap<String, u64>,
+    first_at: Option<u64>,
+    last_at: Option<u64>,
+}
+
+impl ProfileMetrics {
+    fn add(&mut self, key: &str, amount: u64) {
+        let entry = self.values.entry(key.to_string()).or_insert(0);
+        *entry = entry.saturating_add(amount);
+    }
+    fn set_max(&mut self, key: &str, amount: u64) {
+        let entry = self.values.entry(key.to_string()).or_insert(0);
+        *entry = (*entry).max(amount);
+    }
+    fn get(&self, key: &str) -> u64 {
+        self.values.get(key).copied().unwrap_or(0)
+    }
+    fn note_time(&mut self, at: u64) {
+        if at == 0 {
+            return;
+        }
+        self.first_at = Some(self.first_at.map(|f| f.min(at)).unwrap_or(at));
+        self.last_at = Some(self.last_at.map(|l| l.max(at)).unwrap_or(at));
+    }
+}
+
+/// XP por ajuda verificável. Ajudar a rede pesa mais que só baixar:
+/// entregar, apresentar e guardar cópias são o coração do DB.
+fn profile_xp(metrics: &ProfileMetrics) -> u64 {
+    let g = |key: &str| metrics.get(key);
+    g("chunks_served")
+        .saturating_mul(2)
+        .saturating_add(g("presentations").saturating_mul(5))
+        .saturating_add(g("copies_held").saturating_mul(50))
+        .saturating_add(g("copies_mb") / 10)
+        .saturating_add(g("published_items").saturating_mul(100))
+        .saturating_add(g("published_mb"))
+        .saturating_add(g("helping_items").saturating_mul(30))
+        .saturating_add(g("download_items").saturating_mul(5))
+        .saturating_add(g("ratings_given").saturating_mul(10))
+        .saturating_add(g("chat_messages"))
+        .saturating_add(g("days_active").saturating_mul(20))
+        .saturating_add(g("votes").saturating_mul(25))
+        .saturating_add(g("proposals").saturating_mul(50))
+}
+
+/// Curva difícil: nível L exige 250*(L-1)^2 de XP. Nível 10 = 20.250 XP,
+/// nível 50 = 600.250 XP, teto no nível 100.
+fn xp_level(xp: u64) -> u64 {
+    let level = 1 + ((xp / 250) as f64).sqrt() as u64;
+    level.min(100)
+}
+
+fn xp_for_level(level: u64) -> u64 {
+    if level <= 1 {
+        0
+    } else {
+        250 * (level - 1) * (level - 1)
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct AchievementDef {
+    id: String,
+    family: String,
+    name: String,
+    description: String,
+    metric: String,
+    threshold: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    metric2: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    threshold2: Option<u64>,
+    rarity: String,
+}
+
+/// Escada geométrica de marcos: começa fácil, termina quase impossível.
+fn achievement_ladder(first: u64, count: usize, num: u64, den: u64) -> Vec<u64> {
+    let mut values = Vec::new();
+    let mut current = first.max(1) as f64;
+    let growth = num as f64 / den as f64;
+    while values.len() < count {
+        let value = current.round() as u64;
+        if values.last().map(|last| value > *last).unwrap_or(true) {
+            values.push(value);
+        }
+        current *= growth;
+        if current > 9.0e18 {
+            break;
+        }
+    }
+    values
+}
+
+fn achievement_rarity(position: usize, total: usize) -> &'static str {
+    let fraction = if total == 0 {
+        0.0
+    } else {
+        position as f64 / total as f64
+    };
+    if fraction < 0.30 {
+        "comum"
+    } else if fraction < 0.55 {
+        "incomum"
+    } else if fraction < 0.75 {
+        "raro"
+    } else if fraction < 0.90 {
+        "épico"
+    } else {
+        "lendário"
+    }
+}
+
+fn format_threshold(value: u64) -> String {
+    let text = value.to_string();
+    let mut output = String::new();
+    for (index, ch) in text.chars().enumerate() {
+        if index > 0 && (text.len() - index) % 3 == 0 {
+            output.push('.');
+        }
+        output.push(ch);
+    }
+    output
+}
+
+/// Catálogo completo de conquistas, gerado por regras: famílias de
+/// métrica × marcos geométricos + combinações de duas métricas.
+/// Determinístico: todo computador gera o mesmo catálogo.
+fn achievements_catalog() -> Vec<AchievementDef> {
+    // (prefixo, métrica, família, nome, descrição, marcos)
+    let families: Vec<(&str, &str, &str, &str, &str, Vec<u64>)> = vec![
+        (
+            "entrega",
+            "chunks_served",
+            "Entregar pedaços",
+            "Entregador",
+            "Entregue {n} pedaços pra outras pessoas (com recibo assinado de quem recebeu)",
+            achievement_ladder(1, 60, 135, 100),
+        ),
+        (
+            "recebedores",
+            "receivers",
+            "Entregar pedaços",
+            "Rede de amigos",
+            "Entregue pedaços pra {n} pessoas diferentes",
+            achievement_ladder(1, 40, 130, 100),
+        ),
+        (
+            "itens-servidos",
+            "distinct_served_items",
+            "Entregar pedaços",
+            "Acervo vivo",
+            "Sirva {n} itens diferentes pra rede",
+            achievement_ladder(1, 50, 132, 100),
+        ),
+        (
+            "apresenta",
+            "presentations",
+            "Servidor de encontro",
+            "Porteiro da rede",
+            "Apresente computadores {n} vezes como servidor de encontro",
+            achievement_ladder(1, 50, 135, 100),
+        ),
+        (
+            "apresentados",
+            "beneficiaries",
+            "Servidor de encontro",
+            "Anfitrião",
+            "Ajude {n} pessoas diferentes a se encontrarem na rede",
+            achievement_ladder(1, 40, 130, 100),
+        ),
+        (
+            "copias",
+            "copies_held",
+            "Guardar cópias",
+            "Guardião",
+            "Guarde cópia de {n} itens pra rede não perder nada",
+            achievement_ladder(1, 40, 132, 100),
+        ),
+        (
+            "copias-mb",
+            "copies_mb",
+            "Guardar cópias",
+            "HD generoso",
+            "Guarde {n} MB de cópias pra rede",
+            achievement_ladder(1, 50, 140, 100),
+        ),
+        (
+            "ajuda-itens",
+            "helping_items",
+            "Guardar cópias",
+            "Segundo lar",
+            "Seja o segundo lar de {n} itens publicados por outras pessoas",
+            achievement_ladder(1, 40, 132, 100),
+        ),
+        (
+            "publica",
+            "published_items",
+            "Publicar",
+            "Publicador",
+            "Publique {n} itens originalmente na loja",
+            achievement_ladder(1, 40, 132, 100),
+        ),
+        (
+            "publica-mb",
+            "published_mb",
+            "Publicar",
+            "Biblioteca própria",
+            "Publique {n} MB de conteúdo original",
+            achievement_ladder(1, 50, 140, 100),
+        ),
+        (
+            "baixa-pedacos",
+            "download_chunks",
+            "Baixar",
+            "Colecionador",
+            "Baixe {n} pedaços da rede",
+            achievement_ladder(1, 60, 135, 100),
+        ),
+        (
+            "baixa-itens",
+            "download_items",
+            "Baixar",
+            "Explorador",
+            "Baixe {n} itens diferentes da rede",
+            achievement_ladder(1, 50, 132, 100),
+        ),
+        (
+            "baixa-fontes",
+            "download_servers",
+            "Baixar",
+            "Conhece todo mundo",
+            "Baixe de {n} computadores diferentes",
+            achievement_ladder(1, 40, 130, 100),
+        ),
+        (
+            "notas",
+            "ratings_given",
+            "Avaliar",
+            "Crítico",
+            "Avalie {n} itens com estrelas",
+            achievement_ladder(1, 40, 132, 100),
+        ),
+        (
+            "notas-recebidas",
+            "ratings_received",
+            "Avaliar",
+            "Bem avaliado",
+            "Receba {n} avaliações nos seus itens",
+            achievement_ladder(1, 40, 132, 100),
+        ),
+        (
+            "chat",
+            "chat_messages",
+            "Chat",
+            "Conversador",
+            "Mande {n} mensagens no chat geral",
+            achievement_ladder(1, 50, 135, 100),
+        ),
+        (
+            "dias",
+            "days_active",
+            "Tempo de rede",
+            "Veterano",
+            "Esteja ativo em {n} dias diferentes",
+            achievement_ladder(1, 50, 128, 100),
+        ),
+        (
+            "horas",
+            "online_hours",
+            "Tempo de rede",
+            "Sempre ligado",
+            "Ajude a rede em {n} horas diferentes",
+            achievement_ladder(1, 50, 132, 100),
+        ),
+        (
+            "xp",
+            "xp",
+            "Nível e XP",
+            "Experiente",
+            "Acumule {n} de XP ajudando a rede",
+            achievement_ladder(10, 60, 138, 100),
+        ),
+        (
+            "nivel",
+            "level",
+            "Nível e XP",
+            "Subindo de nível",
+            "Alcance o nível {n}",
+            (2..=41).collect(),
+        ),
+        (
+            "votos",
+            "votes",
+            "Governança",
+            "Votante",
+            "Vote em {n} propostas da governança",
+            achievement_ladder(1, 30, 130, 100),
+        ),
+        (
+            "propostas",
+            "proposals",
+            "Governança",
+            "Proponente",
+            "Crie {n} propostas pra rede decidir",
+            achievement_ladder(1, 25, 132, 100),
+        ),
+        (
+            "moderacao",
+            "moderation",
+            "Governança",
+            "Xerife do chat",
+            "Faça {n} ações de moderação assinadas",
+            achievement_ladder(1, 25, 132, 100),
+        ),
+        (
+            "avisos",
+            "notices",
+            "Governança",
+            "Voz oficial",
+            "Publique {n} avisos oficiais",
+            achievement_ladder(1, 20, 135, 100),
+        ),
+    ];
+    let mut catalog = Vec::new();
+    for (prefix, metric, family, name, description, thresholds) in &families {
+        let total = thresholds.len();
+        for (index, threshold) in thresholds.iter().enumerate() {
+            catalog.push(AchievementDef {
+                id: format!("{prefix}-{threshold}"),
+                family: family.to_string(),
+                name: format!("{name} {}", format_threshold(*threshold)),
+                description: description.replace("{n}", &format_threshold(*threshold)),
+                metric: metric.to_string(),
+                threshold: *threshold,
+                metric2: None,
+                threshold2: None,
+                rarity: achievement_rarity(index, total).to_string(),
+            });
+        }
+    }
+    // Conquistas de identidade/papel (marco único).
+    for (id, metric, family, name, description, rarity) in [
+        (
+            "perfil-foto",
+            "has_avatar",
+            "Perfil",
+            "Cara na rede",
+            "Coloque uma foto no seu perfil",
+            "comum",
+        ),
+        (
+            "perfil-nick",
+            "has_nick",
+            "Perfil",
+            "Nome próprio",
+            "Escolha um nick pro seu perfil",
+            "comum",
+        ),
+        (
+            "selo-pro",
+            "pro_level",
+            "Selo Pro",
+            "Pro",
+            "Vire Pro ajudando a rede com prova assinada",
+            "raro",
+        ),
+        (
+            "selo-pro-ouro",
+            "pro_level_ouro",
+            "Selo Pro",
+            "Pro Ouro",
+            "Vire Pro Ouro: ajuda em outro patamar",
+            "lendário",
+        ),
+        (
+            "conselho",
+            "adm",
+            "Governança",
+            "Conselho",
+            "Entre pro conselho de ADMs",
+            "épico",
+        ),
+        (
+            "fundador",
+            "master",
+            "Governança",
+            "Fundador",
+            "Seja o ADM master fundador da rede",
+            "lendário",
+        ),
+    ] {
+        catalog.push(AchievementDef {
+            id: id.to_string(),
+            family: family.to_string(),
+            name: name.to_string(),
+            description: description.to_string(),
+            metric: metric.to_string(),
+            threshold: 1,
+            metric2: None,
+            threshold2: None,
+            rarity: rarity.to_string(),
+        });
+    }
+    // Combinações: duas métricas ao mesmo tempo (grade de marcos).
+    let combos: Vec<(&str, &str, &str, &str, Vec<u64>, &str, &str, Vec<u64>)> = vec![
+        (
+            "combo-publica-entrega",
+            "Publicar e entregar",
+            "Pilar da rede",
+            "published_items",
+            achievement_ladder(1, 8, 220, 100),
+            "chunks_served",
+            "itens publicados e pedaços entregues",
+            achievement_ladder(10, 8, 260, 100),
+        ),
+        (
+            "combo-copia-apresenta",
+            "Guardar e apresentar",
+            "Infraestrutura viva",
+            "copies_held",
+            achievement_ladder(1, 8, 220, 100),
+            "presentations",
+            "cópias guardadas e apresentações",
+            achievement_ladder(5, 8, 260, 100),
+        ),
+        (
+            "combo-chat-notas",
+            "Comunidade",
+            "Alma da comunidade",
+            "chat_messages",
+            achievement_ladder(5, 8, 240, 100),
+            "ratings_given",
+            "mensagens no chat e avaliações",
+            achievement_ladder(2, 8, 240, 100),
+        ),
+        (
+            "combo-baixa-entrega",
+            "Baixar e entregar",
+            "Fluxo completo",
+            "download_chunks",
+            achievement_ladder(10, 8, 260, 100),
+            "chunks_served",
+            "pedaços baixados e entregues",
+            achievement_ladder(10, 8, 260, 100),
+        ),
+    ];
+    for (prefix, family, name, metric, thresholds, metric2, label2, thresholds2) in &combos {
+        for (i, threshold) in thresholds.iter().enumerate() {
+            for (j, threshold2) in thresholds2.iter().enumerate() {
+                let position = i * thresholds2.len() + j;
+                catalog.push(AchievementDef {
+                    id: format!("{prefix}-{threshold}-{threshold2}"),
+                    family: family.to_string(),
+                    name: format!(
+                        "{name} {}×{}",
+                        format_threshold(*threshold),
+                        format_threshold(*threshold2)
+                    ),
+                    description: format!(
+                        "Alcance {} e {} ({label2})",
+                        format_threshold(*threshold),
+                        format_threshold(*threshold2)
+                    ),
+                    metric: metric.to_string(),
+                    threshold: *threshold,
+                    metric2: Some(metric2.to_string()),
+                    threshold2: Some(*threshold2),
+                    rarity: achievement_rarity(position, thresholds.len() * thresholds2.len())
+                        .to_string(),
+                });
+            }
+        }
+    }
+    catalog
+}
+
+fn achievement_unlocked(def: &AchievementDef, metrics: &ProfileMetrics) -> bool {
+    metrics.get(&def.metric) >= def.threshold
+        && match (&def.metric2, def.threshold2) {
+            (Some(metric2), Some(threshold2)) => metrics.get(metric2) >= threshold2,
+            _ => true,
+        }
+}
+
 /// Item do catálogo assinado por quem guarda/publica: é o que viaja na
 /// sincronização pra loja dos outros computadores mostrar o item (com
 /// capa/descrição dos metadados) mesmo sem os pedaços locais. O manifesto
@@ -1447,6 +2028,8 @@ struct LocalControl {
     auto_replicas_path: PathBuf,
     auto_replicas: Mutex<std::collections::HashSet<String>>,
     identity_path: Mutex<PathBuf>,
+    profiles_path: PathBuf,
+    profiles: Mutex<std::collections::HashMap<String, ProfileRecord>>,
 }
 
 /// Meta de cópias na rede: item raro mira 3 computadores guardando;
@@ -1665,6 +2248,26 @@ impl LocalControl {
         chat.moderation
             .retain(|record| validate_chat_moderation(record, now_secs()).is_ok());
         trim_chat_store(&mut chat);
+        // Perfis públicos assinados (nick + foto); registro adulterado
+        // é ignorado na leitura.
+        let profiles_path = data_directory.join(PROFILES_FILE);
+        let mut profiles: std::collections::HashMap<String, ProfileRecord> =
+            std::collections::HashMap::new();
+        if let Ok(saved) = fs::read(&profiles_path).and_then(|bytes| {
+            serde_json::from_slice::<Vec<ProfileRecord>>(&bytes).map_err(std::io::Error::other)
+        }) {
+            for record in saved {
+                if verify_profile(&record).is_ok() {
+                    let replace = profiles
+                        .get(&record.public_key)
+                        .map(|current| record.revision > current.revision)
+                        .unwrap_or(true);
+                    if replace {
+                        profiles.insert(record.public_key.clone(), record);
+                    }
+                }
+            }
+        }
         let auto_replicas_path = data_directory.join(AUTO_REPLICAS_FILE);
         let auto_replicas: std::collections::HashSet<String> = fs::read(&auto_replicas_path)
             .ok()
@@ -1712,6 +2315,8 @@ impl LocalControl {
             auto_replicas_path,
             auto_replicas: Mutex::new(auto_replicas),
             identity_path: Mutex::new(PathBuf::from("node-identity.json")),
+            profiles_path,
+            profiles: Mutex::new(profiles),
         })
     }
 
@@ -2527,6 +3132,7 @@ impl LocalControl {
         let auto = self.auto_replica_hashes();
         let mut pro_cache: std::collections::HashMap<String, ProStatus> =
             std::collections::HashMap::new();
+        let metrics_all = self.profile_metrics_all();
         for item in &mut items {
             item.copies_on_network = self.copies_on_network(&item.content_hash);
             item.replica_target = replica_target(self.demand_for(&item.content_hash, &stats));
@@ -2536,6 +3142,20 @@ impl LocalControl {
                 .or_insert_with(|| self.pro_status_for(&item.publisher_public_key));
             item.publisher_pro_level = pro.level;
             item.publisher_pro_label = pro.label.clone();
+            if let Some(profile) = self.profile_record(&item.publisher_public_key) {
+                item.publisher_nick = profile.nick.clone();
+                if profile.avatar_hash.is_some() {
+                    item.publisher_avatar_url = Some(format!(
+                        "/local/v1/avatar?public_key={}",
+                        item.publisher_public_key
+                    ));
+                }
+            }
+            item.publisher_level = metrics_all
+                .get(&item.publisher_public_key)
+                .map(|metrics| metrics.get("level"))
+                .unwrap_or(1)
+                .max(1);
         }
         items
     }
@@ -3125,6 +3745,673 @@ impl LocalControl {
         }
     }
 
+    fn persist_profiles(&self) {
+        if let Ok(profiles) = self.profiles.lock() {
+            let list: Vec<ProfileRecord> = profiles.values().cloned().collect();
+            if let Some(parent) = self.profiles_path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = write_json_atomic(&list, &self.profiles_path);
+        }
+    }
+
+    fn profile_record(&self, public_key: &str) -> Option<ProfileRecord> {
+        self.profiles
+            .lock()
+            .ok()
+            .and_then(|profiles| profiles.get(public_key).cloned())
+            .filter(|record| verify_profile(record).is_ok())
+    }
+
+    /// Garante meu perfil assinado (nick atual + foto) pra sincronizar.
+    /// Só cria/atualiza quando o nick muda; foto muda pelo set_my_profile.
+    fn ensure_my_profile(&self, secret: &str) {
+        let Some(nick) = self.chat_nick() else {
+            return;
+        };
+        let existing = self.profile_record(&self.public_key);
+        if existing
+            .as_ref()
+            .map(|record| record.nick == nick)
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let mut record = ProfileRecord {
+            version: "db-profile/1".into(),
+            public_key: self.public_key.clone(),
+            node_id: self.node_id.clone(),
+            nick,
+            avatar_hash: existing.as_ref().and_then(|r| r.avatar_hash.clone()),
+            avatar_media_type: existing.as_ref().and_then(|r| r.avatar_media_type.clone()),
+            avatar_size: existing.as_ref().and_then(|r| r.avatar_size),
+            revision: existing.as_ref().map(|r| r.revision + 1).unwrap_or(1),
+            updated_at: now_secs(),
+            signature: String::new(),
+        };
+        if sign_profile(&mut record, secret).is_ok() {
+            if let Ok(mut profiles) = self.profiles.lock() {
+                profiles.insert(self.public_key.clone(), record);
+            }
+            self.persist_profiles();
+        }
+    }
+
+    /// Edita meu perfil: nick e/ou foto. avatar: None mantém,
+    /// Some(None) remove, Some(Some(bytes)) troca (validada como capa).
+    fn set_my_profile(
+        &self,
+        nick: Option<&str>,
+        avatar: Option<Option<Vec<u8>>>,
+        secret: &str,
+    ) -> Result<ProfileRecord> {
+        if let Some(nick) = nick {
+            self.set_chat_nick(nick)?;
+        }
+        let nick = self
+            .chat_nick()
+            .context("escolha um nick antes de montar o perfil")?;
+        let existing = self.profile_record(&self.public_key);
+        let (avatar_hash, avatar_media_type, avatar_size) = match avatar {
+            None => (
+                existing.as_ref().and_then(|r| r.avatar_hash.clone()),
+                existing.as_ref().and_then(|r| r.avatar_media_type.clone()),
+                existing.as_ref().and_then(|r| r.avatar_size),
+            ),
+            Some(None) => (None, None, None),
+            Some(Some(bytes)) => {
+                let media_type = validate_cover_image(&bytes)?;
+                let size = bytes.len() as u64;
+                let avatar_hash = self.store_cover(&bytes)?;
+                (Some(avatar_hash), Some(media_type.to_string()), Some(size))
+            }
+        };
+        let mut record = ProfileRecord {
+            version: "db-profile/1".into(),
+            public_key: self.public_key.clone(),
+            node_id: self.node_id.clone(),
+            nick,
+            avatar_hash,
+            avatar_media_type,
+            avatar_size,
+            revision: existing.as_ref().map(|r| r.revision + 1).unwrap_or(1),
+            updated_at: now_secs(),
+            signature: String::new(),
+        };
+        sign_profile(&mut record, secret)?;
+        if let Ok(mut profiles) = self.profiles.lock() {
+            profiles.insert(self.public_key.clone(), record.clone());
+        }
+        self.persist_profiles();
+        Ok(record)
+    }
+
+    /// Recebe perfil assinado de outro nó: assinatura, hash da foto e
+    /// tipo real conferidos; revisão antiga não substitui a atual.
+    fn import_profile(&self, record: ProfileRecord, avatar_bytes: Option<Vec<u8>>) -> Result<bool> {
+        verify_profile(&record)?;
+        if self.banned_node_ids().contains(&record.node_id) {
+            bail!("perfil de computador banido foi ignorado");
+        }
+        if let Some(existing) = self.profile_record(&record.public_key) {
+            if record.revision <= existing.revision {
+                return Ok(false);
+            }
+        }
+        if let Some(avatar_hash) = &record.avatar_hash {
+            // Foto já guardada aqui (mesmo hash) não precisa vir de novo.
+            let already = self
+                .package_for_hash(Some(avatar_hash))
+                .map(|package| package.manifest.content_hash == *avatar_hash)
+                .unwrap_or(false);
+            if !already {
+                let bytes = avatar_bytes.context("faltaram os bytes da foto de perfil")?;
+                if hex_hash(hash(&bytes)) != *avatar_hash {
+                    bail!("a foto de perfil veio diferente do hash assinado e foi recusada");
+                }
+                let media_type = validate_cover_image(&bytes)?;
+                if record.avatar_media_type.as_deref() != Some(media_type)
+                    || record.avatar_size != Some(bytes.len() as u64)
+                {
+                    bail!("a foto de perfil não combina com o registro assinado");
+                }
+                self.store_cover(&bytes)?;
+            }
+        }
+        if let Ok(mut profiles) = self.profiles.lock() {
+            profiles.insert(record.public_key.clone(), record);
+        }
+        self.persist_profiles();
+        Ok(true)
+    }
+
+    /// Bytes da foto de perfil conferidos por hash + tipo real.
+    fn avatar_bytes_for(&self, public_key: &str) -> Option<(Vec<u8>, String)> {
+        let record = self.profile_record(public_key)?;
+        let avatar_hash = record.avatar_hash.clone()?;
+        let media_type = record.avatar_media_type.clone()?;
+        let package = self.package_for_hash(Some(&avatar_hash))?;
+        let mut bytes = Vec::new();
+        for index in 0..package.manifest.chunks {
+            bytes.extend_from_slice(
+                &fs::read(
+                    package
+                        .directory
+                        .join("chunks")
+                        .join(format!("{index:08}.chunk")),
+                )
+                .ok()?,
+            );
+            if bytes.len() > COVER_MAX_BYTES {
+                return None;
+            }
+        }
+        if hex_hash(hash(&bytes)) != avatar_hash
+            || validate_cover_image(&bytes).ok() != Some(media_type.as_str())
+        {
+            return None;
+        }
+        Some((bytes, media_type))
+    }
+
+    /// Métricas verificáveis de TODAS as identidades conhecidas, numa
+    /// passada só pelos registros assinados. Base do XP, das conquistas
+    /// e da raridade (% de quem tem cada conquista, pelo que este nó
+    /// conhece — não é censo global).
+    fn profile_metrics_all(&self) -> std::collections::HashMap<String, ProfileMetrics> {
+        let mut all: std::collections::HashMap<String, ProfileMetrics> =
+            std::collections::HashMap::new();
+        let mut sets: std::collections::HashMap<String, std::collections::HashSet<String>> =
+            std::collections::HashMap::new();
+        let note_set =
+            |sets: &mut std::collections::HashMap<String, std::collections::HashSet<String>>,
+             identity: &str,
+             kind: &str,
+             value: &str| {
+                sets.entry(format!("{identity}|{kind}"))
+                    .or_default()
+                    .insert(value.to_string());
+            };
+        let stats = self
+            .stats
+            .lock()
+            .map(|stats| stats.clone())
+            .unwrap_or_default();
+        for receipt in &stats.receipts {
+            // Assinatura conferida; idade não apaga histórico de ajuda.
+            if validate_credit_receipt(receipt, receipt.created_at).is_err() {
+                continue;
+            }
+            let server = all.entry(receipt.server_public_key.clone()).or_default();
+            server.add("chunks_served", receipt.amount);
+            server.note_time(receipt.created_at);
+            let receiver = all.entry(receipt.receiver_public_key.clone()).or_default();
+            receiver.add("download_chunks", receipt.amount);
+            receiver.note_time(receipt.created_at);
+            note_set(
+                &mut sets,
+                &receipt.server_public_key,
+                "receivers",
+                &receipt.receiver_node_id,
+            );
+            note_set(
+                &mut sets,
+                &receipt.server_public_key,
+                "served_items",
+                &receipt.content_hash,
+            );
+            note_set(
+                &mut sets,
+                &receipt.receiver_public_key,
+                "download_items",
+                &receipt.content_hash,
+            );
+            note_set(
+                &mut sets,
+                &receipt.receiver_public_key,
+                "download_servers",
+                &receipt.server_node_id,
+            );
+            note_set(
+                &mut sets,
+                &receipt.server_public_key,
+                "days",
+                &(receipt.created_at / 86_400).to_string(),
+            );
+            note_set(
+                &mut sets,
+                &receipt.server_public_key,
+                "hours",
+                &(receipt.created_at / 3600).to_string(),
+            );
+            note_set(
+                &mut sets,
+                &receipt.receiver_public_key,
+                "days",
+                &(receipt.created_at / 86_400).to_string(),
+            );
+        }
+        for attestation in &stats.help_attestations {
+            if validate_help_attestation(attestation, attestation.created_at).is_err() {
+                continue;
+            }
+            let helper = all
+                .entry(attestation.helper_public_key.clone())
+                .or_default();
+            helper.add("presentations", 1);
+            helper.note_time(attestation.created_at);
+            note_set(
+                &mut sets,
+                &attestation.helper_public_key,
+                "beneficiaries",
+                &attestation.beneficiary_node_id,
+            );
+            note_set(
+                &mut sets,
+                &attestation.helper_public_key,
+                "days",
+                &(attestation.created_at / 86_400).to_string(),
+            );
+            note_set(
+                &mut sets,
+                &attestation.helper_public_key,
+                "hours",
+                &(attestation.created_at / 3600).to_string(),
+            );
+        }
+        // Catálogo: quem guarda cada item; publicador original é quem
+        // assinou capa/descrição, senão o registro mais antigo do item.
+        let records: Vec<KnownCatalogItem> = self
+            .catalog_records
+            .lock()
+            .map(|records| records.clone())
+            .unwrap_or_default();
+        let metas: std::collections::HashMap<String, ItemMeta> = self
+            .metas
+            .lock()
+            .map(|metas| metas.clone())
+            .unwrap_or_default();
+        let hidden = self.tombstoned_hashes();
+        let mut original: std::collections::HashMap<String, (String, u64, u64)> =
+            std::collections::HashMap::new(); // hash -> (publisher, updated_at, size)
+        for item in records.iter().filter(|item| {
+            !hidden.contains(&item.record.content_hash)
+                && validate_catalog_record(&item.record).is_ok()
+        }) {
+            let entry = original
+                .entry(item.record.content_hash.clone())
+                .or_insert_with(|| {
+                    (
+                        item.record.publisher.clone(),
+                        item.record.updated_at,
+                        item.record.size,
+                    )
+                });
+            if item.record.updated_at < entry.1 {
+                *entry = (
+                    item.record.publisher.clone(),
+                    item.record.updated_at,
+                    item.record.size,
+                );
+            }
+        }
+        for (content_hash, meta) in &metas {
+            if hidden.contains(content_hash) || verify_item_meta(meta).is_err() {
+                continue;
+            }
+            if let Some(entry) = original.get_mut(content_hash) {
+                entry.0 = meta.publisher.clone();
+            }
+        }
+        for item in records.iter().filter(|item| {
+            !hidden.contains(&item.record.content_hash)
+                && validate_catalog_record(&item.record).is_ok()
+        }) {
+            let metrics = all.entry(item.record.publisher.clone()).or_default();
+            metrics.note_time(item.record.updated_at);
+            note_set(
+                &mut sets,
+                &item.record.publisher,
+                "copies",
+                &item.record.content_hash,
+            );
+            let is_original = original
+                .get(&item.record.content_hash)
+                .map(|(publisher, _, _)| publisher == &item.record.publisher)
+                .unwrap_or(false);
+            if !is_original {
+                note_set(
+                    &mut sets,
+                    &item.record.publisher,
+                    "helping",
+                    &item.record.content_hash,
+                );
+            }
+            note_set(
+                &mut sets,
+                &item.record.publisher,
+                "days",
+                &(item.record.updated_at / 86_400).to_string(),
+            );
+        }
+        // Bytes guardados/publicados sem contar o mesmo item duas vezes.
+        let mut copy_bytes: std::collections::HashMap<String, u64> =
+            std::collections::HashMap::new();
+        for item in records.iter().filter(|item| {
+            !hidden.contains(&item.record.content_hash)
+                && validate_catalog_record(&item.record).is_ok()
+        }) {
+            let key = format!("{}|{}", item.record.publisher, item.record.content_hash);
+            copy_bytes.entry(key).or_insert(item.record.size);
+        }
+        for (key, size) in &copy_bytes {
+            if let Some((publisher, _)) = key.split_once('|') {
+                all.entry(publisher.to_string())
+                    .or_default()
+                    .add("copies_bytes", *size);
+            }
+        }
+        for (publisher, _, size) in original.values() {
+            let metrics = all.entry(publisher.clone()).or_default();
+            metrics.add("published_items", 1);
+            metrics.add("published_bytes", *size);
+        }
+        // Itens locais meus ainda sem registro de catálogo contam pra mim.
+        if let Ok(packages) = self.packages.lock() {
+            for package in packages.iter().filter(|p| {
+                p.manifest.kind != "cover" && !hidden.contains(&p.manifest.content_hash)
+            }) {
+                note_set(
+                    &mut sets,
+                    &self.public_key,
+                    "copies",
+                    &package.manifest.content_hash,
+                );
+            }
+        }
+        for rating in &stats.ratings {
+            if verify_rating(rating).is_err() {
+                continue;
+            }
+            let metrics = all.entry(rating.rater.clone()).or_default();
+            metrics.add("ratings_given", 1);
+            metrics.note_time(rating.updated_at);
+            if let Some((publisher, _, _)) = original.get(&rating.content_hash) {
+                if publisher != &rating.rater {
+                    all.entry(publisher.clone())
+                        .or_default()
+                        .add("ratings_received", 1);
+                }
+            }
+        }
+        if let Ok(chat) = self.chat.lock() {
+            for message in chat
+                .messages
+                .iter()
+                .filter(|m| m.room == "geral" && validate_chat_message(m, m.created_at).is_ok())
+            {
+                let metrics = all.entry(message.public_key.clone()).or_default();
+                if message.kind == "notice" {
+                    metrics.add("notices", 1);
+                } else {
+                    metrics.add("chat_messages", 1);
+                }
+                metrics.note_time(message.created_at);
+                note_set(
+                    &mut sets,
+                    &message.public_key,
+                    "days",
+                    &(message.created_at / 86_400).to_string(),
+                );
+            }
+            for record in chat
+                .moderation
+                .iter()
+                .filter(|r| validate_chat_moderation(r, r.created_at).is_ok())
+            {
+                let metrics = all.entry(record.signer.clone()).or_default();
+                metrics.add("moderation", 1);
+                metrics.note_time(record.created_at);
+            }
+        }
+        if let Ok(admin) = self.admin.lock() {
+            if let Some(state) = admin.as_ref() {
+                all.entry(state.governance.master_public_key.clone())
+                    .or_default()
+                    .set_max("master", 1);
+                all.entry(state.governance.master_public_key.clone())
+                    .or_default()
+                    .set_max("adm", 1);
+                for member in &state.governance.council {
+                    all.entry(member.public_key.clone())
+                        .or_default()
+                        .set_max("adm", 1);
+                }
+                for proposal in &state.proposals {
+                    if validate_admin_proposal_signatures(proposal).is_err() {
+                        continue;
+                    }
+                    let metrics = all.entry(proposal.proposer.clone()).or_default();
+                    metrics.add("proposals", 1);
+                    metrics.note_time(proposal.created_at);
+                    for vote in &proposal.votes {
+                        all.entry(vote.voter.clone()).or_default().add("votes", 1);
+                    }
+                }
+            }
+        }
+        if let Ok(profiles) = self.profiles.lock() {
+            for record in profiles.values().filter(|r| verify_profile(r).is_ok()) {
+                let metrics = all.entry(record.public_key.clone()).or_default();
+                metrics.set_max("has_nick", 1);
+                if record.avatar_hash.is_some() {
+                    metrics.set_max("has_avatar", 1);
+                }
+                metrics.note_time(record.updated_at);
+            }
+        }
+        // Fecha os conjuntos distintos e os derivados (MB, XP, nível, Pro).
+        let identities: Vec<String> = all.keys().cloned().collect();
+        for identity in identities {
+            let count = |kind: &str| {
+                sets.get(&format!("{identity}|{kind}"))
+                    .map(|set| set.len() as u64)
+                    .unwrap_or(0)
+            };
+            let pro = self.pro_status_for(&identity);
+            let metrics = all.entry(identity.clone()).or_default();
+            metrics.set_max("receivers", count("receivers"));
+            metrics.set_max("distinct_served_items", count("served_items"));
+            metrics.set_max("download_items", count("download_items"));
+            metrics.set_max("download_servers", count("download_servers"));
+            metrics.set_max("beneficiaries", count("beneficiaries"));
+            metrics.set_max("copies_held", count("copies"));
+            metrics.set_max("helping_items", count("helping"));
+            metrics.set_max("days_active", count("days"));
+            metrics.set_max("online_hours", count("hours"));
+            metrics.set_max("copies_mb", metrics.get("copies_bytes") / (1024 * 1024));
+            metrics.set_max(
+                "published_mb",
+                metrics.get("published_bytes") / (1024 * 1024),
+            );
+            metrics.set_max("pro_level", pro.level as u64);
+            if pro.level >= 2 {
+                metrics.set_max("pro_level_ouro", 1);
+            }
+            let xp = profile_xp(metrics);
+            metrics.set_max("xp", xp);
+            metrics.set_max("level", xp_level(xp));
+        }
+        all
+    }
+
+    fn profile_metrics_for(&self, public_key: &str) -> ProfileMetrics {
+        self.profile_metrics_all()
+            .remove(public_key)
+            .unwrap_or_default()
+    }
+
+    /// Resumo curto pra nick no chat/loja: nick, nível, foto.
+    fn profile_summary(&self, public_key: &str) -> (String, u64, Option<String>) {
+        let record = self.profile_record(public_key);
+        let nick = record.as_ref().map(|r| r.nick.clone()).unwrap_or_default();
+        let avatar_url = record
+            .as_ref()
+            .filter(|r| r.avatar_hash.is_some())
+            .map(|_| format!("/local/v1/avatar?public_key={public_key}"));
+        let level = self.profile_metrics_for(public_key).get("level").max(1);
+        (nick, level, avatar_url)
+    }
+
+    /// Perfil público completo: sem endereço/IP, só registros assinados.
+    fn profile_view(&self, public_key: &str) -> serde_json::Value {
+        let record = self.profile_record(public_key);
+        let all = self.profile_metrics_all();
+        let metrics = all.get(public_key).cloned().unwrap_or_default();
+        let xp = metrics.get("xp");
+        let level = xp_level(xp);
+        let pro = self.pro_status_for(public_key);
+        let catalog = achievements_catalog();
+        let known_identities = all.len().max(1) as f64;
+        let achievements: Vec<serde_json::Value> = catalog
+            .iter()
+            .map(|def| {
+                let unlocked_here = achievement_unlocked(def, &metrics);
+                let owners = all
+                    .values()
+                    .filter(|other| achievement_unlocked(def, other))
+                    .count();
+                serde_json::json!({
+                    "id": def.id,
+                    "family": def.family,
+                    "name": def.name,
+                    "description": def.description,
+                    "rarity": def.rarity,
+                    "unlocked": unlocked_here,
+                    "progress": metrics.get(&def.metric),
+                    "threshold": def.threshold,
+                    "progress2": def.metric2.as_ref().map(|m| metrics.get(m)),
+                    "threshold2": def.threshold2,
+                    "owners_percent": (owners as f64 / known_identities * 1000.0).round() / 10.0,
+                })
+            })
+            .collect();
+        let unlocked_count = achievements
+            .iter()
+            .filter(|item| item["unlocked"].as_bool().unwrap_or(false))
+            .count();
+        // Itens publicados originalmente x itens que ajuda a guardar.
+        let records: Vec<KnownCatalogItem> = self
+            .catalog_records
+            .lock()
+            .map(|records| records.clone())
+            .unwrap_or_default();
+        let metas: std::collections::HashMap<String, ItemMeta> = self
+            .metas
+            .lock()
+            .map(|metas| metas.clone())
+            .unwrap_or_default();
+        let hidden = self.tombstoned_hashes();
+        let mut earliest: std::collections::HashMap<String, (String, u64)> =
+            std::collections::HashMap::new();
+        for item in records.iter().filter(|item| {
+            !hidden.contains(&item.record.content_hash)
+                && validate_catalog_record(&item.record).is_ok()
+        }) {
+            let entry = earliest
+                .entry(item.record.content_hash.clone())
+                .or_insert_with(|| (item.record.publisher.clone(), item.record.updated_at));
+            if item.record.updated_at < entry.1 {
+                *entry = (item.record.publisher.clone(), item.record.updated_at);
+            }
+        }
+        let mut published = Vec::new();
+        let mut helping = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for item in records.iter().filter(|item| {
+            item.record.publisher == public_key
+                && !hidden.contains(&item.record.content_hash)
+                && validate_catalog_record(&item.record).is_ok()
+        }) {
+            if !seen.insert(item.record.content_hash.clone()) {
+                continue;
+            }
+            let original_publisher = metas
+                .get(&item.record.content_hash)
+                .map(|meta| meta.publisher.clone())
+                .or_else(|| {
+                    earliest
+                        .get(&item.record.content_hash)
+                        .map(|(publisher, _)| publisher.clone())
+                })
+                .unwrap_or_default();
+            let cover_url = metas
+                .get(&item.record.content_hash)
+                .filter(|meta| meta.cover_hash.is_some())
+                .map(|_| format!("/api/v1/cover?content_hash={}", item.record.content_hash));
+            let entry = serde_json::json!({
+                "title": item.record.title,
+                "kind": item.record.kind,
+                "content_hash": item.record.content_hash,
+                "size": item.record.size,
+                "cover_url": cover_url,
+            });
+            if original_publisher == public_key {
+                published.push(entry);
+            } else {
+                helping.push(entry);
+            }
+        }
+        let nick = record
+            .as_ref()
+            .map(|r| r.nick.clone())
+            .filter(|nick| !nick.is_empty())
+            .unwrap_or_else(|| format!("{}…", &public_key[..10.min(public_key.len())]));
+        serde_json::json!({
+            "ok": true,
+            "public_key": public_key,
+            "node_short": self
+                .profile_record(public_key)
+                .map(|r| r.node_id[..10].to_string())
+                .unwrap_or_default(),
+            "nick": nick,
+            "is_me": public_key == self.public_key,
+            "avatar_url": record
+                .as_ref()
+                .filter(|r| r.avatar_hash.is_some())
+                .map(|_| format!("/local/v1/avatar?public_key={public_key}")),
+            "level": level,
+            "xp": xp,
+            "xp_current_level": xp_for_level(level),
+            "xp_next_level": if level >= 100 { None } else { Some(xp_for_level(level + 1)) },
+            "pro_level": pro.level,
+            "pro_label": pro.label,
+            "first_seen_at": metrics.first_at,
+            "last_seen_at": metrics.last_at,
+            "stats": {
+                "chunks_served": metrics.get("chunks_served"),
+                "receivers": metrics.get("receivers"),
+                "presentations": metrics.get("presentations"),
+                "beneficiaries": metrics.get("beneficiaries"),
+                "copies_held": metrics.get("copies_held"),
+                "copies_bytes": metrics.get("copies_bytes"),
+                "published_items": metrics.get("published_items"),
+                "helping_items": metrics.get("helping_items"),
+                "download_items": metrics.get("download_items"),
+                "ratings_given": metrics.get("ratings_given"),
+                "ratings_received": metrics.get("ratings_received"),
+                "chat_messages": metrics.get("chat_messages"),
+                "days_active": metrics.get("days_active"),
+            },
+            "achievements_total": catalog.len(),
+            "achievements_unlocked": unlocked_count,
+            "achievements": achievements,
+            "published_items": published,
+            "helping_items": helping,
+            "how": "Nível e conquistas são calculados só de provas assinadas (recibos de entrega, apresentações, cópias, publicações, chat, governança). Ninguém declara o próprio nível. A raridade é a % das pessoas conhecidas por este computador que já têm a conquista.",
+        })
+    }
+
     fn pro_view(&self) -> serde_json::Value {
         let status = self.pro_status_for(&self.public_key);
         serde_json::json!({
@@ -3582,6 +4869,9 @@ fn catalog_item(
             .unwrap_or_else(|| my_public_key.to_string()),
         publisher_pro_level: 0,
         publisher_pro_label: String::new(),
+        publisher_nick: String::new(),
+        publisher_level: 1,
+        publisher_avatar_url: None,
     }
 }
 
@@ -3653,6 +4943,9 @@ fn remote_catalog_item(
         publisher_public_key: record.publisher.clone(),
         publisher_pro_level: 0,
         publisher_pro_label: String::new(),
+        publisher_nick: String::new(),
+        publisher_level: 1,
+        publisher_avatar_url: None,
     }
 }
 
@@ -4341,9 +5634,8 @@ const RENDEZVOUS_RATE_PER_MIN: usize = 120;
 // público do DB Universal — estes nomes não resolvem de propósito. Quando
 // o primeiro servidor real subir, troque aqui (nova versão) ou adicione o
 // endereço na tela "Servidores de encontro". Ver README.
-const DEFAULT_RENDEZVOUS_SERVERS: &[&str] = &[
-    "https://db-universal-encontro-default-rtdb.firebaseio.com",
-];
+const DEFAULT_RENDEZVOUS_SERVERS: &[&str] =
+    &["https://db-universal-encontro-default-rtdb.firebaseio.com"];
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 struct RendezvousAnnouncement {
@@ -5922,7 +7214,7 @@ fn read_identity_vault(path: &Path) -> Result<NodeIdentity> {
     decrypt_identity_vault(&vault, &password)
 }
 
-fn identity_secure_init(output: &Path) -> Result<()> {
+fn identity_secure_init(output: &Path) -> Result<NodeIdentity> {
     if output.exists() {
         bail!("o cofre já existe: {}", output.display());
     }
@@ -5948,7 +7240,7 @@ fn identity_secure_init(output: &Path) -> Result<()> {
         "identity_secure_init: OK\ncofre: {}\nA senha não foi salva; faça uma cópia segura do cofre.",
         output.display()
     );
-    Ok(())
+    Ok(identity)
 }
 
 fn backup_identity(input: &Path, output: &Path) -> Result<()> {
@@ -7414,8 +8706,13 @@ impl LocalControl {
             "rules": state.rules,
             "council": governance.council.iter().map(|member| {
                 let pro = self.pro_status_for(&member.public_key);
+                let (nick, level, avatar_url) = self.profile_summary(&member.public_key);
                 serde_json::json!({
                 "member_id": member.member_id,
+                "public_key": member.public_key,
+                "nick": nick,
+                "level": level,
+                "avatar_url": avatar_url,
                 "key_short": short(&member.public_key),
                 "is_me": member.public_key == self.public_key,
                 "is_master": member.public_key == governance.master_public_key,
@@ -9054,6 +10351,9 @@ impl LocalControl {
 
     fn chat_view_at(&self, secret: &str, now: u64) -> Result<serde_json::Value> {
         let governance = self.chat_governance(secret)?;
+        // Métricas antes da trava do chat: elas leem o chat por dentro
+        // e travaria de novo aqui (deadlock).
+        let metrics_all = self.profile_metrics_all();
         let store = self
             .chat
             .lock()
@@ -9100,6 +10400,8 @@ impl LocalControl {
                 "author_is_adm": self.chat_is_adm(&governance, &message.public_key),
                 "author_pro_level": self.pro_status_for(&message.public_key).level,
                 "author_pro_label": self.pro_status_for(&message.public_key).label,
+                "author_level": metrics_all.get(&message.public_key).map(|m| m.get("level")).unwrap_or(1).max(1),
+                "author_avatar_url": self.profile_record(&message.public_key).filter(|r| r.avatar_hash.is_some()).map(|_| format!("/local/v1/avatar?public_key={}", message.public_key)),
                 "created_at": message.created_at,
             }))
         };
@@ -9223,6 +10525,13 @@ struct SyncMeta {
     cover_base64: Option<String>,
 }
 
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+struct SyncProfile {
+    record: ProfileRecord,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    avatar_base64: Option<String>,
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
 struct SyncBundle {
     version: String,
@@ -9249,6 +10558,9 @@ struct SyncBundle {
     help_attestations: Vec<HelpAttestation>,
     #[serde(default)]
     help_optouts: Vec<HelpOptOut>,
+    // Perfis públicos assinados (nick + foto endereçada por hash).
+    #[serde(default)]
+    profiles: Vec<SyncProfile>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
@@ -9265,6 +10577,7 @@ struct SyncReport {
     ratings: usize,
     help_attestations: usize,
     help_optouts: usize,
+    profiles: usize,
     invalid: usize,
 }
 
@@ -9282,6 +10595,7 @@ impl SyncReport {
         self.ratings += other.ratings;
         self.help_attestations += other.help_attestations;
         self.help_optouts += other.help_optouts;
+        self.profiles += other.profiles;
         self.invalid += other.invalid;
     }
 }
@@ -9457,6 +10771,11 @@ impl LocalControl {
                 have.push(sync_have_key("optout", &sync_digest(item)));
             }
         }
+        if let Ok(profiles) = self.profiles.lock() {
+            for record in profiles.values().take(SYNC_MAX_PROFILES) {
+                have.push(sync_have_key("prof", &sync_digest(record)));
+            }
+        }
         have
     }
 
@@ -9589,6 +10908,34 @@ impl LocalControl {
                 )
             })
             .unwrap_or_default();
+        self.ensure_my_profile(secret);
+        let mut avatar_budget = 2 * 1024 * 1024usize;
+        let mut profiles = Vec::new();
+        let all_profiles: Vec<ProfileRecord> = self
+            .profiles
+            .lock()
+            .map(|all| all.values().cloned().collect())
+            .unwrap_or_default();
+        for record in &all_profiles {
+            if !missing("prof", &sync_digest(record)) || profiles.len() >= SYNC_MAX_PROFILES {
+                continue;
+            }
+            let avatar_base64 = if record.avatar_hash.is_some() {
+                match self.avatar_bytes_for(&record.public_key) {
+                    Some((bytes, _)) if bytes.len() <= avatar_budget => {
+                        avatar_budget -= bytes.len();
+                        Some(base64_encode(&bytes))
+                    }
+                    _ => continue, // foto grande demais pra este pacote: vai na próxima
+                }
+            } else {
+                None
+            };
+            profiles.push(SyncProfile {
+                record: record.clone(),
+                avatar_base64,
+            });
+        }
         SyncBundle {
             version: "db-sync/1".into(),
             from_node_id: self.node_id.clone(),
@@ -9603,6 +10950,7 @@ impl LocalControl {
             ratings,
             help_attestations,
             help_optouts,
+            profiles,
         }
     }
 
@@ -10009,6 +11357,24 @@ impl LocalControl {
         for item in bundle.help_optouts.into_iter().take(SYNC_MAX_HELP) {
             match self.ingest_help_optout(item) {
                 Ok(true) => report.help_optouts += 1,
+                Ok(false) => {}
+                Err(_) => report.invalid += 1,
+            }
+        }
+        // Perfis públicos assinados (nick + foto conferida por hash).
+        for profile in bundle.profiles.into_iter().take(SYNC_MAX_PROFILES) {
+            let avatar = match &profile.avatar_base64 {
+                Some(encoded) => match base64_decode(encoded) {
+                    Ok(bytes) => Some(bytes),
+                    Err(_) => {
+                        report.invalid += 1;
+                        continue;
+                    }
+                },
+                None => None,
+            };
+            match self.import_profile(profile.record, avatar) {
+                Ok(true) => report.profiles += 1,
                 Ok(false) => {}
                 Err(_) => report.invalid += 1,
             }
@@ -13964,6 +15330,78 @@ fn serve_connection(
                     _ => local_error(&mut stream, "400 Bad Request", "pedido inválido", origin),
                 }
             }
+            ("GET", "/local/v1/profile") => {
+                control.ensure_my_profile(secret);
+                let key = query_value(query, "public_key")
+                    .filter(|key| decode_hash(key, "public_key").is_ok())
+                    .unwrap_or_else(|| control.public_key.clone());
+                local_json(&mut stream, control.profile_view(&key), origin)
+            }
+            ("POST", "/local/v1/profile") => {
+                let length = content_length.unwrap_or(0) as usize;
+                let body = read_exact_body(&mut stream, &initial_body, length, 4 * 1024 * 1024)?;
+                #[derive(Deserialize)]
+                struct ProfileEdit {
+                    #[serde(default)]
+                    nick: Option<String>,
+                    #[serde(default)]
+                    avatar_base64: Option<String>,
+                    #[serde(default)]
+                    remove_avatar: bool,
+                }
+                match serde_json::from_slice::<ProfileEdit>(&body) {
+                    Ok(edit) => {
+                        let avatar = if edit.remove_avatar {
+                            Some(None)
+                        } else {
+                            match edit.avatar_base64.as_deref() {
+                                Some(encoded) => match base64_decode(encoded) {
+                                    Ok(bytes) => Some(Some(bytes)),
+                                    Err(error) => {
+                                        return local_error(
+                                            &mut stream,
+                                            "400 Bad Request",
+                                            &error.to_string(),
+                                            origin,
+                                        )
+                                    }
+                                },
+                                None => None,
+                            }
+                        };
+                        match control.set_my_profile(edit.nick.as_deref(), avatar, secret) {
+                            Ok(_) => local_json(
+                                &mut stream,
+                                control.profile_view(&control.public_key.clone()),
+                                origin,
+                            ),
+                            Err(error) => local_error(
+                                &mut stream,
+                                "400 Bad Request",
+                                &error.to_string(),
+                                origin,
+                            ),
+                        }
+                    }
+                    Err(_) => {
+                        local_error(&mut stream, "400 Bad Request", "pedido inválido", origin)
+                    }
+                }
+            }
+            ("GET", "/local/v1/avatar") => {
+                let key = query_value(query, "public_key").unwrap_or_default();
+                match control.avatar_bytes_for(&key) {
+                    Some((bytes, media_type)) => {
+                        local_http_response(&mut stream, "200 OK", &media_type, &bytes, origin)
+                    }
+                    None => local_error(
+                        &mut stream,
+                        "404 Not Found",
+                        "esta pessoa ainda não tem foto de perfil",
+                        origin,
+                    ),
+                }
+            }
             ("GET", "/local/v1/pro") => local_json(&mut stream, control.pro_view(), origin),
             ("POST", "/local/v1/pro") => {
                 let length = content_length.unwrap_or(0) as usize;
@@ -14827,6 +16265,37 @@ fn serve(
     allowed_hours_utc: Option<Vec<u8>>,
     contribution_enabled: bool,
 ) -> Result<()> {
+    serve_with_listener(
+        package,
+        bind,
+        delay_ms,
+        identity_path,
+        max_storage_bytes,
+        max_connections,
+        max_memory_bytes,
+        max_upload_bytes_per_sec,
+        allowed_hours_utc,
+        contribution_enabled,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn serve_with_listener(
+    package: &Path,
+    bind: &str,
+    delay_ms: u64,
+    identity_path: Option<&Path>,
+    max_storage_bytes: Option<u64>,
+    max_connections: usize,
+    max_memory_bytes: Option<u64>,
+    max_upload_bytes_per_sec: Option<u64>,
+    allowed_hours_utc: Option<Vec<u8>>,
+    contribution_enabled: bool,
+    prebound: Option<TcpListener>,
+    identity_override: Option<NodeIdentity>,
+) -> Result<()> {
     verify_package(package)?;
     let manifest: Manifest = serde_json::from_slice(&fs::read(package.join("manifest.json"))?)?;
     validate_manifest(&manifest)?;
@@ -14847,11 +16316,18 @@ fn serve(
     }
     let effective_max_connections = max_connections.min(memory_connections);
     let availability = load_or_create_availability(package, &manifest)?;
-    let listener =
-        TcpListener::bind(bind).with_context(|| format!("não foi possível abrir {bind}"))?;
-    let identity = match identity_path {
-        Some(path) => read_identity(path)?,
-        None => load_identity(Path::new("node-identity.json"))?,
+    let listener = match prebound {
+        Some(listener) => listener,
+        None => {
+            TcpListener::bind(bind).with_context(|| format!("não foi possível abrir {bind}"))?
+        }
+    };
+    let identity = match identity_override {
+        Some(identity) => identity,
+        None => match identity_path {
+            Some(path) => read_identity(path)?,
+            None => load_identity(Path::new("node-identity.json"))?,
+        },
     };
     let node_id = identity.node_id.clone();
     let public_key = identity.public_key.clone();
@@ -16665,8 +18141,227 @@ fn challenge_verify(
     Ok(())
 }
 
-fn main() -> Result<()> {
-    match Cli::parse().command {
+/// Abertura de leigo: duplo clique no executável, sem argumentos.
+/// Sobe o servidor local, cria o que falta e abre a loja no navegador.
+fn open_app() -> Result<()> {
+    println!();
+    println!("========================================");
+    println!("  DB Universal — seus arquivos guardados");
+    println!("========================================");
+    println!();
+
+    let root = app_root_directory()?;
+    std::env::set_current_dir(&root)
+        .with_context(|| format!("não consegui usar a pasta {}", root.display()))?;
+    let data = root.join("data");
+    fs::create_dir_all(&data)
+        .with_context(|| format!("não consegui criar a pasta de dados {}", data.display()))?;
+
+    // Já tem um DB Universal aberto? Só abre a loja dele de novo.
+    let first_port = std::env::var("DB_UNIVERSAL_PORT")
+        .ok()
+        .and_then(|value| value.parse::<u16>().ok())
+        .unwrap_or(7000);
+    for port in first_port..first_port.saturating_add(10) {
+        if db_universal_already_open(port) {
+            let url = format!("http://127.0.0.1:{port}/");
+            println!("O DB Universal já estava aberto. Abrindo a loja: {url}");
+            open_in_browser(&url);
+            return Ok(());
+        }
+    }
+
+    let package = data.join("package");
+    if !package.join("manifest.json").exists() {
+        println!("Primeira vez por aqui? Vamos deixar tudo pronto.");
+        let welcome = data.join("Bem-vindo ao DB Universal.txt");
+        fs::write(
+            &welcome,
+            "Bem-vindo ao DB Universal!\n\nEste é o seu primeiro arquivo guardado.\nNa tela que vai abrir, você pode:\n- baixar arquivos da loja;\n- arrastar um arquivo seu para guardar;\n- ver quanto do seu PC está sendo usado e pausar quando quiser.\n\nSem comandos. Sem complicação.\n",
+        )?;
+        pack(&welcome, &package)?;
+        let _ = fs::remove_file(&welcome);
+    }
+
+    let vault = data.join("master-identity.vault");
+    let identity = if !vault.exists() {
+        println!();
+        println!("Crie sua senha master (pelo menos 12 caracteres).");
+        println!("Ela protege sua conta e não fica salva em lugar nenhum. Guarde bem!");
+        loop {
+            match identity_secure_init(&vault) {
+                Ok(identity) => break identity,
+                Err(error) => println!("{error:#}. Tente de novo."),
+            }
+        }
+    } else {
+        println!("Digite sua senha master para abrir o DB Universal.");
+        loop {
+            match read_identity_vault(&vault) {
+                Ok(identity) => break identity,
+                Err(error) => println!("{error:#}. Tente de novo."),
+            }
+        }
+    };
+
+    // Porta ocupada por outro programa: escolhe a próxima livre.
+    let mut chosen = None;
+    for port in first_port..first_port.saturating_add(10) {
+        match TcpListener::bind(("127.0.0.1", port)) {
+            Ok(listener) => {
+                chosen = Some((port, listener));
+                break;
+            }
+            Err(_) => continue,
+        }
+    }
+    let Some((port, listener)) = chosen else {
+        bail!(
+            "todas as portas de {first_port} a {} estão ocupadas por outros programas. Feche programas que usam a rede local e tente de novo",
+            first_port + 9
+        );
+    };
+    if port != first_port {
+        println!("A porta {first_port} estava ocupada, então vou usar a {port}. Sem problema.");
+    }
+    let url = format!("http://127.0.0.1:{port}/");
+    println!();
+    println!("A loja vai abrir sozinha no seu navegador: {url}");
+    println!("Se não abrir, copie esse endereço e cole no navegador.");
+    println!("Para fechar o programa, feche esta janela.");
+    println!();
+    if std::env::var_os("DB_UNIVERSAL_NO_BROWSER").is_none() {
+        let url = url.clone();
+        thread::spawn(move || {
+            thread::sleep(std::time::Duration::from_millis(600));
+            open_in_browser(&url);
+        });
+    }
+    serve_with_listener(
+        &package,
+        &format!("127.0.0.1:{port}"),
+        0,
+        Some(&vault),
+        None,
+        MAX_CONNECTIONS,
+        None,
+        None,
+        None,
+        true,
+        Some(listener),
+        Some(identity),
+    )
+}
+
+/// Pasta do programa (onde fica `data/`): ao lado do executável quando
+/// dá pra escrever; senão, na pasta do usuário. Previsível e avisada.
+fn app_root_directory() -> Result<PathBuf> {
+    if let Some(dir) = std::env::var_os("DB_UNIVERSAL_HOME") {
+        let dir = PathBuf::from(dir);
+        fs::create_dir_all(&dir)?;
+        return Ok(dir);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            // Já existe conta ao lado do exe? Usa ela (não separa o usuário dos dados).
+            if dir.join("data/master-identity.vault").exists() || directory_writable(dir) {
+                return Ok(dir.to_path_buf());
+            }
+        }
+    }
+    let base = if cfg!(windows) {
+        std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+    } else if cfg!(target_os = "macos") {
+        std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Library/Application Support"))
+    } else {
+        std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share"))
+            })
+    };
+    let dir = base
+        .context("não encontrei a pasta do usuário para guardar os dados")?
+        .join("DB Universal");
+    fs::create_dir_all(&dir)?;
+    println!("Seus dados vão ficar em: {}", dir.display());
+    Ok(dir)
+}
+
+fn directory_writable(dir: &Path) -> bool {
+    let probe = dir.join(".db-universal-teste-escrita");
+    match fs::write(&probe, b"ok") {
+        Ok(()) => {
+            let _ = fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Um DB Universal já respondendo nesta porta? (evita abrir dois)
+fn db_universal_already_open(port: u16) -> bool {
+    let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(800)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(800)));
+    if stream
+        .write_all(b"GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .is_err()
+    {
+        return false;
+    }
+    let mut response = String::new();
+    if stream.read_to_string(&mut response).is_err() {
+        return false;
+    }
+    response.contains("200") && response.to_lowercase().contains("ok")
+}
+
+fn open_in_browser(url: &str) {
+    let result = if cfg!(windows) {
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .spawn()
+    } else if cfg!(target_os = "macos") {
+        std::process::Command::new("open").arg(url).spawn()
+    } else {
+        std::process::Command::new("xdg-open").arg(url).spawn()
+    };
+    if result.is_err() {
+        println!("Não consegui abrir o navegador sozinho. Abra este endereço: {url}");
+    }
+}
+
+fn main() {
+    let no_args = std::env::args_os().len() <= 1;
+    if let Err(error) = run() {
+        eprintln!();
+        eprintln!("Ops! O DB Universal não conseguiu abrir.");
+        eprintln!("Motivo: {error:#}");
+        eprintln!();
+        eprintln!("O que fazer:");
+        eprintln!(
+            "- Confira se você extraiu o ZIP inteiro para uma pasta (não abra de dentro do ZIP)."
+        );
+        eprintln!("- Feche outras cópias do DB Universal e tente de novo.");
+        eprintln!("- Se continuar, copie esta mensagem e peça ajuda a quem te passou o programa.");
+        if no_args {
+            eprintln!();
+            eprintln!("Aperte Enter para fechar esta janela.");
+            let mut line = String::new();
+            let _ = std::io::stdin().read_line(&mut line);
+        }
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<()> {
+    let Some(command) = Cli::parse().command else {
+        return open_app();
+    };
+    match command {
         Command::Manifest { input, output } => {
             let manifest = make_manifest(&input)?;
             if let Some(path) = output {
@@ -16732,7 +18427,9 @@ fn main() -> Result<()> {
             println!("node_id={}", identity.node_id);
             println!("arquivo={}", path.display());
         }
-        Command::IdentitySecureInit { output } => identity_secure_init(&output)?,
+        Command::IdentitySecureInit { output } => {
+            identity_secure_init(&output)?;
+        }
         Command::AccountCreate {
             account_id,
             identity,
@@ -21164,6 +22861,139 @@ mod tests {
             .unwrap();
         fs::remove_dir_all(root).unwrap();
     }
+    #[test]
+    fn profile_avatar_xp_achievements_and_sync_between_nodes() {
+        // Catálogo gerado por regras: mais de mil, ids únicos.
+        let catalog = achievements_catalog();
+        println!("ACHIEVEMENTS_CATALOG={}", catalog.len());
+        assert!(
+            catalog.len() >= 1000,
+            "catálogo tem {} conquistas",
+            catalog.len()
+        );
+        let ids: std::collections::HashSet<&str> =
+            catalog.iter().map(|def| def.id.as_str()).collect();
+        assert_eq!(ids.len(), catalog.len());
+        // Curva de nível difícil e monotônica.
+        assert_eq!(xp_level(0), 1);
+        assert_eq!(xp_level(249), 1);
+        assert_eq!(xp_level(250), 2);
+        assert_eq!(xp_level(20_250), 10);
+        assert_eq!(xp_for_level(10), 20_250);
+        assert_eq!(xp_level(u64::MAX / 4), 100);
+
+        let root = std::env::temp_dir().join(format!(
+            "db-profile-test-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let manifest = manifest_from_bytes("jogo.zip".into(), &vec![9_u8; CHUNK_SIZE + 5]);
+        let me = rendezvous_test_identity(0xd1);
+        let other = rendezvous_test_identity(0xd2);
+        let control = chat_test_control(&root, "me", &me, &manifest);
+        let jpeg = vec![
+            0xFF, 0xD8, 0xFF, 0xE0, 0, 16, b'J', b'F', b'I', b'F', 0, 0xFF, 0xD9,
+        ];
+
+        // Foto disfarçada (script) é recusada; foto de verdade entra assinada.
+        assert!(control
+            .set_my_profile(
+                Some("rafael"),
+                Some(Some(b"<script>alert(1)</script>".to_vec())),
+                &me.secret,
+            )
+            .is_err());
+        let record = control
+            .set_my_profile(Some("rafael"), Some(Some(jpeg.clone())), &me.secret)
+            .unwrap();
+        assert_eq!(record.revision, 1);
+        assert_eq!(control.avatar_bytes_for(&me.public_key).unwrap().0, jpeg);
+
+        // Sem prova de ajuda: nível baixo e quase nada desbloqueado
+        // (só nick/foto e o item local publicado).
+        let view = control.profile_view(&me.public_key);
+        assert_eq!(view["nick"], "rafael");
+        assert!(view["avatar_url"].as_str().is_some());
+        assert_eq!(
+            view["achievements_total"].as_u64().unwrap() as usize,
+            catalog.len()
+        );
+        let unlocked_before = view["achievements_unlocked"].as_u64().unwrap();
+        assert!(
+            unlocked_before < 20,
+            "desbloqueadas sem prova: {unlocked_before}"
+        );
+        assert!(
+            view["published_items"].as_array().unwrap().is_empty()
+                || view["stats"]["published_items"].as_u64().unwrap() <= 1
+        );
+
+        // Prova assinada de entrega (recibo de quem recebeu) gera XP e
+        // desbloqueia conquista de entrega; recibo forjado não conta.
+        let chunk_hash = manifest.chunk_hashes[0].clone();
+        let receipt = sign_credit_receipt(
+            CreditReceipt {
+                version: "db-credit-receipt/1".into(),
+                id: String::new(),
+                server_public_key: me.public_key.clone(),
+                server_node_id: me.node_id.clone(),
+                receiver_public_key: other.public_key.clone(),
+                receiver_node_id: other.node_id.clone(),
+                content_hash: manifest.content_hash.clone(),
+                chunk_indexes: vec![0, 1],
+                chunk_hashes: vec![chunk_hash.clone(), chunk_hash.clone()],
+                amount: 2,
+                created_at: now_secs(),
+                signature: String::new(),
+            },
+            &other.secret,
+        )
+        .unwrap();
+        let mut forged = receipt.clone();
+        forged.amount = 999_999;
+        assert!(control.ingest_credit_receipt(forged, &me.secret).is_err());
+        assert!(control.ingest_credit_receipt(receipt, &me.secret).unwrap());
+        let metrics = control.profile_metrics_for(&me.public_key);
+        assert_eq!(metrics.get("chunks_served"), 2);
+        assert!(metrics.get("xp") > 0);
+        let view = control.profile_view(&me.public_key);
+        assert!(view["achievements_unlocked"].as_u64().unwrap() > unlocked_before);
+        let entrega = view["achievements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == "entrega-1")
+            .unwrap()
+            .clone();
+        assert_eq!(entrega["unlocked"], true);
+        assert!(entrega["owners_percent"].as_f64().unwrap() > 0.0);
+
+        // Perfil sincroniza pra outro nó pelo pacote (nick + foto).
+        let control_b = chat_test_control(&root, "other", &other, &manifest);
+        let bundle = control.sync_bundle(&std::collections::HashSet::new(), &me.secret);
+        assert_eq!(bundle.profiles.len(), 1);
+        let report = control_b
+            .sync_merge_bundle(bundle, "127.0.0.1:7001", &other.secret, false)
+            .unwrap();
+        assert_eq!(report.profiles, 1);
+        let view_b = control_b.profile_view(&me.public_key);
+        assert_eq!(view_b["nick"], "rafael");
+        assert_eq!(control_b.avatar_bytes_for(&me.public_key).unwrap().0, jpeg);
+        assert_eq!(view_b["stats"]["chunks_served"], 2);
+        // Perfil adulterado não entra no outro nó.
+        let mut forged_profile = record.clone();
+        forged_profile.nick = "impostor".into();
+        forged_profile.revision = 99;
+        assert!(control_b
+            .import_profile(forged_profile, Some(jpeg.clone()))
+            .is_err());
+        assert_eq!(control_b.profile_view(&me.public_key)["nick"], "rafael");
+        // Perfil público não expõe endereço/IP.
+        let serialized = serde_json::to_string(&view_b).unwrap();
+        assert!(!serialized.contains("127.0.0.1"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
     fn pro_test_attestation(
         helper: &NodeIdentity,
         beneficiary: &NodeIdentity,

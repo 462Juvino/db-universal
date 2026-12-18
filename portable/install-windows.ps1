@@ -1,8 +1,8 @@
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $PSScriptRoot
-$Launcher = Join-Path $PSScriptRoot 'Iniciar-DB-Universal.bat'
+$Launcher = Join-Path $Root 'DB Universal.exe'
 if (!(Test-Path $Launcher)) {
-  Write-Host 'Nao encontrei o iniciador. Extraia o ZIP inteiro e tente de novo.' -ForegroundColor Yellow
+  Write-Host 'Nao encontrei o DB Universal.exe. Extraia o ZIP inteiro e tente de novo.' -ForegroundColor Yellow
   Read-Host 'Aperte Enter para sair'
   exit 1
 }
@@ -11,6 +11,7 @@ foreach ($Folder in @([Environment]::GetFolderPath('Desktop'), [Environment]::Ge
   if ($Folder -and (Test-Path $Folder)) {
     $Shortcut = $Shell.CreateShortcut((Join-Path $Folder 'DB Universal.lnk'))
     $Shortcut.TargetPath = $Launcher
+    $Shortcut.IconLocation = $Launcher
     $Shortcut.WorkingDirectory = $Root
     $Shortcut.Description = 'DB Universal - seus arquivos guardados'
     $Shortcut.Save()

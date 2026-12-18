@@ -4,99 +4,611 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' blob: data: http://127.0.0.1:* http://localhost:*; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self' http://127.0.0.1:* http://localhost:*; object-src 'none'; base-uri 'none'">
-<title>DB Universal — sua biblioteca</title>
+<title>DB Universal</title>
 <style>
-:root{--bg:#0b0f17;--panel:#141b29;--panel2:#1a2438;--line:#26334d;--text:#f2f6ff;--muted:#9fb0c9;--accent:#35d0a5;--accent2:#4f8cff;--warn:#ffc46b;--bad:#ff8296;--radius:18px}
-*{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;background:radial-gradient(900px 480px at 85% -10%,#1d3a63 0,transparent 60%),radial-gradient(700px 420px at -10% 10%,#123b35 0,transparent 55%),var(--bg);color:var(--text);font:16px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
-button,input,select{font:inherit}button{cursor:pointer;border:0;border-radius:12px;padding:11px 18px;font-weight:700;background:var(--panel2);color:var(--text);border:1px solid var(--line)}button:hover{border-color:var(--accent)}button:disabled{opacity:.55;cursor:wait}
-.primary{background:linear-gradient(135deg,var(--accent),#25a9c9);color:#04140f;border:0}.danger{background:#3a1d28;color:#ffb3c0}.ghost{background:transparent}
-header{position:sticky;top:0;z-index:20;backdrop-filter:blur(14px);background:#0b0f17d9;border-bottom:1px solid #ffffff14}
-.bar{max-width:1240px;margin:auto;padding:14px 20px;display:flex;align-items:center;gap:18px;flex-wrap:wrap}
-.logo{display:flex;align-items:center;gap:12px;font-weight:900;font-size:21px;letter-spacing:-.02em}.logo-mark{width:42px;height:42px;border-radius:13px;display:grid;place-items:center;background:linear-gradient(135deg,var(--accent),var(--accent2));color:#04140f;font-size:17px}
-nav{display:flex;gap:6px;flex-wrap:wrap}nav a{color:var(--muted);text-decoration:none;font-weight:700;padding:9px 13px;border-radius:11px}nav a:hover{color:var(--text);background:var(--panel2)}
-.spacer{flex:1}.status-pill{display:inline-flex;align-items:center;gap:8px;padding:8px 13px;border-radius:999px;background:var(--panel);border:1px solid var(--line);font-size:14px;font-weight:700}.dot{width:10px;height:10px;border-radius:50%;background:var(--warn)}.dot.on{background:var(--accent)}.dot.off{background:var(--bad)}
-main{max-width:1240px;margin:auto;padding:24px 20px 70px}
-.pc{background:linear-gradient(135deg,#16233c,#121a2b);border:1px solid var(--line);border-radius:var(--radius);padding:18px;margin-bottom:22px}
-.pc-head{display:flex;align-items:center;gap:14px;flex-wrap:wrap}.pc-head h2{margin:0;font-size:19px}.pc-head p{margin:0;color:var(--muted);font-size:14px}
-.meters{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin-top:16px}.meter{background:#0d1422;border:1px solid #ffffff12;border-radius:14px;padding:14px}.meter small{color:var(--muted);font-weight:700;text-transform:uppercase;letter-spacing:.06em;font-size:11px}.meter strong{display:block;font-size:23px;margin:3px 0}.meter span{color:var(--muted);font-size:13px}
-.track{height:9px;background:#ffffff18;border-radius:99px;overflow:hidden;margin-top:9px}.fill{height:100%;width:0;background:linear-gradient(90deg,var(--accent),var(--accent2));border-radius:99px;transition:width .5s}
-.limit{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-top:16px;background:#0d1422;border:1px solid #ffffff12;border-radius:14px;padding:13px 15px}.limit label{font-weight:700}.limit input[type=range]{flex:1;min-width:170px;accent-color:var(--accent)}.limit output{font-weight:900;color:var(--accent);min-width:74px}
-.hero{padding:34px 6px 8px}.hero h1{font-size:clamp(34px,6vw,58px);line-height:1.03;letter-spacing:-.045em;margin:0 0 12px;max-width:760px}.hero h1 em{font-style:normal;color:var(--accent)}.hero p{color:var(--muted);font-size:18px;max-width:680px;margin:0}
-.notice{display:none;margin:18px 0;padding:15px 17px;border-radius:14px;border:1px solid var(--line);background:var(--panel);color:var(--muted)}.notice.show{display:block}.notice.bad{border-color:#ff829655;color:#ffc2cc}.notice.ok{border-color:#35d0a555;color:#b9f4e2}
-.section-head{display:flex;align-items:end;justify-content:space-between;gap:16px;flex-wrap:wrap;margin:34px 0 16px}.section-head h2{font-size:29px;letter-spacing:-.03em;margin:0}.section-head p{color:var(--muted);margin:4px 0 0}
-.search{display:flex;gap:10px;flex-wrap:wrap}.search input,.search select{background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:12px;padding:12px 14px}.search input{min-width:min(340px,80vw)}
-.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(255px,1fr));gap:18px}
-.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);overflow:hidden;display:flex;flex-direction:column;transition:transform .18s,border-color .18s}.card:hover{transform:translateY(-3px);border-color:#3b587f}
-.cover{height:150px;position:relative;display:flex;align-items:flex-end;padding:16px;overflow:hidden}.cover:before{content:"";position:absolute;width:220px;height:220px;border-radius:50%;background:#ffffff22;right:-70px;top:-90px}.cover:after{content:"";position:absolute;width:130px;height:130px;border-radius:50%;background:#00000022;left:-45px;bottom:-75px}
+:root{
+ --bg:#101318;--bg2:#151a21;--panel:#1a2029;--panel2:#212936;--panel3:#28313f;
+ --line:#2b3442;--line2:#39445a;--text:#e8ecf1;--muted:#98a4b5;--faint:#6b7789;
+ --accent:#2f9e7e;--accent-hi:#37b891;--accent-ink:#06231a;--link:#7db3e8;
+ --warn:#d9a441;--bad:#d96a6a;--gold:#c9a227;
+ --radius:8px;--topbar:52px;--statusbar:30px;--sidebar:216px;
+}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--text);
+ font:14px/1.5 "Segoe UI",system-ui,-apple-system,Roboto,"Helvetica Neue",Arial,sans-serif;
+ overflow:hidden}
+button,input,select,textarea{font:inherit;color:inherit}
+button{cursor:pointer;background:var(--panel2);border:1px solid var(--line);border-radius:6px;
+ padding:7px 14px;font-weight:600;font-size:13px;color:var(--text)}
+button:hover{background:var(--panel3);border-color:var(--line2)}
+button:disabled{opacity:.5;cursor:default}
+button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+button.primary:hover{background:var(--accent-hi)}
+button.danger{background:#3a2328;border-color:#5a3238;color:#f0b7bd}
+button.ghost{background:transparent;border-color:transparent;color:var(--muted)}
+button.ghost:hover{background:var(--panel2);color:var(--text)}
+input,select,textarea{background:#0d1015;border:1px solid var(--line);border-radius:6px;
+ padding:8px 11px;font-size:13px}
+input:focus,select:focus,textarea:focus{outline:none;border-color:var(--accent)}
+::placeholder{color:var(--faint)}
+a{color:var(--link)}
+h1,h2,h3,h4{font-weight:650;letter-spacing:-.01em}
+.meta{color:var(--muted);font-size:12.5px}
+.spacer{flex:1}
+
+/* ---------- estrutura do programa ---------- */
+.app{display:grid;height:100vh;height:100dvh;
+ grid-template-rows:var(--topbar) 1fr var(--statusbar);
+ grid-template-columns:var(--sidebar) 1fr;
+ grid-template-areas:"top top" "side main" "status status"}
+.topbar{grid-area:top;display:flex;align-items:center;gap:16px;padding:0 14px;
+ background:var(--bg2);border-bottom:1px solid var(--line);z-index:30}
+.logo{display:flex;align-items:center;gap:9px;font-weight:700;font-size:15px;white-space:nowrap}
+.logo-mark{width:28px;height:28px;border-radius:6px;background:var(--accent);color:#fff;
+ display:grid;place-items:center;font-size:12px;font-weight:800;letter-spacing:.02em}
+.top-search{flex:0 1 460px;display:flex;align-items:center;gap:8px;background:#0d1015;
+ border:1px solid var(--line);border-radius:6px;padding:0 10px}
+.top-search:focus-within{border-color:var(--accent)}
+.top-search svg{flex:none;color:var(--faint)}
+.top-search input{flex:1;background:none;border:0;padding:8px 0;min-width:0}
+.top-search input:focus{outline:none}
+.top-search kbd{font:11px/1 ui-monospace,monospace;color:var(--faint);border:1px solid var(--line);
+ border-bottom-width:2px;border-radius:4px;padding:2px 5px}
+.top-user{display:flex;align-items:center;gap:12px;margin-left:auto;white-space:nowrap}
+.top-credits{color:var(--muted);font-size:13px}
+.top-credits b{color:var(--text)}
+.avatar{width:30px;height:30px;border-radius:50%;background:#2c4a63;color:#cfe3f5;
+ display:grid;place-items:center;font-weight:700;font-size:13px;flex:none}
+.top-nick{font-weight:600;font-size:13px;display:flex;align-items:center;gap:7px}
+.status-pill{display:inline-flex;align-items:center;gap:7px;color:var(--muted);font-size:12.5px}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--warn);flex:none}
+.dot.on{background:var(--accent-hi)}.dot.off{background:var(--bad)}
+
+.sidebar{grid-area:side;background:var(--bg2);border-right:1px solid var(--line);
+ padding:12px 8px;overflow-y:auto;display:flex;flex-direction:column;gap:2px}
+.side-label{font-size:11px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;
+ color:var(--faint);padding:14px 10px 5px}
+.side-label:first-child{padding-top:2px}
+.nav-item{display:flex;align-items:center;gap:10px;width:100%;text-align:left;
+ background:none;border:0;border-radius:6px;padding:8px 10px;font-size:13.5px;
+ font-weight:550;color:var(--muted)}
+.nav-item svg{flex:none;opacity:.85}
+.nav-item:hover{background:var(--panel2);color:var(--text)}
+.nav-item.active{background:var(--panel3);color:var(--text)}
+.nav-item.active svg{color:var(--accent-hi);opacity:1}
+.side-foot{margin-top:auto;padding:12px 10px 4px;color:var(--faint);font-size:12px;
+ border-top:1px solid var(--line)}
+
+.content{grid-area:main;overflow:hidden;position:relative;background:var(--bg)}
+.screen{display:none;height:100%;overflow-y:auto;overscroll-behavior:contain}
+.screen.active{display:block}
+.screen-inner{max-width:1180px;margin:0 auto;padding:22px 28px 48px}
+.screen-head{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;
+ flex-wrap:wrap;margin-bottom:18px}
+.screen-head h2{font-size:22px;margin:0}
+.screen-head p{color:var(--muted);margin:3px 0 0;font-size:13px}
+.toolbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+
+.statusbar{grid-area:status;display:flex;align-items:center;gap:18px;padding:0 14px;
+ background:var(--bg2);border-top:1px solid var(--line);font-size:12px;color:var(--muted);
+ white-space:nowrap;overflow:hidden}
+.statusbar .sb{display:inline-flex;align-items:center;gap:6px}
+.statusbar button{padding:2px 10px;font-size:12px}
+
+.notice{display:none;margin:0 0 16px;padding:11px 14px;border-radius:6px;
+ border:1px solid var(--line);background:var(--panel);color:var(--muted);font-size:13px}
+.notice.show{display:block}
+.notice.bad{border-color:#5a3238;color:#f0c4c9}
+.notice.ok{border-color:#24584a;color:#bfe6d8}
+.chat-notice{background:#241f12;border:1px solid #4d3f1c;border-radius:6px;
+ padding:11px 14px;margin-bottom:16px;font-size:13px}
+
+/* ---------- loja ---------- */
+.featured{position:relative;border-radius:10px;overflow:hidden;border:1px solid var(--line);
+ background:var(--panel);margin-bottom:26px;cursor:pointer;min-height:300px;display:flex}
+.featured img.bg{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+.featured .shade{position:absolute;inset:0;
+ background:linear-gradient(90deg,rgba(10,13,18,.92) 0%,rgba(10,13,18,.72) 46%,rgba(10,13,18,.08) 78%)}
+.featured-body{position:relative;padding:30px;max-width:560px;display:flex;
+ flex-direction:column;justify-content:flex-end;gap:8px}
+.featured-tag{font-size:11px;font-weight:700;letter-spacing:.09em;text-transform:uppercase;
+ color:var(--accent-hi)}
+.featured h3{font-size:32px;line-height:1.12;margin:0}
+.featured .desc{color:#c3ccd9;font-size:14px;display:-webkit-box;-webkit-line-clamp:3;
+ -webkit-box-orient:vertical;overflow:hidden}
+.featured-actions{display:flex;gap:8px;margin-top:8px;flex-wrap:wrap}
+.featured-actions button{padding:9px 20px;font-size:14px}
+
+.row-block{margin-bottom:26px}
+.row-head{display:flex;align-items:baseline;gap:12px;margin-bottom:10px}
+.row-head h3{font-size:16px;margin:0}
+.row-head span{color:var(--faint);font-size:12.5px}
+.row-scroll{display:grid;grid-auto-flow:column;grid-auto-columns:264px;gap:14px;
+ overflow-x:auto;padding-bottom:8px;scrollbar-width:thin}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(248px,1fr));gap:16px}
+
+.card{background:var(--panel);border:1px solid var(--line);border-radius:8px;overflow:hidden;
+ display:flex;flex-direction:column;cursor:pointer;transition:border-color .15s}
+.card:hover{border-color:var(--line2)}
+.cover{position:relative;aspect-ratio:16/9;background:#232b38;overflow:hidden;flex:none}
 .cover img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
-.cover .kind{position:relative;z-index:1;background:#00000055;backdrop-filter:blur(5px);padding:6px 10px;border-radius:999px;font-size:12px;font-weight:900;letter-spacing:.05em;text-transform:uppercase}.cover .big{position:absolute;right:18px;bottom:8px;font-size:64px;z-index:1;filter:drop-shadow(0 10px 18px #0008)}
-.card-body{padding:17px;display:flex;flex-direction:column;gap:9px;flex:1}.card h3{margin:0;font-size:19px;line-height:1.25;overflow-wrap:anywhere}.meta{color:var(--muted);font-size:14px}.ready{color:var(--accent);font-weight:800}.missing{color:var(--warn);font-weight:800}.card .grow{flex:1}.card button{width:100%;padding:13px}
-.desc{color:var(--muted);font-size:14px;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
-.cover-panel{display:grid;grid-template-columns:220px 1fr;gap:18px;text-align:left;margin-top:18px;background:#0d1422;border:1px solid var(--line);border-radius:16px;padding:16px}
-.cover-preview{height:130px;border-radius:12px;background:linear-gradient(135deg,#173756,#2563eb);display:grid;place-items:center;color:var(--muted);overflow:hidden;font-weight:700;text-align:center;padding:10px}
+.cover .ph{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;
+ justify-content:center;gap:8px;color:#8fa0b8;padding:14px;text-align:center}
+.cover .ph svg{opacity:.75}
+.cover .ph .ph-title{font-weight:650;font-size:15px;color:#c9d4e4;line-height:1.25;
+ display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.cover .kind{position:absolute;left:8px;bottom:8px;background:rgba(8,11,16,.78);color:#d5dde8;
+ padding:2px 8px;border-radius:4px;font-size:11px;font-weight:650;letter-spacing:.04em;
+ text-transform:uppercase}
+.cover .net{position:absolute;right:8px;top:8px;background:rgba(8,11,16,.78);color:#a9c8e8;
+ padding:2px 8px;border-radius:4px;font-size:11px;font-weight:650}
+.card-body{padding:12px 14px 14px;display:flex;flex-direction:column;gap:6px;flex:1}
+.card h3{margin:0;font-size:15px;line-height:1.3;overflow-wrap:anywhere}
+.card .desc{color:var(--muted);font-size:12.5px;display:-webkit-box;-webkit-line-clamp:2;
+ -webkit-box-orient:vertical;overflow:hidden}
+.card .grow{flex:1}
+.card-actions{display:flex;gap:8px;margin-top:6px}
+.card-actions button{flex:1}
+.ready{color:var(--accent-hi);font-weight:650;font-size:12.5px}
+.missing{color:var(--warn);font-weight:650;font-size:12.5px}
+.stars{color:var(--gold);font-size:13px;letter-spacing:1px}
+.stars .off{color:#3d4759}
+.rate{display:flex;align-items:center;gap:1px}
+.rate span{color:var(--muted);font-size:12px;margin-right:5px}
+.rate button{padding:1px 3px;background:none;border:0;font-size:16px;color:#3d4759;line-height:1}
+.rate button.on{color:var(--gold)}
+.rate button:hover{color:#e3c04a;background:none}
+.pro-badge{background:#3a2f10;color:#e8c95c;border:1px solid #5c4a16;border-radius:4px;
+ padding:0 6px;font-size:11px;font-weight:700;white-space:nowrap}
+.progress{display:none}.progress.show{display:block}
+.progress small{color:var(--muted);font-size:12px}
+.track{height:6px;background:#0d1015;border-radius:99px;overflow:hidden;margin-top:5px}
+.fill{height:100%;width:0;background:var(--accent);border-radius:99px;transition:width .4s}
+
+.empty{grid-column:1/-1;text-align:center;padding:48px 22px;border:1px dashed var(--line);
+ border-radius:8px;color:var(--muted);background:var(--bg2)}
+.empty strong{display:block;color:var(--text);font-size:16px;margin-bottom:5px}
+.skel{border-radius:8px;border:1px solid var(--line);background:var(--panel);overflow:hidden}
+.skel .cover{background:#1e2531}
+.skel .lines{padding:14px;display:grid;gap:9px}
+.skel i{display:block;height:11px;border-radius:3px;background:#242d3c;
+ animation:pulse 1.3s ease-in-out infinite}
+@keyframes pulse{50%{opacity:.45}}
+
+/* ---------- detalhe do item ---------- */
+.back-link{background:none;border:0;color:var(--muted);padding:0 0 14px;font-size:13px}
+.back-link:hover{background:none;color:var(--text)}
+.detail-hero{position:relative;border-radius:10px;overflow:hidden;border:1px solid var(--line);
+ min-height:280px;display:flex;background:var(--panel);margin-bottom:20px}
+.detail-hero img.bg{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+.detail-hero .shade{position:absolute;inset:0;
+ background:linear-gradient(0deg,rgba(10,13,18,.94) 4%,rgba(10,13,18,.35) 55%,rgba(10,13,18,.05))}
+.detail-hero-body{position:relative;align-self:flex-end;padding:24px 28px;width:100%}
+.detail-hero h2{font-size:30px;margin:0 0 6px}
+.detail-cols{display:grid;grid-template-columns:1fr 300px;gap:22px;align-items:start}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:18px}
+.panel h3{margin:0 0 10px;font-size:15px}
+.panel p{color:var(--muted);font-size:13.5px}
+.kv{display:grid;grid-template-columns:auto 1fr;gap:7px 16px;font-size:13px}
+.kv dt{color:var(--faint)}.kv dd{margin:0;text-align:right;overflow-wrap:anywhere}
+.detail-actions{display:grid;gap:8px;margin-bottom:16px}
+.detail-actions button{padding:11px;font-size:14px}
+
+/* ---------- biblioteca ---------- */
+.lib-layout{display:grid;grid-template-columns:300px 1fr;gap:0;border:1px solid var(--line);
+ border-radius:8px;overflow:hidden;background:var(--bg2);min-height:420px}
+.lib-list{border-right:1px solid var(--line);overflow-y:auto;max-height:calc(100dvh - 230px)}
+.lib-item{display:flex;gap:11px;align-items:center;width:100%;text-align:left;background:none;
+ border:0;border-bottom:1px solid #1e2531;border-radius:0;padding:10px 12px}
+.lib-item:hover{background:var(--panel)}
+.lib-item.active{background:var(--panel3)}
+.lib-thumb{width:64px;height:36px;border-radius:4px;background:#232b38;flex:none;
+ overflow:hidden;position:relative;display:grid;place-items:center;color:#8fa0b8}
+.lib-thumb img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+.lib-item .t{font-weight:600;font-size:13.5px;line-height:1.3;overflow-wrap:anywhere}
+.lib-item .s{color:var(--faint);font-size:12px}
+.lib-detail{padding:22px 26px;overflow-y:auto;max-height:calc(100dvh - 230px)}
+.lib-detail h3{font-size:21px;margin:0 0 6px}
+.lib-cover{border-radius:8px;overflow:hidden;border:1px solid var(--line);margin-bottom:18px;
+ aspect-ratio:21/9;background:#232b38;position:relative}
+.lib-cover img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+.lib-cover .ph{position:absolute;inset:0;display:grid;place-items:center;color:#8fa0b8}
+
+/* ---------- telas de ajustes / painéis ---------- */
+.settings{max-width:820px;display:grid;gap:16px}
+.admin-box,.settings .card{cursor:default}
+.admin-box{background:var(--panel);border:1px solid var(--line);border-radius:8px;
+ padding:18px 20px;margin-bottom:16px}
+.admin-box h3{margin:0 0 8px;font-size:15px}
+.admin-box p{color:var(--muted);font-size:13.5px}
+.adm-list{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0}
+.adm-chip{background:#0d1015;border:1px solid var(--line);border-radius:99px;
+ padding:5px 12px;font-weight:600;font-size:13px}
+.adm-chip small{color:var(--faint);font-weight:400}
+.proposal{border:1px solid var(--line);border-radius:8px;padding:15px 17px;margin:12px 0;
+ background:var(--bg2)}
+.proposal h4{margin:0 0 5px;font-size:15px}
+.proposal p{margin:4px 0}
+.score{display:flex;gap:7px;flex-wrap:wrap;margin:10px 0}
+.score span{border-radius:99px;padding:3px 11px;background:var(--panel3);font-weight:650;font-size:12.5px}
+.score .yes{background:#173d31;color:#9fe0c8}
+.score .no{background:#40242a;color:#f0b7bd}
+.admin-form{display:grid;gap:11px}
+.admin-form label{font-weight:600;font-size:13px;display:grid;gap:5px}
+.admin-form input,.admin-form select,.admin-form textarea{width:100%}
+.history p{margin:7px 0;color:var(--muted);font-size:13.5px}
+.history b{color:var(--text)}
+.limit{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-top:14px;
+ background:var(--bg2);border:1px solid var(--line);border-radius:8px;padding:12px 14px}
+.limit label{font-weight:600;font-size:13px}
+.limit input[type=range]{flex:1;min-width:150px;accent-color:var(--accent);padding:0;border:0;background:none}
+.limit output{font-weight:700;color:var(--accent-hi);min-width:64px}
+.meters{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px}
+.meter{background:var(--bg2);border:1px solid var(--line);border-radius:8px;padding:14px}
+.meter small{color:var(--faint);font-weight:700;text-transform:uppercase;
+ letter-spacing:.06em;font-size:11px}
+.meter strong{display:block;font-size:21px;margin:3px 0;font-weight:650}
+.meter span{color:var(--muted);font-size:12.5px}
+.pc-head{display:flex;align-items:center;gap:14px;flex-wrap:wrap;margin-bottom:16px}
+.pc-head h2{margin:0;font-size:20px}
+.pc-head p{margin:2px 0 0;color:var(--muted);font-size:13px}
+details{margin-top:16px;background:var(--panel);border:1px solid var(--line);border-radius:8px}
+summary{cursor:pointer;padding:14px 18px;font-weight:650;font-size:14px}
+details .inside{padding:0 18px 18px;color:var(--muted);font-size:13.5px}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0d1015;border:1px solid var(--line);
+ border-radius:6px;padding:13px;font-size:12px;max-height:320px;overflow:auto}
+
+/* ---------- adicionar ---------- */
+.drop{border:1.5px dashed var(--line2);border-radius:10px;padding:34px 24px;text-align:center;
+ background:var(--bg2);transition:border-color .15s,background .15s}
+.drop.over{border-color:var(--accent);background:#14211d}
+.drop .drop-icon{color:var(--faint);display:grid;place-items:center;margin-bottom:6px}
+.drop h3{font-size:18px;margin:6px 0}
+.drop p{color:var(--muted);max-width:600px;margin:0 auto 16px;font-size:13.5px}
+.cover-panel{display:grid;grid-template-columns:240px 1fr;gap:18px;text-align:left;
+ margin-top:22px;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:16px}
+.cover-preview{aspect-ratio:16/9;border-radius:6px;background:#232b38;display:grid;
+ place-items:center;color:var(--muted);overflow:hidden;font-weight:600;text-align:center;
+ padding:10px;font-size:13px}
 .cover-preview img{width:100%;height:100%;object-fit:cover}
-.cover-panel textarea{width:100%;background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:12px;padding:11px 14px;font:inherit;margin-top:10px}
-@media(max-width:640px){.cover-panel{grid-template-columns:1fr}}
-.stars{color:#ffc46b;font-size:17px;letter-spacing:2px}.stars .off{color:#47597a}
-.rate{display:flex;align-items:center;gap:2px}.rate span{color:var(--muted);font-size:13px;margin-right:6px}
-.rate button{width:auto;padding:2px 4px;background:none;border:0;font-size:21px;color:#47597a;line-height:1}
-.rate button.on{color:#ffc46b}.rate button:hover{color:#ffd98a;border:0}
-.progress{display:none}.progress.show{display:block}.progress .track{height:11px}.progress small{color:var(--muted)}
-.empty{grid-column:1/-1;text-align:center;padding:52px 22px;border:1.5px dashed var(--line);border-radius:var(--radius);color:var(--muted)}.empty strong{display:block;color:var(--text);font-size:21px;margin-bottom:6px}
-.drop{border:2px dashed #3b587f;border-radius:22px;padding:38px 22px;text-align:center;background:#101827;transition:.18s}.drop.over{border-color:var(--accent);background:#122a2c}.drop .icon{font-size:48px}.drop h3{font-size:24px;margin:8px 0}.drop p{color:var(--muted);max-width:620px;margin:0 auto 18px}
-.steps{display:grid;grid-template-columns:repeat(3,1fr);gap:14px;margin-top:16px}.step{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:17px}.step b{color:var(--accent)}.step p{color:var(--muted);margin:5px 0 0}
-details{margin-top:42px;background:var(--panel);border:1px solid var(--line);border-radius:var(--radius)}summary{cursor:pointer;padding:18px;font-weight:900}details .inside{padding:0 18px 18px;color:var(--muted)}details input{background:#0d1422;color:var(--text);border:1px solid var(--line);border-radius:10px;padding:10px 12px;min-width:min(320px,80vw)}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0d1422;border:1px solid #ffffff12;border-radius:12px;padding:14px;font-size:13px;max-height:340px;overflow:auto}
-.modal{position:fixed;inset:0;z-index:50;display:none;place-items:center;background:#04070ccc;padding:18px}.modal.show{display:grid}.dialog{width:min(560px,100%);background:var(--panel);border:1px solid var(--line);border-radius:24px;padding:30px;box-shadow:0 30px 90px #000a}.dialog .icon{font-size:52px}.dialog h2{font-size:30px;letter-spacing:-.03em;margin:10px 0}.dialog p{color:var(--muted);font-size:17px}.dots{display:flex;gap:7px;margin:22px 0}.dots i{width:28px;height:6px;border-radius:99px;background:#ffffff22}.dots i.on{background:var(--accent)}.dialog-actions{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap}
-.donate-box{display:grid;grid-template-columns:1fr auto;gap:20px;align-items:center;background:linear-gradient(135deg,#2a2110,#17130a);border:1px solid #ffc46b55;border-radius:var(--radius);padding:22px}
-.donate-box h3{margin:0 0 8px;font-size:23px}.donate-box p{color:var(--muted);margin:0 0 14px}
-.pix-key{font-family:ui-monospace,monospace;background:#0d1422;border:1px solid var(--line);border-radius:10px;padding:11px 13px;overflow-wrap:anywhere;margin-bottom:12px}
-.qr{background:#fff;border-radius:16px;padding:10px;width:218px;height:218px}.qr svg{width:100%;height:100%;display:block}
-.donate-actions{display:flex;gap:9px;flex-wrap:wrap}.donate-form{display:flex;gap:9px;flex-wrap:wrap;margin-top:14px}
-.donate-form input{background:#0d1422;color:var(--text);border:1px solid var(--line);border-radius:12px;padding:11px 14px;min-width:min(260px,80vw)}
-.supporters{color:var(--muted);margin-top:14px}.supporters b{color:var(--warn)}
-#donateModal .dialog{width:min(620px,100%)}#donateQrWrap{display:none;text-align:center;margin:16px 0}
-#donateQrWrap.show{display:block}#donateQrWrap .qr{margin:auto}
-@media(max-width:700px){.donate-box{grid-template-columns:1fr}.donate-box .qr{margin:auto}}
-.admin-box{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:22px;margin-bottom:16px}
-.admin-box h3{margin:0 0 8px}.admin-box p{color:var(--muted)}
-.adm-list{display:flex;gap:9px;flex-wrap:wrap;margin:12px 0}.adm-chip{background:#0d1422;border:1px solid var(--line);border-radius:99px;padding:8px 13px;font-weight:700}.adm-chip small{color:var(--muted);font-weight:400}
-.proposal{border:1px solid var(--line);border-radius:14px;padding:16px;margin:12px 0;background:#0d1422}.proposal h4{margin:0 0 6px;font-size:18px}.proposal p{margin:4px 0}
-.score{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0}.score span{border-radius:99px;padding:5px 11px;background:#ffffff14;font-weight:800}.score .yes{background:#14532d}.score .no{background:#7f1d1d}
-.admin-form{display:grid;gap:10px}.admin-form label{font-weight:800}.admin-form input,.admin-form select,.admin-form textarea{width:100%;background:#0d1422;color:var(--text);border:1px solid var(--line);border-radius:12px;padding:11px 14px;font:inherit}
-.history p{margin:7px 0;color:var(--muted)}.history b{color:var(--text)}
-.chat-notice{background:linear-gradient(135deg,#2a2110,#17130a);border:1px solid #ffc46b55;border-radius:14px;padding:13px 15px;margin-bottom:14px}
-.chat-tabs{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:8px}
-.chat-messages{max-height:460px;overflow-y:auto;display:grid;gap:10px;padding:6px 2px}
-.chat-msg{background:#0d1422;border:1px solid #ffffff12;border-radius:14px;padding:11px 14px;max-width:88%}
-.chat-msg.mine{justify-self:end;background:#123b35;border-color:#35d0a555}
-.chat-msg.removed{opacity:.65;font-style:italic}
-.chat-head{font-size:13px;color:var(--muted);display:flex;gap:6px;flex-wrap:wrap;align-items:center}
-.chat-head b{color:var(--text);font-size:14px}
-.chat-adm-badge{background:linear-gradient(135deg,var(--accent),var(--accent2));color:#04140f;border-radius:99px;padding:1px 8px;font-size:11px;font-weight:900}
-.pro-badge{background:linear-gradient(135deg,#f59e0b,#facc15);color:#231a02;border-radius:99px;padding:1px 8px;font-size:11px;font-weight:900;white-space:nowrap}
-.chat-text{white-space:pre-wrap;overflow-wrap:anywhere;margin-top:3px}
-.chat-mod{display:inline-flex;gap:5px;flex-wrap:wrap}
-.chat-mod button{padding:3px 9px;font-size:12px;border-radius:99px}
-.chat-form{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px}
-.chat-form input{background:#0d1422;color:var(--text);border:1px solid var(--line);border-radius:12px;padding:11px 14px;font:inherit}
-#chatNick{width:150px}#chatText{flex:1;min-width:220px}
-.toast{position:fixed;left:50%;bottom:24px;transform:translate(-50%,90px);z-index:60;background:#eafff7;color:#06231a;font-weight:800;padding:14px 19px;border-radius:14px;box-shadow:0 18px 50px #0009;transition:transform .25s;max-width:92vw;text-align:center}.toast.show{transform:translate(-50%,0)}
-footer{text-align:center;color:var(--muted);padding:28px;border-top:1px solid #ffffff10}
-@media(max-width:850px){.meters{grid-template-columns:1fr 1fr}.steps{grid-template-columns:1fr}.hero{padding-top:18px}}
-@media(max-width:520px){.meters{grid-template-columns:1fr}.bar{align-items:flex-start}.status-pill{order:3}.dialog{padding:23px}}
+.cover-panel textarea{width:100%;margin-top:10px}
+.steps{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-top:14px}
+.step{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:15px}
+.step b{color:var(--accent-hi);font-size:13.5px}
+.step p{color:var(--muted);margin:4px 0 0;font-size:13px}
+
+/* ---------- chat ---------- */
+.chat-layout{display:grid;grid-template-columns:230px 1fr;border:1px solid var(--line);
+ border-radius:8px;overflow:hidden;background:var(--bg2);height:calc(100dvh - 240px);min-height:420px}
+.chat-rooms{border-right:1px solid var(--line);padding:10px 8px;display:flex;
+ flex-direction:column;gap:2px;background:var(--bg2)}
+.chat-room{display:flex;align-items:center;gap:9px;width:100%;text-align:left;background:none;
+ border:0;border-radius:6px;padding:9px 11px;font-weight:600;font-size:13.5px;color:var(--muted)}
+.chat-room:hover{background:var(--panel2);color:var(--text)}
+.chat-room.active{background:var(--panel3);color:var(--text)}
+.chat-room small{display:block;font-weight:400;color:var(--faint);font-size:11.5px}
+.chat-main{display:flex;flex-direction:column;min-width:0;background:var(--panel)}
+.chat-top{padding:10px 16px;border-bottom:1px solid var(--line);display:flex;
+ align-items:center;gap:10px;flex-wrap:wrap}
+.chat-messages{flex:1;overflow-y:auto;padding:16px;display:flex;flex-direction:column;gap:4px}
+.chat-msg{padding:7px 10px;border-radius:6px;max-width:760px}
+.chat-msg:hover{background:#1e2531}
+.chat-msg.mine{background:#17302a}
+.chat-msg.mine:hover{background:#1a3830}
+.chat-msg.removed{opacity:.6;font-style:italic}
+.chat-head{font-size:12.5px;color:var(--faint);display:flex;gap:7px;flex-wrap:wrap;align-items:center}
+.chat-head b{color:var(--text);font-size:13.5px}
+.chat-adm-badge{background:#2c4a63;color:#cfe3f5;border-radius:4px;padding:0 6px;
+ font-size:11px;font-weight:700}
+.chat-text{white-space:pre-wrap;overflow-wrap:anywhere;margin-top:1px;font-size:14px}
+.chat-mod{display:inline-flex;gap:5px;flex-wrap:wrap;margin-left:6px}
+.chat-mod button{padding:1px 8px;font-size:11.5px;border-radius:99px}
+.chat-form{display:flex;gap:8px;padding:12px 16px;border-top:1px solid var(--line);flex-wrap:wrap}
+#chatNick{width:140px}#chatText{flex:1;min-width:200px}
+#chatModeration{padding:0 16px 12px}
+#chatModeration:empty{padding:0}
+
+/* ---------- doação ---------- */
+.donate-box{display:grid;grid-template-columns:1fr auto;gap:22px;align-items:center;
+ background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:22px}
+.donate-box h3{margin:0 0 8px;font-size:17px}
+.donate-box p{color:var(--muted);margin:0 0 14px;font-size:13.5px}
+.pix-key{font-family:ui-monospace,SFMono-Regular,monospace;font-size:13px;background:#0d1015;
+ border:1px solid var(--line);border-radius:6px;padding:10px 12px;overflow-wrap:anywhere;margin-bottom:12px}
+.qr{background:#fff;border-radius:8px;padding:9px;width:206px;height:206px}
+.qr svg{width:100%;height:100%;display:block}
+.donate-actions{display:flex;gap:8px;flex-wrap:wrap}
+.donate-form{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px}
+.donate-form input{min-width:min(260px,80vw)}
+.supporters{color:var(--muted);margin-top:14px;font-size:13px}
+.supporters b{color:var(--gold)}
+
+/* ---------- modais / toast ---------- */
+.modal{position:fixed;inset:0;z-index:60;display:none;place-items:center;
+ background:rgba(5,7,10,.72);padding:18px}
+.modal.show{display:grid}
+.dialog{width:min(540px,100%);max-height:92dvh;overflow-y:auto;background:var(--panel);
+ border:1px solid var(--line2);border-radius:10px;padding:26px;box-shadow:0 24px 70px rgba(0,0,0,.55)}
+.dialog .icon{font-size:15px;font-weight:700;color:var(--accent-hi);
+ letter-spacing:.06em;text-transform:uppercase}
+.dialog h2{font-size:21px;margin:8px 0}
+.dialog p{color:var(--muted);font-size:14px}
+.dots{display:flex;gap:6px;margin:20px 0}
+.dots i{width:22px;height:4px;border-radius:99px;background:var(--panel3)}
+.dots i.on{background:var(--accent)}
+.dialog-actions{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap}
+#donateModal .dialog{width:min(600px,100%)}
+#donateQrWrap{display:none;text-align:center;margin:16px 0}
+#donateQrWrap.show{display:block}
+#donateQrWrap .qr{margin:auto}
+.toast{position:fixed;left:50%;bottom:44px;transform:translate(-50%,80px);z-index:70;
+ background:#e9f2ec;color:#123528;font-weight:650;font-size:13.5px;padding:11px 17px;
+ border-radius:8px;box-shadow:0 14px 40px rgba(0,0,0,.5);transition:transform .25s;
+ max-width:92vw;text-align:center}
+.toast.show{transform:translate(-50%,0)}
+[hidden]{display:none!important}
+
+@media(max-width:1020px){
+ .detail-cols{grid-template-columns:1fr}
+ .lib-layout{grid-template-columns:230px 1fr}
+}
+@media(max-width:820px){
+ :root{--sidebar:60px}
+ .nav-item span,.side-label,.side-foot{display:none}
+ .nav-item{justify-content:center;padding:10px 0}
+ .top-nick .nick-name,.top-credits{display:none}
+ .screen-inner{padding:18px 16px 40px}
+ .steps{grid-template-columns:1fr}
+ .cover-panel{grid-template-columns:1fr}
+ .donate-box{grid-template-columns:1fr}
+ .donate-box .qr{margin:auto}
+ .chat-layout{grid-template-columns:64px 1fr}
+ .chat-room span{display:none}
+ .chat-room{justify-content:center}
+ .lib-layout{grid-template-columns:1fr}
+ .lib-list{max-height:220px;border-right:0;border-bottom:1px solid var(--line)}
+ .featured h3{font-size:24px}
+ .featured-body{padding:20px}
+}
+
+
+/* ---------- perfil público e conquistas ---------- */
+.avatar img{width:100%;height:100%;object-fit:cover;border-radius:50%}
+.avatar.lg{width:96px;height:96px;font-size:38px}
+.avatar.md{width:44px;height:44px;font-size:18px}
+.avatar.sm{width:26px;height:26px;font-size:11px}
+.level-badge{background:#17301f;color:#7fd79a;border:1px solid #245233;border-radius:4px;
+ padding:0 6px;font-size:11px;font-weight:700;white-space:nowrap}
+.nick-link{background:none;border:0;padding:0;color:var(--text);font:inherit;font-weight:700;cursor:pointer}
+.nick-link:hover{color:var(--accent-hi);text-decoration:underline;background:none}
+.top-nick{cursor:pointer}
+.profile-head{display:flex;gap:20px;align-items:center;background:var(--panel);
+ border:1px solid var(--line);border-radius:10px;padding:22px;margin-bottom:18px;flex-wrap:wrap}
+.profile-head h2{margin:0 0 4px;font-size:26px}
+.profile-head .meta{font-size:13px}
+.xp-track{height:10px;background:#0d1015;border-radius:99px;overflow:hidden;margin-top:8px;min-width:260px}
+.xp-fill{height:100%;background:var(--accent);border-radius:99px}
+.profile-stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-bottom:18px}
+.profile-stats .meter{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:14px}
+.ach-tools{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}
+.ach-tools input,.ach-tools select{flex:1;min-width:180px}
+.ach-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:12px}
+.ach-card{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:14px;opacity:.62}
+.ach-card.unlocked{opacity:1;border-color:#245233}
+.ach-card h4{margin:0 0 4px;font-size:14px}
+.ach-card p{margin:0 0 8px;color:var(--muted);font-size:12.5px}
+.ach-card .track{margin-top:6px}
+.ach-rarity{font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.05em}
+.ach-rarity.comum{color:#9fb0c3}.ach-rarity.incomum{color:#7fd79a}
+.ach-rarity.raro{color:#6db3f2}.ach-rarity.épico{color:#c792ea}.ach-rarity.lendário{color:#e8c95c}
+.profile-items{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:12px}
+.profile-item{display:flex;gap:12px;align-items:center;background:var(--panel);
+ border:1px solid var(--line);border-radius:8px;padding:10px;text-align:left;width:100%}
+.profile-item img,.profile-item .ph{width:72px;height:44px;object-fit:cover;border-radius:5px;flex:none}
+.profile-item .ph{display:grid;place-items:center;color:#8fa0b8}
+.chat-head .avatar{vertical-align:-7px;margin-right:6px}
 </style>
 </head>
 <body>
-<header><div class="bar">
+<div class="app">
+ <header class="topbar">
   <div class="logo"><span class="logo-mark">DB</span> DB Universal</div>
-  <nav aria-label="Áreas"><a href="#loja">Loja</a><a href="#biblioteca">Minha biblioteca</a><a href="#creditos">Meus créditos</a><a href="#copias">Cópias na rede</a><a href="#pro">⭐ Virar Pro</a><a href="#conta">Minha conta</a><a href="#adicionar">Adicionar arquivo ou pasta</a><a href="#encontro">Servidores de encontro</a><a href="#chat">💬 Chat</a><a href="#administracao">Administração</a><a href="#apoiar">💛 Apoiar o criador</a></nav>
-  <div class="spacer"></div>
-  <span class="status-pill"><span class="dot" id="statusDot"></span><span id="statusText">Procurando o programa…</span></span>
-  <button class="ghost" id="openTutorial" type="button">Como funciona?</button>
-</div></header>
+  <label class="top-search">
+   <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+   <input id="search" type="search" placeholder="Buscar na loja…" aria-label="Buscar arquivo">
+   <kbd>/</kbd>
+  </label>
+  <div class="top-user">
+   <span class="status-pill"><span class="dot" id="statusDot"></span><span id="statusText">Procurando o programa…</span></span>
+   <span class="top-credits" title="Créditos: prioridade no download, não é dinheiro"><b id="topCredits">—</b> créditos</span>
+   <span class="top-nick" id="topNickWrap" title="Abrir meu perfil"><span class="avatar" id="topAvatar">?</span><span class="nick-name" id="topNick">visitante</span><span id="topPro"></span></span>
+   <button class="ghost" id="openTutorial" type="button">Como funciona?</button>
+  </div>
+ </header>
 
-<main>
-  <section class="pc" aria-labelledby="pcTitle">
+ <aside class="sidebar" aria-label="Navegação">
+  <div class="side-label">Loja</div>
+  <button type="button" class="nav-item" data-nav="loja"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16l-1.5 12a1 1 0 0 1-1 .9h-11A1 1 0 0 1 5.5 19L4 7Z"/><path d="M8 10V6a4 4 0 0 1 8 0v4"/></svg><span>Loja</span></button>
+  <button type="button" class="nav-item" data-nav="biblioteca"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 4h4v16H5zM11 4h4v16h-4zM17.5 5l3.8 1-3.6 15-3.8-1z"/></svg><span>Biblioteca</span></button>
+  <button type="button" class="nav-item" data-nav="adicionar"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg><span>Adicionar arquivo ou pasta</span></button>
+  <div class="side-label">Comunidade</div>
+  <button type="button" class="nav-item" data-nav="chat"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a8 8 0 0 1-8 8H4l2-3a8 8 0 1 1 15-5Z"/></svg><span>Chat</span></button>
+  <button type="button" class="nav-item" data-nav="administracao"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 3v5c0 5-3.5 8.5-7 10-3.5-1.5-7-5-7-10V6l7-3Z"/><path d="m9 12 2 2 4-4"/></svg><span>Administração</span></button>
+  <button type="button" class="nav-item" data-nav="encontro"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M19 5l-2 2M7 17l-2 2"/></svg><span>Servidores de encontro</span></button>
+  <div class="side-label">Você</div>
+  <button type="button" class="nav-item" data-nav="creditos"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v10M15 9.5c-.6-1-1.7-1.5-3-1.5-1.7 0-3 .9-3 2.2 0 3 6 1.6 6 4.1 0 1.3-1.3 2.2-3 2.2-1.3 0-2.4-.5-3-1.5"/></svg><span>Créditos e Pro</span></button>
+  <button type="button" class="nav-item" data-nav="perfil"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M4 21c1.5-3.5 4.5-5 8-5s6.5 1.5 8 5"/></svg><span>Meu perfil e conquistas</span></button>
+  <button type="button" class="nav-item" data-nav="apoiar"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20.5S4 15.5 4 9.8A4.6 4.6 0 0 1 12 7a4.6 4.6 0 0 1 8 2.8c0 5.7-8 10.7-8 10.7Z"/></svg><span>Apoiar o criador</span></button>
+  <button type="button" class="nav-item" data-nav="conta"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M4 21c1.5-3.5 4.5-5 8-5s6.5 1.5 8 5"/></svg><span>Minha conta</span></button>
+  <button type="button" class="nav-item" data-nav="meupc"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M9 20h6M12 16v4"/></svg><span>Meu PC</span></button>
+  <div class="side-foot">DB Universal<br>arquivos guardados pela rede</div>
+ </aside>
+
+ <main class="content">
+  <section class="screen active" id="loja" data-screen="loja"><div class="screen-inner">
+   <div class="notice" id="notice" role="status"></div>
+   <div id="officialNotice" class="chat-notice" hidden></div>
+   <div class="screen-head">
+      <div><h2>Loja</h2><p id="catalogSummary">Arquivos disponíveis neste computador e na rede local.</p></div>
+      <div class="toolbar">
+        <select id="sort" aria-label="Ordenar arquivos"><option value="name">Nome</option><option value="size">Maior primeiro</option><option value="ready">Pronto para baixar</option><option value="rating">Melhor avaliados</option><option value="downloads">Mais baixados</option></select>
+        <button id="refresh" type="button">Atualizar</button>
+      </div>
+    </div>
+    <div id="featured"></div><div id="storeRows"></div><div class="row-head" id="allHead"><h3>Todos os itens</h3></div><div class="grid" id="catalog"><div class="skel"><div class="cover"></div><div class="lines"><i style="width:72%"></i><i style="width:48%"></i><i style="width:88%"></i></div></div><div class="skel"><div class="cover"></div><div class="lines"><i style="width:72%"></i><i style="width:48%"></i><i style="width:88%"></i></div></div><div class="skel"><div class="cover"></div><div class="lines"><i style="width:72%"></i><i style="width:48%"></i><i style="width:88%"></i></div></div><div class="skel"><div class="cover"></div><div class="lines"><i style="width:72%"></i><i style="width:48%"></i><i style="width:88%"></i></div></div></div>
+  </div></section>
+
+  <section class="screen" data-screen="detalhe"><div class="screen-inner">
+   <button type="button" class="back-link" id="detailBack">← Voltar para a loja</button>
+   <div id="detailArea"></div>
+  </div></section>
+
+  <section class="screen" id="biblioteca" data-screen="biblioteca"><div class="screen-inner"><div class="screen-head"><div><h2>Minha biblioteca</h2><p>Arquivos guardados neste computador e downloads desta tela.</p></div></div>
+    <div id="library"></div></div></section>
+  <section class="screen" id="adicionar" data-screen="adicionar"><div class="screen-inner"><div class="screen-head"><div><h2>Adicionar um arquivo ou pasta</h2><p>Arraste para cá ou escolha no computador. Pasta entra inteira, com subpastas e arquivos nos lugares. A gente cuida do resto.</p></div></div>
+    <div class="drop" id="dropZone">
+      <div class="drop-icon" aria-hidden="true"><svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M12 16V4m0 0 4 4m-4-4L8 8"/><path d="M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/></svg></div>
+      <h3>Solte o arquivo ou a pasta aqui</h3>
+      <p>Ele é dividido em pedaços, conferido e guardado para poder ser baixado de novo. Sem limite de tamanho: pode ser um filme, um jogo ou um arquivo de 1 TB — o único limite é o espaço livre no seu disco. Se não couber, a gente avisa antes de começar.</p>
+      <input id="fileInput" type="file" hidden>
+      <input id="folderInput" type="file" webkitdirectory hidden>
+      <button class="primary" id="chooseFile" type="button">Escolher arquivo</button>
+      <button id="chooseFolder" type="button">Escolher pasta</button>
+      <div class="cover-panel">
+        <div class="cover-preview" id="coverPreview">Sem capa</div>
+        <div>
+          <b>Capa e descrição (opcional)</b>
+          <p style="margin:6px 0">Escolha uma imagem JPG, PNG ou WebP pra aparecer no cartão da loja, igual Steam/Epic. A gente reduz pra ~800px aqui no navegador. Vale pro próximo arquivo/pasta que você adicionar; sem capa, fica o fundo colorido.</p>
+          <input id="coverInput" type="file" accept="image/jpeg,image/png,image/webp" hidden>
+          <button id="chooseCover" type="button">Escolher capa</button>
+          <button id="clearCover" class="ghost" type="button" hidden>Remover capa</button>
+          <textarea id="itemDescription" rows="2" maxlength="500" placeholder="Descrição curta (opcional) — ex.: jogo de corrida pra jogar com amigos" aria-label="Descrição curta do item"></textarea>
+        </div>
+      </div>
+      <div class="progress" id="uploadProgress" style="max-width:520px;margin:18px auto 0;text-align:left">
+        <small id="uploadLabel">Enviando…</small><div class="track"><div class="fill" id="uploadFill"></div></div>
+        <div style="display:flex;gap:8px;margin-top:10px"><button id="uploadPause" type="button">Pausar envio</button><button id="uploadCancel" class="ghost" type="button">Cancelar</button></div>
+      </div>
+    </div>
+    <div class="steps">
+      <div class="step"><b>1. Você escolhe</b><p>Foto, documento, vídeo, jogo ou qualquer outro arquivo.</p></div>
+      <div class="step"><b>2. O DB prepara</b><p>Divide, confere se está tudo íntegro e guarda os pedaços.</p></div>
+      <div class="step"><b>3. Fica na loja</b><p>O arquivo aparece na vitrine, pronto para baixar quando precisar.</p></div>
+    </div></div></section>
+  <section class="screen" id="chat" data-screen="chat"><div class="screen-inner" style="max-width:none"><div class="screen-head"><div><h2>Chat</h2><p>Conversa da comunidade viajando entre os computadores, sem servidor central. Cada mensagem é assinada pelo nick de quem mandou.</p></div></div>
+<div id="chatNotice" class="chat-notice" hidden></div>
+<div class="chat-layout">
+  <div class="chat-rooms" role="tablist" aria-label="Salas">
+    <div class="side-label">Salas</div>
+    <button type="button" id="chatTabGeral" class="chat-room active"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 12a8 8 0 0 1-8 8H4l2-3a8 8 0 1 1 15-5Z"/></svg><span>Geral<small>todo mundo</small></span></button>
+    <button type="button" id="chatTabAdms" class="chat-room" hidden><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg><span>ADMs<small>sala cifrada</small></span></button>
+  </div>
+  <div class="chat-main">
+    <div class="chat-top"><b id="chatRoomName">Geral</b><span class="meta" id="chatHow">A sala de ADMs é cifrada: só ADM lê. ADM pode apagar mensagem ofensiva, silenciar e banir do chat — banido do chat continua baixando arquivos normalmente.</span><span class="spacer"></span><button type="button" id="chatSync" class="ghost">Buscar mensagens novas</button></div>
+    <p class="meta" id="chatBlock" hidden style="padding:8px 16px 0"></p>
+    <div id="chatMessages" class="chat-messages" aria-live="polite"><p class="meta">Carregando a conversa…</p></div>
+    <form id="chatForm" class="chat-form">
+      <input id="chatNick" placeholder="Seu nick" aria-label="Seu nick no chat" maxlength="40" autocomplete="off">
+      <input id="chatText" placeholder="Escreva sua mensagem e aperte Enter…" aria-label="Sua mensagem" maxlength="1000" autocomplete="off">
+      <button class="primary" type="submit">Enviar</button>
+      <button type="button" id="chatNoticeButton" hidden title="Publica um aviso oficial fixado no topo do chat e da loja">Aviso oficial</button>
+    </form>
+    <div id="chatModeration"></div>
+  </div>
+</div></div></section>
+  <section class="screen" id="administracao" data-screen="administracao"><div class="screen-inner"><div class="settings" style="max-width:920px"><div class="screen-head"><div><h2>Administração</h2><p>Quem cuida da rede, o que está em votação e o que já foi decidido. Todo mundo pode ver; só ADM vota.</p></div></div>
+    <div id="adminArea"><div class="empty"><strong>Carregando…</strong>Procurando quem são os ADMs.</div></div></div></div></section>
+  <section class="screen" id="encontro" data-screen="encontro"><div class="screen-inner"><div class="settings"><div class="screen-head"><div><h2>Servidores de encontro</h2><p>É assim que os computadores se acham pela internet.</p></div></div>
+    <div class="panel">
+      <p style="margin-top:0">Um servidor de encontro <b>só apresenta os computadores</b> uns aos outros — ele <b>não guarda seus arquivos</b> e não decide nada. Depois da apresentação, seu PC conversa direto com o outro. Seu computador se registra em <b>todos os servidores da lista ao mesmo tempo</b>: se um cair, os outros continuam apresentando você. Se um servidor começar a cair, adicione outro aqui.</p>
+      <div id="superPeerArea"></div>
+      <div id="rendezvousList"><p>Procurando os servidores…</p></div>
+      <form id="rendezvousForm" style="display:flex;gap:8px;flex-wrap:wrap;margin-top:14px">
+        <input id="rendezvousAddress" placeholder="endereço:porta ou URL do Firebase (https://…firebaseio.com)" aria-label="Endereço do servidor de encontro" autocomplete="off" style="flex:1;min-width:260px">
+        <button type="button" id="rendezvousTest">Testar</button>
+        <button class="primary" type="submit">Adicionar servidor</button>
+      </form>
+      <p class="meta" id="rendezvousHint">Os endereços que já vêm na lista são exemplos reservados. Vale servidor host:porta, super peer de outro computador ou um Firebase gratuito (quadro de anúncios) — adicione quantos quiser: caiu um, os outros assumem.</p>
+    </div></div></div></section>
+  <section class="screen" id="creditos" data-screen="creditos"><div class="screen-inner"><div class="settings"><div class="screen-head"><div><h2>Meus créditos</h2><p>Crédito é só prioridade, não é dinheiro: não compra nem vende.</p></div></div>
+    <div class="panel">
+      <h3 style="margin:0">Saldo: <span id="creditBalance">—</span> crédito(s)</h3>
+      <p id="creditHow" style="margin:10px 0">Você ganha 1 crédito por pedaço (1 MiB) que seu computador entrega a outra pessoa. Baixar custa 1 crédito por pedaço. Sem crédito o download entra na fila lenta, nunca é bloqueado — e você ganha créditos de novo ajudando.</p>
+      <div id="creditEntries"><p>Nenhum movimento ainda. Deixe o programa aberto compartilhando para começar a ganhar.</p></div>
+    </div><div class="screen-head"><div><h2>Cópias na rede</h2><p>Itens raros ou muito pedidos ganham cópias em outros computadores, pra baixar rápido e não sumir quando alguém desliga o PC.</p></div></div>
+    <div class="panel">
+      <p style="margin-top:0" id="replicaHow">Se você aceitar, seu computador guarda cópias automáticas até o limite que você escolher — e <b>ganha créditos</b> por guardar e por entregar. Item despublicado libera a cópia. Sem aceite, nenhuma cópia automática entra.</p>
+      <p id="replicaState">Carregando…</p>
+      <div class="limit">
+        <label for="replicaLimit">Guardar cópias usando no máximo</label>
+        <input id="replicaLimit" type="range" min="1" max="100" step="1" value="10" aria-label="Limite de espaço pras cópias automáticas em gigabytes">
+        <output id="replicaLimitValue">10 GB</output>
+        <button class="primary" id="replicaAccept" type="button">Ajudar a rede guardando cópias</button>
+        <button class="ghost" id="replicaDecline" type="button">Não guardar cópias</button>
+        <button id="replicaRun" type="button">Procurar itens precisando de cópia agora</button>
+      </div>
+      <div id="replicaItems"></div>
+    </div><div class="screen-head"><div><h2>Ajudar a rede e virar Pro</h2><p>Quem ajuda ganha selo no nick, baixa na frente da fila e ganha créditos em dobro. Nada é obrigatório.</p></div></div>
+    <div class="panel">
+      <p style="margin-top:0" id="proHow">Ajudar é ser <b>servidor de encontro</b> (só apresenta os computadores, usa pouca internet e não guarda arquivo de ninguém) e/ou <b>guardar cópias</b> de itens até o limite que você escolher. O selo <b>Pro</b> aparece no seu nick no chat, na loja e na Administração — mas só com <b>prova assinada</b> de ajuda de verdade (quem foi apresentado ou recebeu pedaços assina a prova), nunca por declaração. Pausar o “Meu PC” pausa a ajuda junto.</p>
+      <p id="proState">Carregando…</p>
+      <p class="meta" id="proRule"></p>
+      <div class="limit">
+        <label for="proLimit">Guardar cópias usando no máximo</label>
+        <input id="proLimit" type="range" min="1" max="100" step="1" value="10" aria-label="Limite de espaço pras cópias em gigabytes">
+        <output id="proLimitValue">10 GB</output>
+        <button class="primary" id="proAccept" type="button">Aceito ajudar e virar Pro</button>
+        <button class="ghost" id="proLeave" type="button">Sair do papel de ajudante</button>
+      </div>
+    </div></div></div></section>
+  <section class="screen" id="apoiar" data-screen="apoiar"><div class="screen-inner"><div class="settings" style="max-width:920px"><div class="screen-head"><div><h2>Apoiar o criador</h2><p>Doação voluntária, separada dos créditos da rede: crédito é prioridade no download, doação é ajuda direta pra quem desenvolve.</p></div></div>
+    <div class="donate-box">
+      <div>
+        <h3>O DB Universal é gratuito e feito por uma pessoa só.</h3>
+        <p>Se ele te ajudou, considere doar qualquer valor via Pix — sem valor obrigatório, qualquer ajuda conta pra manter e melhorar o projeto. <b>Coloque seu nick na descrição da doação</b> pra eu saber quem apoiou e remover a mensagem de abertura pra você.</p>
+        <div class="pix-key" id="pixKey">3ab619ff-209d-4017-bc3f-e36bd4ee7624</div>
+        <div class="donate-actions">
+          <button class="primary" id="copyPixKey" type="button">Copiar chave Pix</button>
+          <button id="copyPixPayload" type="button">Copiar Pix copia e cola</button>
+        </div>
+        <form class="donate-form" id="donatedForm">
+          <input id="donorNick" placeholder="Seu nick (o mesmo da doação)" aria-label="Seu nick" maxlength="40" autocomplete="off">
+          <button type="submit">Já doei</button>
+        </form>
+        <p class="supporters" id="supporters"></p>
+      </div>
+      <div class="qr" role="img" aria-label="QR code Pix para doar ao criador do DB Universal"><svg viewBox="0 0 57 57" xmlns="http://www.w3.org/2000/svg"><rect width="57" height="57" fill="#fff"/><g transform="translate(4 4)" fill="#000"><path d="M0 0h7v1h-7zM8 0h1v1h-1zM11 0h1v1h-1zM13 0h1v1h-1zM18 0h1v1h-1zM21 0h3v1h-3zM25 0h2v1h-2zM28 0h3v1h-3zM32 0h1v1h-1zM34 0h2v1h-2zM37 0h1v1h-1zM40 0h1v1h-1zM42 0h7v1h-7zM0 1h1v1h-1zM6 1h1v1h-1zM8 1h2v1h-2zM12 1h3v1h-3zM16 1h1v1h-1zM18 1h1v1h-1zM21 1h4v1h-4zM26 1h1v1h-1zM29 1h4v1h-4zM35 1h6v1h-6zM42 1h1v1h-1zM48 1h1v1h-1zM0 2h1v1h-1zM2 2h3v1h-3zM6 2h1v1h-1zM8 2h3v1h-3zM15 2h1v1h-1zM17 2h1v1h-1zM19 2h8v1h-8zM28 2h1v1h-1zM30 2h2v1h-2zM33 2h3v1h-3zM37 2h1v1h-1zM39 2h2v1h-2zM42 2h1v1h-1zM44 2h3v1h-3zM48 2h1v1h-1zM0 3h1v1h-1zM2 3h3v1h-3zM6 3h1v1h-1zM10 3h1v1h-1zM12 3h5v1h-5zM19 3h2v1h-2zM24 3h1v1h-1zM26 3h3v1h-3zM31 3h2v1h-2zM36 3h1v1h-1zM39 3h1v1h-1zM42 3h1v1h-1zM44 3h3v1h-3zM48 3h1v1h-1zM0 4h1v1h-1zM2 4h3v1h-3zM6 4h1v1h-1zM8 4h1v1h-1zM12 4h2v1h-2zM15 4h2v1h-2zM20 4h7v1h-7zM30 4h4v1h-4zM36 4h2v1h-2zM42 4h1v1h-1zM44 4h3v1h-3zM48 4h1v1h-1zM0 5h1v1h-1zM6 5h1v1h-1zM9 5h7v1h-7zM19 5h1v1h-1zM22 5h1v1h-1zM26 5h1v1h-1zM29 5h1v1h-1zM35 5h1v1h-1zM37 5h2v1h-2zM42 5h1v1h-1zM48 5h1v1h-1zM0 6h7v1h-7zM8 6h1v1h-1zM10 6h1v1h-1zM12 6h1v1h-1zM14 6h1v1h-1zM16 6h1v1h-1zM18 6h1v1h-1zM20 6h1v1h-1zM22 6h1v1h-1zM24 6h1v1h-1zM26 6h1v1h-1zM28 6h1v1h-1zM30 6h1v1h-1zM32 6h1v1h-1zM34 6h1v1h-1zM36 6h1v1h-1zM38 6h1v1h-1zM40 6h1v1h-1zM42 6h7v1h-7zM10 7h1v1h-1zM12 7h1v1h-1zM15 7h8v1h-8zM26 7h3v1h-3zM30 7h2v1h-2zM35 7h1v1h-1zM37 7h2v1h-2zM40 7h1v1h-1zM0 8h1v1h-1zM3 8h10v1h-10zM17 8h2v1h-2zM20 8h1v1h-1zM22 8h7v1h-7zM36 8h2v1h-2zM41 8h1v1h-1zM44 8h1v1h-1zM46 8h3v1h-3zM0 9h1v1h-1zM2 9h1v1h-1zM5 9h1v1h-1zM7 9h1v1h-1zM10 9h1v1h-1zM12 9h5v1h-5zM20 9h1v1h-1zM22 9h3v1h-3zM26 9h2v1h-2zM29 9h2v1h-2zM33 9h3v1h-3zM38 9h1v1h-1zM40 9h1v1h-1zM42 9h2v1h-2zM45 9h2v1h-2zM1 10h1v1h-1zM6 10h3v1h-3zM11 10h8v1h-8zM21 10h1v1h-1zM23 10h3v1h-3zM29 10h1v1h-1zM31 10h7v1h-7zM39 10h3v1h-3zM44 10h1v1h-1zM48 10h1v1h-1zM0 11h1v1h-1zM3 11h3v1h-3zM8 11h1v1h-1zM10 11h1v1h-1zM12 11h3v1h-3zM16 11h1v1h-1zM18 11h2v1h-2zM21 11h2v1h-2zM24 11h2v1h-2zM27 11h1v1h-1zM30 11h1v1h-1zM32 11h1v1h-1zM34 11h1v1h-1zM39 11h6v1h-6zM46 11h2v1h-2zM1 12h1v1h-1zM3 12h2v1h-2zM6 12h2v1h-2zM9 12h2v1h-2zM12 12h5v1h-5zM19 12h4v1h-4zM24 12h2v1h-2zM28 12h1v1h-1zM30 12h1v1h-1zM32 12h3v1h-3zM36 12h3v1h-3zM42 12h3v1h-3zM48 12h1v1h-1zM0 13h3v1h-3zM4 13h2v1h-2zM7 13h2v1h-2zM12 13h1v1h-1zM15 13h2v1h-2zM18 13h1v1h-1zM21 13h2v1h-2zM24 13h4v1h-4zM29 13h3v1h-3zM37 13h2v1h-2zM42 13h1v1h-1zM44 13h2v1h-2zM47 13h1v1h-1zM1 14h1v1h-1zM4 14h1v1h-1zM6 14h1v1h-1zM11 14h2v1h-2zM14 14h4v1h-4zM19 14h3v1h-3zM24 14h1v1h-1zM26 14h2v1h-2zM30 14h1v1h-1zM32 14h1v1h-1zM36 14h1v1h-1zM38 14h4v1h-4zM43 14h2v1h-2zM48 14h1v1h-1zM0 15h2v1h-2zM3 15h3v1h-3zM7 15h3v1h-3zM11 15h1v1h-1zM17 15h3v1h-3zM21 15h1v1h-1zM23 15h1v1h-1zM26 15h1v1h-1zM28 15h2v1h-2zM32 15h4v1h-4zM38 15h1v1h-1zM43 15h1v1h-1zM46 15h1v1h-1zM48 15h1v1h-1zM0 16h3v1h-3zM5 16h3v1h-3zM9 16h2v1h-2zM13 16h5v1h-5zM19 16h1v1h-1zM21 16h1v1h-1zM23 16h3v1h-3zM28 16h2v1h-2zM31 16h1v1h-1zM33 16h1v1h-1zM35 16h3v1h-3zM40 16h1v1h-1zM42 16h1v1h-1zM44 16h1v1h-1zM46 16h3v1h-3zM1 17h4v1h-4zM8 17h1v1h-1zM14 17h1v1h-1zM16 17h1v1h-1zM22 17h1v1h-1zM24 17h2v1h-2zM32 17h1v1h-1zM34 17h1v1h-1zM40 17h1v1h-1zM42 17h1v1h-1zM46 17h1v1h-1zM4 18h1v1h-1zM6 18h1v1h-1zM9 18h1v1h-1zM12 18h1v1h-1zM15 18h1v1h-1zM24 18h3v1h-3zM29 18h2v1h-2zM33 18h2v1h-2zM36 18h1v1h-1zM39 18h3v1h-3zM43 18h6v1h-6zM1 19h2v1h-2zM4 19h1v1h-1zM8 19h3v1h-3zM13 19h3v1h-3zM17 19h1v1h-1zM21 19h1v1h-1zM23 19h1v1h-1zM27 19h2v1h-2zM30 19h6v1h-6zM37 19h3v1h-3zM48 19h1v1h-1zM0 20h1v1h-1zM2 20h1v1h-1zM6 20h1v1h-1zM9 20h1v1h-1zM11 20h1v1h-1zM14 20h2v1h-2zM20 20h2v1h-2zM24 20h6v1h-6zM33 20h1v1h-1zM36 20h2v1h-2zM42 20h2v1h-2zM48 20h1v1h-1zM0 21h2v1h-2zM3 21h1v1h-1zM5 21h1v1h-1zM8 21h2v1h-2zM11 21h3v1h-3zM20 21h1v1h-1zM22 21h2v1h-2zM25 21h1v1h-1zM28 21h3v1h-3zM33 21h4v1h-4zM38 21h1v1h-1zM40 21h1v1h-1zM42 21h1v1h-1zM44 21h4v1h-4zM0 22h2v1h-2zM4 22h5v1h-5zM10 22h4v1h-4zM15 22h3v1h-3zM20 22h8v1h-8zM29 22h1v1h-1zM31 22h4v1h-4zM36 22h2v1h-2zM40 22h9v1h-9zM1 23h2v1h-2zM4 23h1v1h-1zM8 23h5v1h-5zM14 23h1v1h-1zM18 23h1v1h-1zM22 23h1v1h-1zM26 23h2v1h-2zM30 23h6v1h-6zM40 23h1v1h-1zM44 23h1v1h-1zM46 23h3v1h-3zM1 24h1v1h-1zM4 24h1v1h-1zM6 24h1v1h-1zM8 24h3v1h-3zM12 24h1v1h-1zM18 24h1v1h-1zM21 24h2v1h-2zM24 24h1v1h-1zM26 24h8v1h-8zM36 24h1v1h-1zM38 24h1v1h-1zM40 24h1v1h-1zM42 24h1v1h-1zM44 24h2v1h-2zM47 24h2v1h-2zM3 25h2v1h-2zM8 25h1v1h-1zM10 25h2v1h-2zM13 25h1v1h-1zM15 25h3v1h-3zM19 25h2v1h-2zM22 25h1v1h-1zM26 25h2v1h-2zM30 25h1v1h-1zM37 25h2v1h-2zM40 25h1v1h-1zM44 25h1v1h-1zM0 26h1v1h-1zM2 26h8v1h-8zM11 26h1v1h-1zM19 26h2v1h-2zM22 26h5v1h-5zM28 26h2v1h-2zM31 26h1v1h-1zM33 26h1v1h-1zM36 26h1v1h-1zM38 26h1v1h-1zM40 26h5v1h-5zM47 26h2v1h-2zM2 27h2v1h-2zM7 27h2v1h-2zM10 27h2v1h-2zM13 27h4v1h-4zM19 27h2v1h-2zM24 27h1v1h-1zM26 27h1v1h-1zM29 27h1v1h-1zM33 27h2v1h-2zM38 27h4v1h-4zM44 27h1v1h-1zM46 27h3v1h-3zM1 28h3v1h-3zM5 28h4v1h-4zM10 28h3v1h-3zM14 28h2v1h-2zM17 28h1v1h-1zM19 28h3v1h-3zM23 28h2v1h-2zM26 28h1v1h-1zM29 28h2v1h-2zM32 28h3v1h-3zM36 28h1v1h-1zM39 28h1v1h-1zM41 28h1v1h-1zM43 28h1v1h-1zM46 28h2v1h-2zM0 29h1v1h-1zM2 29h1v1h-1zM8 29h1v1h-1zM12 29h1v1h-1zM15 29h1v1h-1zM18 29h1v1h-1zM28 29h3v1h-3zM32 29h6v1h-6zM39 29h3v1h-3zM46 29h1v1h-1zM1 30h1v1h-1zM3 30h2v1h-2zM6 30h3v1h-3zM12 30h5v1h-5zM18 30h1v1h-1zM20 30h2v1h-2zM23 30h1v1h-1zM25 30h4v1h-4zM32 30h1v1h-1zM34 30h1v1h-1zM36 30h3v1h-3zM41 30h8v1h-8zM0 31h1v1h-1zM5 31h1v1h-1zM7 31h2v1h-2zM10 31h1v1h-1zM13 31h1v1h-1zM19 31h2v1h-2zM22 31h2v1h-2zM27 31h1v1h-1zM30 31h1v1h-1zM32 31h1v1h-1zM35 31h1v1h-1zM37 31h3v1h-3zM43 31h2v1h-2zM47 31h1v1h-1zM0 32h1v1h-1zM2 32h2v1h-2zM6 32h1v1h-1zM10 32h2v1h-2zM19 32h1v1h-1zM21 32h2v1h-2zM25 32h1v1h-1zM27 32h5v1h-5zM33 32h2v1h-2zM36 32h2v1h-2zM39 32h1v1h-1zM42 32h1v1h-1zM44 32h1v1h-1zM48 32h1v1h-1zM3 33h1v1h-1zM5 33h1v1h-1zM7 33h2v1h-2zM11 33h3v1h-3zM15 33h1v1h-1zM18 33h3v1h-3zM24 33h1v1h-1zM27 33h2v1h-2zM30 33h3v1h-3zM34 33h1v1h-1zM38 33h1v1h-1zM44 33h1v1h-1zM46 33h2v1h-2zM2 34h1v1h-1zM5 34h2v1h-2zM8 34h1v1h-1zM10 34h1v1h-1zM12 34h1v1h-1zM17 34h1v1h-1zM20 34h2v1h-2zM26 34h2v1h-2zM30 34h1v1h-1zM32 34h2v1h-2zM36 34h2v1h-2zM39 34h5v1h-5zM45 34h1v1h-1zM47 34h2v1h-2zM0 35h1v1h-1zM4 35h2v1h-2zM8 35h1v1h-1zM10 35h1v1h-1zM13 35h1v1h-1zM15 35h1v1h-1zM17 35h4v1h-4zM25 35h3v1h-3zM29 35h2v1h-2zM33 35h2v1h-2zM39 35h2v1h-2zM46 35h2v1h-2zM0 36h2v1h-2zM3 36h2v1h-2zM6 36h1v1h-1zM9 36h3v1h-3zM15 36h1v1h-1zM18 36h1v1h-1zM21 36h2v1h-2zM25 36h5v1h-5zM32 36h1v1h-1zM35 36h5v1h-5zM42 36h1v1h-1zM47 36h2v1h-2zM3 37h3v1h-3zM8 37h3v1h-3zM13 37h1v1h-1zM15 37h6v1h-6zM22 37h1v1h-1zM24 37h1v1h-1zM26 37h1v1h-1zM30 37h1v1h-1zM32 37h2v1h-2zM37 37h2v1h-2zM40 37h1v1h-1zM42 37h6v1h-6zM1 38h1v1h-1zM5 38h4v1h-4zM11 38h1v1h-1zM13 38h1v1h-1zM17 38h3v1h-3zM24 38h1v1h-1zM27 38h2v1h-2zM31 38h1v1h-1zM33 38h1v1h-1zM36 38h1v1h-1zM38 38h1v1h-1zM42 38h3v1h-3zM46 38h1v1h-1zM48 38h1v1h-1zM1 39h3v1h-3zM8 39h3v1h-3zM14 39h2v1h-2zM17 39h1v1h-1zM20 39h1v1h-1zM22 39h3v1h-3zM26 39h1v1h-1zM29 39h3v1h-3zM33 39h1v1h-1zM37 39h4v1h-4zM44 39h1v1h-1zM46 39h1v1h-1zM48 39h1v1h-1zM0 40h3v1h-3zM6 40h1v1h-1zM9 40h2v1h-2zM12 40h1v1h-1zM14 40h1v1h-1zM16 40h4v1h-4zM22 40h5v1h-5zM29 40h2v1h-2zM32 40h1v1h-1zM36 40h2v1h-2zM39 40h6v1h-6zM46 40h3v1h-3zM8 41h2v1h-2zM14 41h1v1h-1zM22 41h1v1h-1zM26 41h3v1h-3zM30 41h2v1h-2zM33 41h2v1h-2zM36 41h1v1h-1zM40 41h1v1h-1zM44 41h1v1h-1zM46 41h1v1h-1zM0 42h7v1h-7zM8 42h1v1h-1zM10 42h3v1h-3zM17 42h3v1h-3zM21 42h2v1h-2zM24 42h1v1h-1zM26 42h1v1h-1zM28 42h2v1h-2zM32 42h2v1h-2zM37 42h1v1h-1zM40 42h1v1h-1zM42 42h1v1h-1zM44 42h5v1h-5zM0 43h1v1h-1zM6 43h1v1h-1zM8 43h4v1h-4zM13 43h3v1h-3zM19 43h2v1h-2zM22 43h1v1h-1zM26 43h5v1h-5zM35 43h1v1h-1zM37 43h4v1h-4zM44 43h1v1h-1zM47 43h2v1h-2zM0 44h1v1h-1zM2 44h3v1h-3zM6 44h1v1h-1zM8 44h1v1h-1zM11 44h2v1h-2zM15 44h2v1h-2zM18 44h2v1h-2zM21 44h6v1h-6zM28 44h1v1h-1zM33 44h1v1h-1zM36 44h9v1h-9zM48 44h1v1h-1zM0 45h1v1h-1zM2 45h3v1h-3zM6 45h1v1h-1zM8 45h3v1h-3zM17 45h1v1h-1zM19 45h1v1h-1zM21 45h1v1h-1zM23 45h1v1h-1zM26 45h1v1h-1zM30 45h2v1h-2zM33 45h6v1h-6zM41 45h3v1h-3zM45 45h2v1h-2zM48 45h1v1h-1zM0 46h1v1h-1zM2 46h3v1h-3zM6 46h1v1h-1zM9 46h1v1h-1zM11 46h4v1h-4zM18 46h1v1h-1zM23 46h4v1h-4zM28 46h1v1h-1zM31 46h1v1h-1zM33 46h1v1h-1zM35 46h5v1h-5zM41 46h1v1h-1zM44 46h1v1h-1zM47 46h1v1h-1zM0 47h1v1h-1zM6 47h1v1h-1zM9 47h1v1h-1zM11 47h3v1h-3zM15 47h3v1h-3zM19 47h4v1h-4zM24 47h1v1h-1zM28 47h1v1h-1zM33 47h1v1h-1zM37 47h1v1h-1zM41 47h2v1h-2zM44 47h1v1h-1zM46 47h3v1h-3zM0 48h7v1h-7zM8 48h1v1h-1zM11 48h1v1h-1zM14 48h1v1h-1zM16 48h1v1h-1zM18 48h3v1h-3zM22 48h3v1h-3zM26 48h1v1h-1zM29 48h1v1h-1zM33 48h1v1h-1zM35 48h5v1h-5zM43 48h2v1h-2zM48 48h1v1h-1z"/></g></svg></div>
+    </div></div></div></section>
+  <section class="screen" id="perfil" data-screen="perfil"><div class="screen-inner">
+   <button type="button" class="back-link" id="profileBack">← Voltar</button>
+   <div id="profileArea"><div class="empty"><strong>Carregando perfil…</strong>Procurando nível, conquistas e itens.</div></div>
+  </div></section>
+  <section class="screen" id="conta" data-screen="conta"><div class="screen-inner"><div class="settings"><div class="screen-head"><div><h2>Minha conta</h2><p>Sua conta mora neste computador, protegida pela sua senha master. Não há servidor com cadastro.</p></div></div>
+    <div class="panel">
+      <h3 style="margin-top:0">Guardar cópia da minha conta</h3>
+      <p>Baixe um arquivo cifrado com sua conta, nick e ajustes. Guarde ele e a senha master em lugares seguros: <b>esqueceu a senha e perdeu o arquivo = perdeu a conta</b> — ninguém consegue recuperar, nem o criador do DB.</p>
+      <form id="backupForm" style="display:flex;gap:8px;flex-wrap:wrap">
+        <input id="backupPassword" type="password" placeholder="Senha master (mínimo 12 caracteres)" aria-label="Senha master do backup" autocomplete="new-password" style="flex:1;min-width:240px">
+        <button class="primary" type="submit">Baixar cópia da minha conta</button>
+      </form>
+      <h3>Restaurar minha conta neste computador</h3>
+      <p>Escolha o arquivo de backup e digite a senha master dele. Se já houver uma conta aqui, a gente pergunta antes de substituir. Depois é só fechar e abrir o DB de novo.</p>
+      <form id="restoreForm" style="display:flex;gap:8px;flex-wrap:wrap">
+        <input id="restoreFile" type="file" accept=".json,application/json" aria-label="Arquivo de backup da conta">
+        <input id="restorePassword" type="password" placeholder="Senha master do backup" aria-label="Senha master do backup" autocomplete="current-password" style="flex:1;min-width:200px">
+        <button type="submit">Restaurar conta</button>
+      </form>
+    </div><details id="advanced">
+    <summary>Avançado (só para quem gosta de detalhes)</summary>
+    <div class="inside">
+      <p>Endereço do programa neste computador. Normalmente você não precisa mexer aqui.</p>
+      <p><input id="endpoint" aria-label="Endereço do programa"> <button id="saveEndpoint" type="button">Usar este endereço</button></p>
+      <p id="advancedSummary">Sem dados técnicos ainda.</p>
+      <pre id="advancedData">—</pre>
+    </div>
+  </details></div></div></section>
+  <section class="screen" data-screen="meupc"><div class="screen-inner"><div class="settings" style="max-width:920px"><div class="panel">
     <div class="pc-head">
       <div><h2 id="pcTitle">Meu PC</h2><p id="pcSubtitle">Veja quanto o DB Universal está usando. Você manda: dá para pausar quando quiser.</p></div>
       <div class="spacer"></div>
@@ -116,209 +628,21 @@ footer{text-align:center;color:var(--muted);padding:28px;border-top:1px solid #f
       <button id="saveLimit" type="button" disabled>Salvar limite</button>
       <button id="clearLimit" class="ghost" type="button" disabled>Sem limite</button>
     </div>
-  </section>
+  </div></div></div></section>
+ </main>
 
-  <section class="hero">
-    <h1>Seus arquivos, <em>guardados e fáceis de achar.</em></h1>
-    <p>Como uma loja de jogos: escolha um arquivo, aperte Baixar e pronto. Sem comandos, sem palavras difíceis.</p>
-  </section>
-
-  <div class="notice" id="notice" role="status"></div>
-
-  <div id="officialNotice" class="chat-notice" hidden></div>
-
-  <section id="loja">
-    <div class="section-head">
-      <div><h2>Loja</h2><p id="catalogSummary">Arquivos disponíveis neste computador e na rede local.</p></div>
-      <div class="search">
-        <input id="search" type="search" placeholder="Buscar arquivo…" aria-label="Buscar arquivo">
-        <select id="sort" aria-label="Ordenar arquivos"><option value="name">Nome</option><option value="size">Maior primeiro</option><option value="ready">Pronto para baixar</option><option value="rating">Melhor avaliados</option><option value="downloads">Mais baixados</option></select>
-        <button id="refresh" type="button">Atualizar</button>
-      </div>
-    </div>
-    <div class="grid" id="catalog"><div class="empty"><strong>Carregando…</strong>Procurando os arquivos guardados.</div></div>
-  </section>
-
-  <section id="biblioteca">
-    <div class="section-head"><div><h2>Minha biblioteca</h2><p>Arquivos guardados neste computador e downloads desta tela.</p></div></div>
-    <div class="grid" id="library"><div class="empty"><strong>Nada por aqui ainda</strong>Quando um arquivo estiver guardado neste PC, ele aparece aqui.</div></div>
-  </section>
-
-  <section id="creditos">
-    <div class="section-head"><div><h2>Meus créditos</h2><p>Crédito é só prioridade, não é dinheiro: não compra nem vende.</p></div></div>
-    <div class="drop" style="text-align:left">
-      <h3 style="margin:0">Saldo: <span id="creditBalance">—</span> crédito(s)</h3>
-      <p id="creditHow" style="margin:10px 0">Você ganha 1 crédito por pedaço (1 MiB) que seu computador entrega a outra pessoa. Baixar custa 1 crédito por pedaço. Sem crédito o download entra na fila lenta, nunca é bloqueado — e você ganha créditos de novo ajudando.</p>
-      <div id="creditEntries"><p>Nenhum movimento ainda. Deixe o programa aberto compartilhando para começar a ganhar.</p></div>
-    </div>
-  </section>
-
-
-  <section id="copias">
-    <div class="section-head"><div><h2>Cópias na rede</h2><p>Itens raros ou muito pedidos ganham cópias em outros computadores, pra baixar rápido e não sumir quando alguém desliga o PC.</p></div></div>
-    <div class="card" style="padding:20px">
-      <p style="margin-top:0" id="replicaHow">Se você aceitar, seu computador guarda cópias automáticas até o limite que você escolher — e <b>ganha créditos</b> por guardar e por entregar. Item despublicado libera a cópia. Sem aceite, nenhuma cópia automática entra.</p>
-      <p id="replicaState">Carregando…</p>
-      <div class="limit">
-        <label for="replicaLimit">Guardar cópias usando no máximo</label>
-        <input id="replicaLimit" type="range" min="1" max="100" step="1" value="10" aria-label="Limite de espaço pras cópias automáticas em gigabytes">
-        <output id="replicaLimitValue">10 GB</output>
-        <button class="primary" id="replicaAccept" type="button">Ajudar a rede guardando cópias</button>
-        <button class="ghost" id="replicaDecline" type="button">Não guardar cópias</button>
-        <button id="replicaRun" type="button">Procurar itens precisando de cópia agora</button>
-      </div>
-      <div id="replicaItems"></div>
-    </div>
-  </section>
-
-  <section id="pro">
-    <div class="section-head"><div><h2>⭐ Ajudar a rede e virar Pro</h2><p>Quem ajuda ganha selo no nick, baixa na frente da fila e ganha créditos em dobro. Nada é obrigatório.</p></div></div>
-    <div class="card" style="padding:20px">
-      <p style="margin-top:0" id="proHow">Ajudar é ser <b>servidor de encontro</b> (só apresenta os computadores, usa pouca internet e não guarda arquivo de ninguém) e/ou <b>guardar cópias</b> de itens até o limite que você escolher. O selo <b>Pro</b> aparece no seu nick no chat, na loja e na Administração — mas só com <b>prova assinada</b> de ajuda de verdade (quem foi apresentado ou recebeu pedaços assina a prova), nunca por declaração. Pausar o “Meu PC” pausa a ajuda junto.</p>
-      <p id="proState">Carregando…</p>
-      <p class="meta" id="proRule"></p>
-      <div class="limit">
-        <label for="proLimit">Guardar cópias usando no máximo</label>
-        <input id="proLimit" type="range" min="1" max="100" step="1" value="10" aria-label="Limite de espaço pras cópias em gigabytes">
-        <output id="proLimitValue">10 GB</output>
-        <button class="primary" id="proAccept" type="button">Aceito ajudar e virar Pro</button>
-        <button class="ghost" id="proLeave" type="button">Sair do papel de ajudante</button>
-      </div>
-    </div>
-  </section>
-
-  <section id="conta">
-    <div class="section-head"><div><h2>Minha conta</h2><p>Sua conta mora neste computador, protegida pela sua senha master. Não há servidor com cadastro.</p></div></div>
-    <div class="card" style="padding:20px">
-      <h3 style="margin-top:0">Guardar cópia da minha conta</h3>
-      <p>Baixe um arquivo cifrado com sua conta, nick e ajustes. Guarde ele e a senha master em lugares seguros: <b>esqueceu a senha e perdeu o arquivo = perdeu a conta</b> — ninguém consegue recuperar, nem o criador do DB.</p>
-      <form id="backupForm" style="display:flex;gap:8px;flex-wrap:wrap">
-        <input id="backupPassword" type="password" placeholder="Senha master (mínimo 12 caracteres)" aria-label="Senha master do backup" autocomplete="new-password" style="flex:1;min-width:240px">
-        <button class="primary" type="submit">Baixar cópia da minha conta</button>
-      </form>
-      <h3>Restaurar minha conta neste computador</h3>
-      <p>Escolha o arquivo de backup e digite a senha master dele. Se já houver uma conta aqui, a gente pergunta antes de substituir. Depois é só fechar e abrir o DB de novo.</p>
-      <form id="restoreForm" style="display:flex;gap:8px;flex-wrap:wrap">
-        <input id="restoreFile" type="file" accept=".json,application/json" aria-label="Arquivo de backup da conta">
-        <input id="restorePassword" type="password" placeholder="Senha master do backup" aria-label="Senha master do backup" autocomplete="current-password" style="flex:1;min-width:200px">
-        <button type="submit">Restaurar conta</button>
-      </form>
-    </div>
-  </section>
-
-  <section id="adicionar">
-    <div class="section-head"><div><h2>Adicionar um arquivo ou pasta</h2><p>Arraste para cá ou escolha no computador. Pasta entra inteira, com subpastas e arquivos nos lugares. A gente cuida do resto.</p></div></div>
-    <div class="drop" id="dropZone">
-      <div class="icon" aria-hidden="true">📦</div>
-      <h3>Solte o arquivo ou a pasta aqui</h3>
-      <p>Ele é dividido em pedaços, conferido e guardado para poder ser baixado de novo. Sem limite de tamanho: pode ser um filme, um jogo ou um arquivo de 1 TB — o único limite é o espaço livre no seu disco. Se não couber, a gente avisa antes de começar.</p>
-      <input id="fileInput" type="file" hidden>
-      <input id="folderInput" type="file" webkitdirectory hidden>
-      <button class="primary" id="chooseFile" type="button">Escolher arquivo</button>
-      <button id="chooseFolder" type="button">📁 Escolher pasta</button>
-      <div class="cover-panel">
-        <div class="cover-preview" id="coverPreview">Sem capa<br><small>fundo colorido da loja</small></div>
-        <div>
-          <b>🖼️ Capa e descrição (opcional)</b>
-          <p style="margin:6px 0">Escolha uma imagem JPG, PNG ou WebP pra aparecer no cartão da loja, igual Steam/Epic. A gente reduz pra ~800px aqui no navegador. Vale pro próximo arquivo/pasta que você adicionar; sem capa, fica o fundo colorido.</p>
-          <input id="coverInput" type="file" accept="image/jpeg,image/png,image/webp" hidden>
-          <button id="chooseCover" type="button">Escolher capa</button>
-          <button id="clearCover" class="ghost" type="button" hidden>Remover capa</button>
-          <textarea id="itemDescription" rows="2" maxlength="500" placeholder="Descrição curta (opcional) — ex.: jogo de corrida pra jogar com amigos" aria-label="Descrição curta do item"></textarea>
-        </div>
-      </div>
-      <div class="progress" id="uploadProgress" style="max-width:520px;margin:18px auto 0;text-align:left">
-        <small id="uploadLabel">Enviando…</small><div class="track"><div class="fill" id="uploadFill"></div></div>
-        <div style="display:flex;gap:8px;margin-top:10px"><button id="uploadPause" type="button">Pausar envio</button><button id="uploadCancel" class="ghost" type="button">Cancelar</button></div>
-      </div>
-    </div>
-    <div class="steps">
-      <div class="step"><b>1. Você escolhe</b><p>Foto, documento, vídeo, jogo ou qualquer outro arquivo.</p></div>
-      <div class="step"><b>2. O DB prepara</b><p>Divide, confere se está tudo íntegro e guarda os pedaços.</p></div>
-      <div class="step"><b>3. Fica na loja</b><p>O arquivo aparece na vitrine, pronto para baixar quando precisar.</p></div>
-    </div>
-  </section>
-
-
-  <section id="encontro">
-    <div class="section-head"><div><h2>Servidores de encontro</h2><p>É assim que os computadores se acham pela internet.</p></div></div>
-    <div class="card" style="padding:20px">
-      <p style="margin-top:0">Um servidor de encontro <b>só apresenta os computadores</b> uns aos outros — ele <b>não guarda seus arquivos</b> e não decide nada. Depois da apresentação, seu PC conversa direto com o outro. Seu computador se registra em <b>todos os servidores da lista ao mesmo tempo</b>: se um cair, os outros continuam apresentando você. Se um servidor começar a cair, adicione outro aqui.</p>
-      <div id="superPeerArea"></div>
-      <div id="rendezvousList"><p>Procurando os servidores…</p></div>
-      <form id="rendezvousForm" style="display:flex;gap:8px;flex-wrap:wrap;margin-top:14px">
-        <input id="rendezvousAddress" placeholder="endereço:porta ou URL do Firebase (https://…firebaseio.com)" aria-label="Endereço do servidor de encontro" autocomplete="off" style="flex:1;min-width:260px">
-        <button type="button" id="rendezvousTest">Testar</button>
-        <button class="primary" type="submit">Adicionar servidor</button>
-      </form>
-      <p class="meta" id="rendezvousHint">Os endereços que já vêm na lista são exemplos reservados. Vale servidor host:porta, super peer de outro computador ou um Firebase gratuito (quadro de anúncios) — adicione quantos quiser: caiu um, os outros assumem.</p>
-    </div>
-  </section>
-
-  <section id="chat">
-    <div class="section-head"><div><h2>💬 Chat</h2><p>Conversa da comunidade viajando entre os computadores, sem servidor central. Cada mensagem é assinada pelo nick de quem mandou.</p></div></div>
-    <div class="admin-box">
-      <div id="chatNotice" class="chat-notice" hidden></div>
-      <div class="chat-tabs" role="tablist">
-        <button type="button" id="chatTabGeral" class="primary">Geral</button>
-        <button type="button" id="chatTabAdms" hidden>🔒 ADMs</button>
-        <span class="spacer"></span>
-        <button type="button" id="chatSync" class="ghost">↻ Buscar mensagens novas</button>
-      </div>
-      <p class="meta" id="chatHow">A sala de ADMs é cifrada: só ADM lê. ADM pode apagar mensagem ofensiva, silenciar e banir do chat — banido do chat continua baixando arquivos normalmente.</p>
-      <p class="meta" id="chatBlock" hidden></p>
-      <div id="chatMessages" class="chat-messages" aria-live="polite"><p class="meta">Carregando a conversa…</p></div>
-      <form id="chatForm" class="chat-form">
-        <input id="chatNick" placeholder="Seu nick" aria-label="Seu nick no chat" maxlength="40" autocomplete="off">
-        <input id="chatText" placeholder="Escreva sua mensagem e aperte Enter…" aria-label="Sua mensagem" maxlength="1000" autocomplete="off">
-        <button class="primary" type="submit">Enviar</button>
-        <button type="button" id="chatNoticeButton" hidden title="Publica um aviso oficial fixado no topo do chat e da loja">📢 Aviso oficial</button>
-      </form>
-      <div id="chatModeration"></div>
-    </div>
-  </section>
-
-  <section id="administracao">
-    <div class="section-head"><div><h2>Administração</h2><p>Quem cuida da rede, o que está em votação e o que já foi decidido. Todo mundo pode ver; só ADM vota.</p></div></div>
-    <div id="adminArea"><div class="empty"><strong>Carregando…</strong>Procurando quem são os ADMs.</div></div>
-  </section>
-
-  <section id="apoiar">
-    <div class="section-head"><div><h2>💛 Apoiar o criador</h2><p>Doação voluntária, separada dos créditos da rede: crédito é prioridade no download, doação é ajuda direta pra quem desenvolve.</p></div></div>
-    <div class="donate-box">
-      <div>
-        <h3>O DB Universal é gratuito e feito por uma pessoa só.</h3>
-        <p>Se ele te ajudou, considere doar qualquer valor via Pix — sem valor obrigatório, qualquer ajuda conta pra manter e melhorar o projeto. <b>Coloque seu nick na descrição da doação</b> pra eu saber quem apoiou e remover a mensagem de abertura pra você.</p>
-        <div class="pix-key" id="pixKey">3ab619ff-209d-4017-bc3f-e36bd4ee7624</div>
-        <div class="donate-actions">
-          <button class="primary" id="copyPixKey" type="button">Copiar chave Pix</button>
-          <button id="copyPixPayload" type="button">Copiar Pix copia e cola</button>
-        </div>
-        <form class="donate-form" id="donatedForm">
-          <input id="donorNick" placeholder="Seu nick (o mesmo da doação)" aria-label="Seu nick" maxlength="40" autocomplete="off">
-          <button type="submit">Já doei 💛</button>
-        </form>
-        <p class="supporters" id="supporters"></p>
-      </div>
-      <div class="qr" role="img" aria-label="QR code Pix para doar ao criador do DB Universal"><svg viewBox="0 0 57 57" xmlns="http://www.w3.org/2000/svg"><rect width="57" height="57" fill="#fff"/><g transform="translate(4 4)" fill="#000"><path d="M0 0h7v1h-7zM8 0h1v1h-1zM11 0h1v1h-1zM13 0h1v1h-1zM18 0h1v1h-1zM21 0h3v1h-3zM25 0h2v1h-2zM28 0h3v1h-3zM32 0h1v1h-1zM34 0h2v1h-2zM37 0h1v1h-1zM40 0h1v1h-1zM42 0h7v1h-7zM0 1h1v1h-1zM6 1h1v1h-1zM8 1h2v1h-2zM12 1h3v1h-3zM16 1h1v1h-1zM18 1h1v1h-1zM21 1h4v1h-4zM26 1h1v1h-1zM29 1h4v1h-4zM35 1h6v1h-6zM42 1h1v1h-1zM48 1h1v1h-1zM0 2h1v1h-1zM2 2h3v1h-3zM6 2h1v1h-1zM8 2h3v1h-3zM15 2h1v1h-1zM17 2h1v1h-1zM19 2h8v1h-8zM28 2h1v1h-1zM30 2h2v1h-2zM33 2h3v1h-3zM37 2h1v1h-1zM39 2h2v1h-2zM42 2h1v1h-1zM44 2h3v1h-3zM48 2h1v1h-1zM0 3h1v1h-1zM2 3h3v1h-3zM6 3h1v1h-1zM10 3h1v1h-1zM12 3h5v1h-5zM19 3h2v1h-2zM24 3h1v1h-1zM26 3h3v1h-3zM31 3h2v1h-2zM36 3h1v1h-1zM39 3h1v1h-1zM42 3h1v1h-1zM44 3h3v1h-3zM48 3h1v1h-1zM0 4h1v1h-1zM2 4h3v1h-3zM6 4h1v1h-1zM8 4h1v1h-1zM12 4h2v1h-2zM15 4h2v1h-2zM20 4h7v1h-7zM30 4h4v1h-4zM36 4h2v1h-2zM42 4h1v1h-1zM44 4h3v1h-3zM48 4h1v1h-1zM0 5h1v1h-1zM6 5h1v1h-1zM9 5h7v1h-7zM19 5h1v1h-1zM22 5h1v1h-1zM26 5h1v1h-1zM29 5h1v1h-1zM35 5h1v1h-1zM37 5h2v1h-2zM42 5h1v1h-1zM48 5h1v1h-1zM0 6h7v1h-7zM8 6h1v1h-1zM10 6h1v1h-1zM12 6h1v1h-1zM14 6h1v1h-1zM16 6h1v1h-1zM18 6h1v1h-1zM20 6h1v1h-1zM22 6h1v1h-1zM24 6h1v1h-1zM26 6h1v1h-1zM28 6h1v1h-1zM30 6h1v1h-1zM32 6h1v1h-1zM34 6h1v1h-1zM36 6h1v1h-1zM38 6h1v1h-1zM40 6h1v1h-1zM42 6h7v1h-7zM10 7h1v1h-1zM12 7h1v1h-1zM15 7h8v1h-8zM26 7h3v1h-3zM30 7h2v1h-2zM35 7h1v1h-1zM37 7h2v1h-2zM40 7h1v1h-1zM0 8h1v1h-1zM3 8h10v1h-10zM17 8h2v1h-2zM20 8h1v1h-1zM22 8h7v1h-7zM36 8h2v1h-2zM41 8h1v1h-1zM44 8h1v1h-1zM46 8h3v1h-3zM0 9h1v1h-1zM2 9h1v1h-1zM5 9h1v1h-1zM7 9h1v1h-1zM10 9h1v1h-1zM12 9h5v1h-5zM20 9h1v1h-1zM22 9h3v1h-3zM26 9h2v1h-2zM29 9h2v1h-2zM33 9h3v1h-3zM38 9h1v1h-1zM40 9h1v1h-1zM42 9h2v1h-2zM45 9h2v1h-2zM1 10h1v1h-1zM6 10h3v1h-3zM11 10h8v1h-8zM21 10h1v1h-1zM23 10h3v1h-3zM29 10h1v1h-1zM31 10h7v1h-7zM39 10h3v1h-3zM44 10h1v1h-1zM48 10h1v1h-1zM0 11h1v1h-1zM3 11h3v1h-3zM8 11h1v1h-1zM10 11h1v1h-1zM12 11h3v1h-3zM16 11h1v1h-1zM18 11h2v1h-2zM21 11h2v1h-2zM24 11h2v1h-2zM27 11h1v1h-1zM30 11h1v1h-1zM32 11h1v1h-1zM34 11h1v1h-1zM39 11h6v1h-6zM46 11h2v1h-2zM1 12h1v1h-1zM3 12h2v1h-2zM6 12h2v1h-2zM9 12h2v1h-2zM12 12h5v1h-5zM19 12h4v1h-4zM24 12h2v1h-2zM28 12h1v1h-1zM30 12h1v1h-1zM32 12h3v1h-3zM36 12h3v1h-3zM42 12h3v1h-3zM48 12h1v1h-1zM0 13h3v1h-3zM4 13h2v1h-2zM7 13h2v1h-2zM12 13h1v1h-1zM15 13h2v1h-2zM18 13h1v1h-1zM21 13h2v1h-2zM24 13h4v1h-4zM29 13h3v1h-3zM37 13h2v1h-2zM42 13h1v1h-1zM44 13h2v1h-2zM47 13h1v1h-1zM1 14h1v1h-1zM4 14h1v1h-1zM6 14h1v1h-1zM11 14h2v1h-2zM14 14h4v1h-4zM19 14h3v1h-3zM24 14h1v1h-1zM26 14h2v1h-2zM30 14h1v1h-1zM32 14h1v1h-1zM36 14h1v1h-1zM38 14h4v1h-4zM43 14h2v1h-2zM48 14h1v1h-1zM0 15h2v1h-2zM3 15h3v1h-3zM7 15h3v1h-3zM11 15h1v1h-1zM17 15h3v1h-3zM21 15h1v1h-1zM23 15h1v1h-1zM26 15h1v1h-1zM28 15h2v1h-2zM32 15h4v1h-4zM38 15h1v1h-1zM43 15h1v1h-1zM46 15h1v1h-1zM48 15h1v1h-1zM0 16h3v1h-3zM5 16h3v1h-3zM9 16h2v1h-2zM13 16h5v1h-5zM19 16h1v1h-1zM21 16h1v1h-1zM23 16h3v1h-3zM28 16h2v1h-2zM31 16h1v1h-1zM33 16h1v1h-1zM35 16h3v1h-3zM40 16h1v1h-1zM42 16h1v1h-1zM44 16h1v1h-1zM46 16h3v1h-3zM1 17h4v1h-4zM8 17h1v1h-1zM14 17h1v1h-1zM16 17h1v1h-1zM22 17h1v1h-1zM24 17h2v1h-2zM32 17h1v1h-1zM34 17h1v1h-1zM40 17h1v1h-1zM42 17h1v1h-1zM46 17h1v1h-1zM4 18h1v1h-1zM6 18h1v1h-1zM9 18h1v1h-1zM12 18h1v1h-1zM15 18h1v1h-1zM24 18h3v1h-3zM29 18h2v1h-2zM33 18h2v1h-2zM36 18h1v1h-1zM39 18h3v1h-3zM43 18h6v1h-6zM1 19h2v1h-2zM4 19h1v1h-1zM8 19h3v1h-3zM13 19h3v1h-3zM17 19h1v1h-1zM21 19h1v1h-1zM23 19h1v1h-1zM27 19h2v1h-2zM30 19h6v1h-6zM37 19h3v1h-3zM48 19h1v1h-1zM0 20h1v1h-1zM2 20h1v1h-1zM6 20h1v1h-1zM9 20h1v1h-1zM11 20h1v1h-1zM14 20h2v1h-2zM20 20h2v1h-2zM24 20h6v1h-6zM33 20h1v1h-1zM36 20h2v1h-2zM42 20h2v1h-2zM48 20h1v1h-1zM0 21h2v1h-2zM3 21h1v1h-1zM5 21h1v1h-1zM8 21h2v1h-2zM11 21h3v1h-3zM20 21h1v1h-1zM22 21h2v1h-2zM25 21h1v1h-1zM28 21h3v1h-3zM33 21h4v1h-4zM38 21h1v1h-1zM40 21h1v1h-1zM42 21h1v1h-1zM44 21h4v1h-4zM0 22h2v1h-2zM4 22h5v1h-5zM10 22h4v1h-4zM15 22h3v1h-3zM20 22h8v1h-8zM29 22h1v1h-1zM31 22h4v1h-4zM36 22h2v1h-2zM40 22h9v1h-9zM1 23h2v1h-2zM4 23h1v1h-1zM8 23h5v1h-5zM14 23h1v1h-1zM18 23h1v1h-1zM22 23h1v1h-1zM26 23h2v1h-2zM30 23h6v1h-6zM40 23h1v1h-1zM44 23h1v1h-1zM46 23h3v1h-3zM1 24h1v1h-1zM4 24h1v1h-1zM6 24h1v1h-1zM8 24h3v1h-3zM12 24h1v1h-1zM18 24h1v1h-1zM21 24h2v1h-2zM24 24h1v1h-1zM26 24h8v1h-8zM36 24h1v1h-1zM38 24h1v1h-1zM40 24h1v1h-1zM42 24h1v1h-1zM44 24h2v1h-2zM47 24h2v1h-2zM3 25h2v1h-2zM8 25h1v1h-1zM10 25h2v1h-2zM13 25h1v1h-1zM15 25h3v1h-3zM19 25h2v1h-2zM22 25h1v1h-1zM26 25h2v1h-2zM30 25h1v1h-1zM37 25h2v1h-2zM40 25h1v1h-1zM44 25h1v1h-1zM0 26h1v1h-1zM2 26h8v1h-8zM11 26h1v1h-1zM19 26h2v1h-2zM22 26h5v1h-5zM28 26h2v1h-2zM31 26h1v1h-1zM33 26h1v1h-1zM36 26h1v1h-1zM38 26h1v1h-1zM40 26h5v1h-5zM47 26h2v1h-2zM2 27h2v1h-2zM7 27h2v1h-2zM10 27h2v1h-2zM13 27h4v1h-4zM19 27h2v1h-2zM24 27h1v1h-1zM26 27h1v1h-1zM29 27h1v1h-1zM33 27h2v1h-2zM38 27h4v1h-4zM44 27h1v1h-1zM46 27h3v1h-3zM1 28h3v1h-3zM5 28h4v1h-4zM10 28h3v1h-3zM14 28h2v1h-2zM17 28h1v1h-1zM19 28h3v1h-3zM23 28h2v1h-2zM26 28h1v1h-1zM29 28h2v1h-2zM32 28h3v1h-3zM36 28h1v1h-1zM39 28h1v1h-1zM41 28h1v1h-1zM43 28h1v1h-1zM46 28h2v1h-2zM0 29h1v1h-1zM2 29h1v1h-1zM8 29h1v1h-1zM12 29h1v1h-1zM15 29h1v1h-1zM18 29h1v1h-1zM28 29h3v1h-3zM32 29h6v1h-6zM39 29h3v1h-3zM46 29h1v1h-1zM1 30h1v1h-1zM3 30h2v1h-2zM6 30h3v1h-3zM12 30h5v1h-5zM18 30h1v1h-1zM20 30h2v1h-2zM23 30h1v1h-1zM25 30h4v1h-4zM32 30h1v1h-1zM34 30h1v1h-1zM36 30h3v1h-3zM41 30h8v1h-8zM0 31h1v1h-1zM5 31h1v1h-1zM7 31h2v1h-2zM10 31h1v1h-1zM13 31h1v1h-1zM19 31h2v1h-2zM22 31h2v1h-2zM27 31h1v1h-1zM30 31h1v1h-1zM32 31h1v1h-1zM35 31h1v1h-1zM37 31h3v1h-3zM43 31h2v1h-2zM47 31h1v1h-1zM0 32h1v1h-1zM2 32h2v1h-2zM6 32h1v1h-1zM10 32h2v1h-2zM19 32h1v1h-1zM21 32h2v1h-2zM25 32h1v1h-1zM27 32h5v1h-5zM33 32h2v1h-2zM36 32h2v1h-2zM39 32h1v1h-1zM42 32h1v1h-1zM44 32h1v1h-1zM48 32h1v1h-1zM3 33h1v1h-1zM5 33h1v1h-1zM7 33h2v1h-2zM11 33h3v1h-3zM15 33h1v1h-1zM18 33h3v1h-3zM24 33h1v1h-1zM27 33h2v1h-2zM30 33h3v1h-3zM34 33h1v1h-1zM38 33h1v1h-1zM44 33h1v1h-1zM46 33h2v1h-2zM2 34h1v1h-1zM5 34h2v1h-2zM8 34h1v1h-1zM10 34h1v1h-1zM12 34h1v1h-1zM17 34h1v1h-1zM20 34h2v1h-2zM26 34h2v1h-2zM30 34h1v1h-1zM32 34h2v1h-2zM36 34h2v1h-2zM39 34h5v1h-5zM45 34h1v1h-1zM47 34h2v1h-2zM0 35h1v1h-1zM4 35h2v1h-2zM8 35h1v1h-1zM10 35h1v1h-1zM13 35h1v1h-1zM15 35h1v1h-1zM17 35h4v1h-4zM25 35h3v1h-3zM29 35h2v1h-2zM33 35h2v1h-2zM39 35h2v1h-2zM46 35h2v1h-2zM0 36h2v1h-2zM3 36h2v1h-2zM6 36h1v1h-1zM9 36h3v1h-3zM15 36h1v1h-1zM18 36h1v1h-1zM21 36h2v1h-2zM25 36h5v1h-5zM32 36h1v1h-1zM35 36h5v1h-5zM42 36h1v1h-1zM47 36h2v1h-2zM3 37h3v1h-3zM8 37h3v1h-3zM13 37h1v1h-1zM15 37h6v1h-6zM22 37h1v1h-1zM24 37h1v1h-1zM26 37h1v1h-1zM30 37h1v1h-1zM32 37h2v1h-2zM37 37h2v1h-2zM40 37h1v1h-1zM42 37h6v1h-6zM1 38h1v1h-1zM5 38h4v1h-4zM11 38h1v1h-1zM13 38h1v1h-1zM17 38h3v1h-3zM24 38h1v1h-1zM27 38h2v1h-2zM31 38h1v1h-1zM33 38h1v1h-1zM36 38h1v1h-1zM38 38h1v1h-1zM42 38h3v1h-3zM46 38h1v1h-1zM48 38h1v1h-1zM1 39h3v1h-3zM8 39h3v1h-3zM14 39h2v1h-2zM17 39h1v1h-1zM20 39h1v1h-1zM22 39h3v1h-3zM26 39h1v1h-1zM29 39h3v1h-3zM33 39h1v1h-1zM37 39h4v1h-4zM44 39h1v1h-1zM46 39h1v1h-1zM48 39h1v1h-1zM0 40h3v1h-3zM6 40h1v1h-1zM9 40h2v1h-2zM12 40h1v1h-1zM14 40h1v1h-1zM16 40h4v1h-4zM22 40h5v1h-5zM29 40h2v1h-2zM32 40h1v1h-1zM36 40h2v1h-2zM39 40h6v1h-6zM46 40h3v1h-3zM8 41h2v1h-2zM14 41h1v1h-1zM22 41h1v1h-1zM26 41h3v1h-3zM30 41h2v1h-2zM33 41h2v1h-2zM36 41h1v1h-1zM40 41h1v1h-1zM44 41h1v1h-1zM46 41h1v1h-1zM0 42h7v1h-7zM8 42h1v1h-1zM10 42h3v1h-3zM17 42h3v1h-3zM21 42h2v1h-2zM24 42h1v1h-1zM26 42h1v1h-1zM28 42h2v1h-2zM32 42h2v1h-2zM37 42h1v1h-1zM40 42h1v1h-1zM42 42h1v1h-1zM44 42h5v1h-5zM0 43h1v1h-1zM6 43h1v1h-1zM8 43h4v1h-4zM13 43h3v1h-3zM19 43h2v1h-2zM22 43h1v1h-1zM26 43h5v1h-5zM35 43h1v1h-1zM37 43h4v1h-4zM44 43h1v1h-1zM47 43h2v1h-2zM0 44h1v1h-1zM2 44h3v1h-3zM6 44h1v1h-1zM8 44h1v1h-1zM11 44h2v1h-2zM15 44h2v1h-2zM18 44h2v1h-2zM21 44h6v1h-6zM28 44h1v1h-1zM33 44h1v1h-1zM36 44h9v1h-9zM48 44h1v1h-1zM0 45h1v1h-1zM2 45h3v1h-3zM6 45h1v1h-1zM8 45h3v1h-3zM17 45h1v1h-1zM19 45h1v1h-1zM21 45h1v1h-1zM23 45h1v1h-1zM26 45h1v1h-1zM30 45h2v1h-2zM33 45h6v1h-6zM41 45h3v1h-3zM45 45h2v1h-2zM48 45h1v1h-1zM0 46h1v1h-1zM2 46h3v1h-3zM6 46h1v1h-1zM9 46h1v1h-1zM11 46h4v1h-4zM18 46h1v1h-1zM23 46h4v1h-4zM28 46h1v1h-1zM31 46h1v1h-1zM33 46h1v1h-1zM35 46h5v1h-5zM41 46h1v1h-1zM44 46h1v1h-1zM47 46h1v1h-1zM0 47h1v1h-1zM6 47h1v1h-1zM9 47h1v1h-1zM11 47h3v1h-3zM15 47h3v1h-3zM19 47h4v1h-4zM24 47h1v1h-1zM28 47h1v1h-1zM33 47h1v1h-1zM37 47h1v1h-1zM41 47h2v1h-2zM44 47h1v1h-1zM46 47h3v1h-3zM0 48h7v1h-7zM8 48h1v1h-1zM11 48h1v1h-1zM14 48h1v1h-1zM16 48h1v1h-1zM18 48h3v1h-3zM22 48h3v1h-3zM26 48h1v1h-1zM29 48h1v1h-1zM33 48h1v1h-1zM35 48h5v1h-5zM43 48h2v1h-2zM48 48h1v1h-1z"/></g></svg></div>
-    </div>
-  </section>
-
-  <details id="advanced">
-    <summary>Avançado (só para quem gosta de detalhes)</summary>
-    <div class="inside">
-      <p>Endereço do programa neste computador. Normalmente você não precisa mexer aqui.</p>
-      <p><input id="endpoint" aria-label="Endereço do programa"> <button id="saveEndpoint" type="button">Usar este endereço</button></p>
-      <p id="advancedSummary">Sem dados técnicos ainda.</p>
-      <pre id="advancedData">—</pre>
-    </div>
-  </details>
-</main>
-<footer>DB Universal · feito para guardar arquivos sem complicação</footer>
+ <footer class="statusbar">
+  <span class="sb"><span class="dot" id="sbDot"></span><span id="sbSync">Procurando a rede…</span></span>
+  <span class="sb" id="sbDownloads">Nenhum download ativo</span>
+  <span class="sb" id="sbRates"></span>
+  <span class="spacer"></span>
+  <button type="button" id="sbPause">Pausar tudo</button>
+ </footer>
+</div>
 
 <div class="modal" id="tutorial" role="dialog" aria-modal="true" aria-labelledby="tutorialTitle">
   <div class="dialog">
-    <div class="icon" id="tutorialIcon" aria-hidden="true">👋</div>
+    <div class="icon" id="tutorialIcon" aria-hidden="true">DB Universal</div>
     <h2 id="tutorialTitle">Bem-vindo!</h2>
     <p id="tutorialText"></p>
     <div class="dots" id="tutorialDots"></div>
@@ -331,7 +655,7 @@ footer{text-align:center;color:var(--muted);padding:28px;border-top:1px solid #f
 
 <div class="modal" id="donateModal" role="dialog" aria-modal="true" aria-labelledby="donateTitle">
   <div class="dialog">
-    <div class="icon" aria-hidden="true">💛</div>
+    <div class="icon" aria-hidden="true">Apoiar o criador</div>
     <h2 id="donateTitle">Ajude o DB Universal a continuar</h2>
     <p>O DB Universal é gratuito e feito por uma pessoa só. Se ele te ajudou, considere doar qualquer valor via Pix — e <b>coloque seu nick na descrição da doação</b> pra eu saber quem apoiou e remover esta mensagem pra você.</p>
     <div id="donateQrWrap"><div class="qr" role="img" aria-label="QR code Pix para doar ao criador"><svg viewBox="0 0 57 57" xmlns="http://www.w3.org/2000/svg"><rect width="57" height="57" fill="#fff"/><g transform="translate(4 4)" fill="#000"><path d="M0 0h7v1h-7zM8 0h1v1h-1zM11 0h1v1h-1zM13 0h1v1h-1zM18 0h1v1h-1zM21 0h3v1h-3zM25 0h2v1h-2zM28 0h3v1h-3zM32 0h1v1h-1zM34 0h2v1h-2zM37 0h1v1h-1zM40 0h1v1h-1zM42 0h7v1h-7zM0 1h1v1h-1zM6 1h1v1h-1zM8 1h2v1h-2zM12 1h3v1h-3zM16 1h1v1h-1zM18 1h1v1h-1zM21 1h4v1h-4zM26 1h1v1h-1zM29 1h4v1h-4zM35 1h6v1h-6zM42 1h1v1h-1zM48 1h1v1h-1zM0 2h1v1h-1zM2 2h3v1h-3zM6 2h1v1h-1zM8 2h3v1h-3zM15 2h1v1h-1zM17 2h1v1h-1zM19 2h8v1h-8zM28 2h1v1h-1zM30 2h2v1h-2zM33 2h3v1h-3zM37 2h1v1h-1zM39 2h2v1h-2zM42 2h1v1h-1zM44 2h3v1h-3zM48 2h1v1h-1zM0 3h1v1h-1zM2 3h3v1h-3zM6 3h1v1h-1zM10 3h1v1h-1zM12 3h5v1h-5zM19 3h2v1h-2zM24 3h1v1h-1zM26 3h3v1h-3zM31 3h2v1h-2zM36 3h1v1h-1zM39 3h1v1h-1zM42 3h1v1h-1zM44 3h3v1h-3zM48 3h1v1h-1zM0 4h1v1h-1zM2 4h3v1h-3zM6 4h1v1h-1zM8 4h1v1h-1zM12 4h2v1h-2zM15 4h2v1h-2zM20 4h7v1h-7zM30 4h4v1h-4zM36 4h2v1h-2zM42 4h1v1h-1zM44 4h3v1h-3zM48 4h1v1h-1zM0 5h1v1h-1zM6 5h1v1h-1zM9 5h7v1h-7zM19 5h1v1h-1zM22 5h1v1h-1zM26 5h1v1h-1zM29 5h1v1h-1zM35 5h1v1h-1zM37 5h2v1h-2zM42 5h1v1h-1zM48 5h1v1h-1zM0 6h7v1h-7zM8 6h1v1h-1zM10 6h1v1h-1zM12 6h1v1h-1zM14 6h1v1h-1zM16 6h1v1h-1zM18 6h1v1h-1zM20 6h1v1h-1zM22 6h1v1h-1zM24 6h1v1h-1zM26 6h1v1h-1zM28 6h1v1h-1zM30 6h1v1h-1zM32 6h1v1h-1zM34 6h1v1h-1zM36 6h1v1h-1zM38 6h1v1h-1zM40 6h1v1h-1zM42 6h7v1h-7zM10 7h1v1h-1zM12 7h1v1h-1zM15 7h8v1h-8zM26 7h3v1h-3zM30 7h2v1h-2zM35 7h1v1h-1zM37 7h2v1h-2zM40 7h1v1h-1zM0 8h1v1h-1zM3 8h10v1h-10zM17 8h2v1h-2zM20 8h1v1h-1zM22 8h7v1h-7zM36 8h2v1h-2zM41 8h1v1h-1zM44 8h1v1h-1zM46 8h3v1h-3zM0 9h1v1h-1zM2 9h1v1h-1zM5 9h1v1h-1zM7 9h1v1h-1zM10 9h1v1h-1zM12 9h5v1h-5zM20 9h1v1h-1zM22 9h3v1h-3zM26 9h2v1h-2zM29 9h2v1h-2zM33 9h3v1h-3zM38 9h1v1h-1zM40 9h1v1h-1zM42 9h2v1h-2zM45 9h2v1h-2zM1 10h1v1h-1zM6 10h3v1h-3zM11 10h8v1h-8zM21 10h1v1h-1zM23 10h3v1h-3zM29 10h1v1h-1zM31 10h7v1h-7zM39 10h3v1h-3zM44 10h1v1h-1zM48 10h1v1h-1zM0 11h1v1h-1zM3 11h3v1h-3zM8 11h1v1h-1zM10 11h1v1h-1zM12 11h3v1h-3zM16 11h1v1h-1zM18 11h2v1h-2zM21 11h2v1h-2zM24 11h2v1h-2zM27 11h1v1h-1zM30 11h1v1h-1zM32 11h1v1h-1zM34 11h1v1h-1zM39 11h6v1h-6zM46 11h2v1h-2zM1 12h1v1h-1zM3 12h2v1h-2zM6 12h2v1h-2zM9 12h2v1h-2zM12 12h5v1h-5zM19 12h4v1h-4zM24 12h2v1h-2zM28 12h1v1h-1zM30 12h1v1h-1zM32 12h3v1h-3zM36 12h3v1h-3zM42 12h3v1h-3zM48 12h1v1h-1zM0 13h3v1h-3zM4 13h2v1h-2zM7 13h2v1h-2zM12 13h1v1h-1zM15 13h2v1h-2zM18 13h1v1h-1zM21 13h2v1h-2zM24 13h4v1h-4zM29 13h3v1h-3zM37 13h2v1h-2zM42 13h1v1h-1zM44 13h2v1h-2zM47 13h1v1h-1zM1 14h1v1h-1zM4 14h1v1h-1zM6 14h1v1h-1zM11 14h2v1h-2zM14 14h4v1h-4zM19 14h3v1h-3zM24 14h1v1h-1zM26 14h2v1h-2zM30 14h1v1h-1zM32 14h1v1h-1zM36 14h1v1h-1zM38 14h4v1h-4zM43 14h2v1h-2zM48 14h1v1h-1zM0 15h2v1h-2zM3 15h3v1h-3zM7 15h3v1h-3zM11 15h1v1h-1zM17 15h3v1h-3zM21 15h1v1h-1zM23 15h1v1h-1zM26 15h1v1h-1zM28 15h2v1h-2zM32 15h4v1h-4zM38 15h1v1h-1zM43 15h1v1h-1zM46 15h1v1h-1zM48 15h1v1h-1zM0 16h3v1h-3zM5 16h3v1h-3zM9 16h2v1h-2zM13 16h5v1h-5zM19 16h1v1h-1zM21 16h1v1h-1zM23 16h3v1h-3zM28 16h2v1h-2zM31 16h1v1h-1zM33 16h1v1h-1zM35 16h3v1h-3zM40 16h1v1h-1zM42 16h1v1h-1zM44 16h1v1h-1zM46 16h3v1h-3zM1 17h4v1h-4zM8 17h1v1h-1zM14 17h1v1h-1zM16 17h1v1h-1zM22 17h1v1h-1zM24 17h2v1h-2zM32 17h1v1h-1zM34 17h1v1h-1zM40 17h1v1h-1zM42 17h1v1h-1zM46 17h1v1h-1zM4 18h1v1h-1zM6 18h1v1h-1zM9 18h1v1h-1zM12 18h1v1h-1zM15 18h1v1h-1zM24 18h3v1h-3zM29 18h2v1h-2zM33 18h2v1h-2zM36 18h1v1h-1zM39 18h3v1h-3zM43 18h6v1h-6zM1 19h2v1h-2zM4 19h1v1h-1zM8 19h3v1h-3zM13 19h3v1h-3zM17 19h1v1h-1zM21 19h1v1h-1zM23 19h1v1h-1zM27 19h2v1h-2zM30 19h6v1h-6zM37 19h3v1h-3zM48 19h1v1h-1zM0 20h1v1h-1zM2 20h1v1h-1zM6 20h1v1h-1zM9 20h1v1h-1zM11 20h1v1h-1zM14 20h2v1h-2zM20 20h2v1h-2zM24 20h6v1h-6zM33 20h1v1h-1zM36 20h2v1h-2zM42 20h2v1h-2zM48 20h1v1h-1zM0 21h2v1h-2zM3 21h1v1h-1zM5 21h1v1h-1zM8 21h2v1h-2zM11 21h3v1h-3zM20 21h1v1h-1zM22 21h2v1h-2zM25 21h1v1h-1zM28 21h3v1h-3zM33 21h4v1h-4zM38 21h1v1h-1zM40 21h1v1h-1zM42 21h1v1h-1zM44 21h4v1h-4zM0 22h2v1h-2zM4 22h5v1h-5zM10 22h4v1h-4zM15 22h3v1h-3zM20 22h8v1h-8zM29 22h1v1h-1zM31 22h4v1h-4zM36 22h2v1h-2zM40 22h9v1h-9zM1 23h2v1h-2zM4 23h1v1h-1zM8 23h5v1h-5zM14 23h1v1h-1zM18 23h1v1h-1zM22 23h1v1h-1zM26 23h2v1h-2zM30 23h6v1h-6zM40 23h1v1h-1zM44 23h1v1h-1zM46 23h3v1h-3zM1 24h1v1h-1zM4 24h1v1h-1zM6 24h1v1h-1zM8 24h3v1h-3zM12 24h1v1h-1zM18 24h1v1h-1zM21 24h2v1h-2zM24 24h1v1h-1zM26 24h8v1h-8zM36 24h1v1h-1zM38 24h1v1h-1zM40 24h1v1h-1zM42 24h1v1h-1zM44 24h2v1h-2zM47 24h2v1h-2zM3 25h2v1h-2zM8 25h1v1h-1zM10 25h2v1h-2zM13 25h1v1h-1zM15 25h3v1h-3zM19 25h2v1h-2zM22 25h1v1h-1zM26 25h2v1h-2zM30 25h1v1h-1zM37 25h2v1h-2zM40 25h1v1h-1zM44 25h1v1h-1zM0 26h1v1h-1zM2 26h8v1h-8zM11 26h1v1h-1zM19 26h2v1h-2zM22 26h5v1h-5zM28 26h2v1h-2zM31 26h1v1h-1zM33 26h1v1h-1zM36 26h1v1h-1zM38 26h1v1h-1zM40 26h5v1h-5zM47 26h2v1h-2zM2 27h2v1h-2zM7 27h2v1h-2zM10 27h2v1h-2zM13 27h4v1h-4zM19 27h2v1h-2zM24 27h1v1h-1zM26 27h1v1h-1zM29 27h1v1h-1zM33 27h2v1h-2zM38 27h4v1h-4zM44 27h1v1h-1zM46 27h3v1h-3zM1 28h3v1h-3zM5 28h4v1h-4zM10 28h3v1h-3zM14 28h2v1h-2zM17 28h1v1h-1zM19 28h3v1h-3zM23 28h2v1h-2zM26 28h1v1h-1zM29 28h2v1h-2zM32 28h3v1h-3zM36 28h1v1h-1zM39 28h1v1h-1zM41 28h1v1h-1zM43 28h1v1h-1zM46 28h2v1h-2zM0 29h1v1h-1zM2 29h1v1h-1zM8 29h1v1h-1zM12 29h1v1h-1zM15 29h1v1h-1zM18 29h1v1h-1zM28 29h3v1h-3zM32 29h6v1h-6zM39 29h3v1h-3zM46 29h1v1h-1zM1 30h1v1h-1zM3 30h2v1h-2zM6 30h3v1h-3zM12 30h5v1h-5zM18 30h1v1h-1zM20 30h2v1h-2zM23 30h1v1h-1zM25 30h4v1h-4zM32 30h1v1h-1zM34 30h1v1h-1zM36 30h3v1h-3zM41 30h8v1h-8zM0 31h1v1h-1zM5 31h1v1h-1zM7 31h2v1h-2zM10 31h1v1h-1zM13 31h1v1h-1zM19 31h2v1h-2zM22 31h2v1h-2zM27 31h1v1h-1zM30 31h1v1h-1zM32 31h1v1h-1zM35 31h1v1h-1zM37 31h3v1h-3zM43 31h2v1h-2zM47 31h1v1h-1zM0 32h1v1h-1zM2 32h2v1h-2zM6 32h1v1h-1zM10 32h2v1h-2zM19 32h1v1h-1zM21 32h2v1h-2zM25 32h1v1h-1zM27 32h5v1h-5zM33 32h2v1h-2zM36 32h2v1h-2zM39 32h1v1h-1zM42 32h1v1h-1zM44 32h1v1h-1zM48 32h1v1h-1zM3 33h1v1h-1zM5 33h1v1h-1zM7 33h2v1h-2zM11 33h3v1h-3zM15 33h1v1h-1zM18 33h3v1h-3zM24 33h1v1h-1zM27 33h2v1h-2zM30 33h3v1h-3zM34 33h1v1h-1zM38 33h1v1h-1zM44 33h1v1h-1zM46 33h2v1h-2zM2 34h1v1h-1zM5 34h2v1h-2zM8 34h1v1h-1zM10 34h1v1h-1zM12 34h1v1h-1zM17 34h1v1h-1zM20 34h2v1h-2zM26 34h2v1h-2zM30 34h1v1h-1zM32 34h2v1h-2zM36 34h2v1h-2zM39 34h5v1h-5zM45 34h1v1h-1zM47 34h2v1h-2zM0 35h1v1h-1zM4 35h2v1h-2zM8 35h1v1h-1zM10 35h1v1h-1zM13 35h1v1h-1zM15 35h1v1h-1zM17 35h4v1h-4zM25 35h3v1h-3zM29 35h2v1h-2zM33 35h2v1h-2zM39 35h2v1h-2zM46 35h2v1h-2zM0 36h2v1h-2zM3 36h2v1h-2zM6 36h1v1h-1zM9 36h3v1h-3zM15 36h1v1h-1zM18 36h1v1h-1zM21 36h2v1h-2zM25 36h5v1h-5zM32 36h1v1h-1zM35 36h5v1h-5zM42 36h1v1h-1zM47 36h2v1h-2zM3 37h3v1h-3zM8 37h3v1h-3zM13 37h1v1h-1zM15 37h6v1h-6zM22 37h1v1h-1zM24 37h1v1h-1zM26 37h1v1h-1zM30 37h1v1h-1zM32 37h2v1h-2zM37 37h2v1h-2zM40 37h1v1h-1zM42 37h6v1h-6zM1 38h1v1h-1zM5 38h4v1h-4zM11 38h1v1h-1zM13 38h1v1h-1zM17 38h3v1h-3zM24 38h1v1h-1zM27 38h2v1h-2zM31 38h1v1h-1zM33 38h1v1h-1zM36 38h1v1h-1zM38 38h1v1h-1zM42 38h3v1h-3zM46 38h1v1h-1zM48 38h1v1h-1zM1 39h3v1h-3zM8 39h3v1h-3zM14 39h2v1h-2zM17 39h1v1h-1zM20 39h1v1h-1zM22 39h3v1h-3zM26 39h1v1h-1zM29 39h3v1h-3zM33 39h1v1h-1zM37 39h4v1h-4zM44 39h1v1h-1zM46 39h1v1h-1zM48 39h1v1h-1zM0 40h3v1h-3zM6 40h1v1h-1zM9 40h2v1h-2zM12 40h1v1h-1zM14 40h1v1h-1zM16 40h4v1h-4zM22 40h5v1h-5zM29 40h2v1h-2zM32 40h1v1h-1zM36 40h2v1h-2zM39 40h6v1h-6zM46 40h3v1h-3zM8 41h2v1h-2zM14 41h1v1h-1zM22 41h1v1h-1zM26 41h3v1h-3zM30 41h2v1h-2zM33 41h2v1h-2zM36 41h1v1h-1zM40 41h1v1h-1zM44 41h1v1h-1zM46 41h1v1h-1zM0 42h7v1h-7zM8 42h1v1h-1zM10 42h3v1h-3zM17 42h3v1h-3zM21 42h2v1h-2zM24 42h1v1h-1zM26 42h1v1h-1zM28 42h2v1h-2zM32 42h2v1h-2zM37 42h1v1h-1zM40 42h1v1h-1zM42 42h1v1h-1zM44 42h5v1h-5zM0 43h1v1h-1zM6 43h1v1h-1zM8 43h4v1h-4zM13 43h3v1h-3zM19 43h2v1h-2zM22 43h1v1h-1zM26 43h5v1h-5zM35 43h1v1h-1zM37 43h4v1h-4zM44 43h1v1h-1zM47 43h2v1h-2zM0 44h1v1h-1zM2 44h3v1h-3zM6 44h1v1h-1zM8 44h1v1h-1zM11 44h2v1h-2zM15 44h2v1h-2zM18 44h2v1h-2zM21 44h6v1h-6zM28 44h1v1h-1zM33 44h1v1h-1zM36 44h9v1h-9zM48 44h1v1h-1zM0 45h1v1h-1zM2 45h3v1h-3zM6 45h1v1h-1zM8 45h3v1h-3zM17 45h1v1h-1zM19 45h1v1h-1zM21 45h1v1h-1zM23 45h1v1h-1zM26 45h1v1h-1zM30 45h2v1h-2zM33 45h6v1h-6zM41 45h3v1h-3zM45 45h2v1h-2zM48 45h1v1h-1zM0 46h1v1h-1zM2 46h3v1h-3zM6 46h1v1h-1zM9 46h1v1h-1zM11 46h4v1h-4zM18 46h1v1h-1zM23 46h4v1h-4zM28 46h1v1h-1zM31 46h1v1h-1zM33 46h1v1h-1zM35 46h5v1h-5zM41 46h1v1h-1zM44 46h1v1h-1zM47 46h1v1h-1zM0 47h1v1h-1zM6 47h1v1h-1zM9 47h1v1h-1zM11 47h3v1h-3zM15 47h3v1h-3zM19 47h4v1h-4zM24 47h1v1h-1zM28 47h1v1h-1zM33 47h1v1h-1zM37 47h1v1h-1zM41 47h2v1h-2zM44 47h1v1h-1zM46 47h3v1h-3zM0 48h7v1h-7zM8 48h1v1h-1zM11 48h1v1h-1zM14 48h1v1h-1zM16 48h1v1h-1zM18 48h3v1h-3zM22 48h3v1h-3zM26 48h1v1h-1zM29 48h1v1h-1zM33 48h1v1h-1zM35 48h5v1h-5zM43 48h2v1h-2zM48 48h1v1h-1z"/></g></svg></div><p>Escaneie com o app do seu banco. Você escolhe o valor.</p></div>
@@ -351,7 +675,7 @@ footer{text-align:center;color:var(--muted);padding:28px;border-top:1px solid #f
 </div>
 <div class="modal" id="editMetaModal" role="dialog" aria-modal="true" aria-labelledby="editMetaTitle">
   <div class="dialog">
-    <div class="icon" aria-hidden="true">🖼️</div>
+    <div class="icon" aria-hidden="true">Capa</div>
     <h2 id="editMetaTitle">Editar capa e descrição</h2>
     <p id="editMetaName"></p>
     <div class="cover-preview" id="editCoverPreview" style="height:170px;margin-bottom:14px">Sem capa</div>
@@ -368,6 +692,8 @@ footer{text-align:center;color:var(--muted);padding:28px;border-top:1px solid #f
   </div>
 </div>
 <div class="toast" id="toast" role="status"></div>
+
+
 
 <script>
 "use strict";
@@ -387,15 +713,32 @@ function hideNotice(){$("#notice").className="notice"}
 async function getJson(path){const r=await fetch(endpoint+path,{cache:"no-store"});if(!r.ok)throw new Error("HTTP "+r.status);return r.json()}
 async function localPost(path,body){const r=await fetch(endpoint+path,{method:"POST",headers:{"Content-Type":"application/json","X-DB-Local-Control":"1"},body:body?JSON.stringify(body):undefined});const data=await r.json().catch(()=>({}));if(!r.ok)throw new Error(data.error||("HTTP "+r.status));return data}
 
+const kindIcons={
+ video:'<rect x="3" y="5" width="18" height="14" rx="2"/><path d="m10 9 5 3-5 3z"/>',
+ musica:'<path d="M9 18V6l10-2v11"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="15" r="2.5"/>',
+ foto:'<rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="9" cy="10" r="1.6"/><path d="m5 19 5-5 3 3 3-3 3 3"/>',
+ documento:'<path d="M7 3h7l4 4v14H7z"/><path d="M14 3v4h4M10 12h5M10 16h5"/>',
+ compactado:'<path d="M5 4h14v16H5z"/><path d="M12 4v3M12 9v2M12 13v2"/>',
+ jogo:'<path d="M7 8h10a5 5 0 0 1 5 5c0 2-1.6 3.5-3.5 3.5-1.2 0-2-.5-2.8-1.3H8.3C7.5 16 6.7 16.5 5.5 16.5 3.6 16.5 2 15 2 13a5 5 0 0 1 5-5Z"/><path d="M7.5 11v4M5.5 13h4"/><circle cx="16" cy="11.5" r=".6"/><circle cx="18" cy="14" r=".6"/>',
+ pasta:'<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
+ arquivo:'<path d="M7 3h7l4 4v14H7z"/><path d="M14 3v4h4"/>'
+};
+function kindIcon(name,size=34){return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${kindIcons[name]||kindIcons.arquivo}</svg>`}
 const kinds=[
- {test:/\.(mp4|mkv|avi|mov|webm)$/i,icon:"🎬",label:"Vídeo",bg:"linear-gradient(135deg,#5b2a86,#b83a6e)"},
- {test:/\.(mp3|wav|flac|ogg|m4a)$/i,icon:"🎵",label:"Música",bg:"linear-gradient(135deg,#14532d,#35d0a5)"},
- {test:/\.(png|jpe?g|gif|webp|bmp|svg)$/i,icon:"🖼️",label:"Foto / imagem",bg:"linear-gradient(135deg,#b45309,#f59e0b)"},
- {test:/\.(pdf|docx?|xlsx?|pptx?|txt|md|odt)$/i,icon:"📄",label:"Documento",bg:"linear-gradient(135deg,#1e40af,#4f8cff)"},
- {test:/\.(zip|rar|7z|tar|gz|iso)$/i,icon:"🗜️",label:"Arquivo compactado",bg:"linear-gradient(135deg,#374151,#6b7280)"},
- {test:/\.(exe|msi|apk|appimage)$/i,icon:"🎮",label:"Programa / jogo",bg:"linear-gradient(135deg,#7c2d12,#ea580c)"}
+ {test:/\.(mp4|mkv|avi|mov|webm)$/i,icon:"video",label:"Vídeo",bg:"#26303f"},
+ {test:/\.(mp3|wav|flac|ogg|m4a)$/i,icon:"musica",label:"Música",bg:"#22332e"},
+ {test:/\.(png|jpe?g|gif|webp|bmp|svg)$/i,icon:"foto",label:"Foto / imagem",bg:"#33302a"},
+ {test:/\.(pdf|docx?|xlsx?|pptx?|txt|md|odt)$/i,icon:"documento",label:"Documento",bg:"#26303f"},
+ {test:/\.(zip|rar|7z|tar|gz|iso)$/i,icon:"compactado",label:"Compactado",bg:"#2b2f38"},
+ {test:/\.(exe|msi|apk|appimage|smc|sfc|nes|gb|gba|n64|z64|md|gen)$/i,icon:"jogo",label:"Jogo / programa",bg:"#2e2a3d"}
 ];
-function kindOf(name){return kinds.find(k=>k.test.test(name))||{icon:"📦",label:"Arquivo",bg:"linear-gradient(135deg,#173756,#2563eb)"}}
+function kindOf(name){return kinds.find(k=>k.test.test(name))||{icon:"arquivo",label:"Arquivo",bg:"#232b38"}}
+function itemKind(item){return item.kind==="folder"?{icon:"pasta",label:"Pasta",bg:"#33302a"}:kindOf(item.title)}
+function coverHtml(item,cls=""){
+ const k=itemKind(item);
+ if(item.cover_url)return `<img class="${cls}" src="${esc(endpoint+item.cover_url)}" alt="Capa de ${esc(item.title)}" loading="lazy" onerror="this.remove()">`;
+ return `<div class="ph" style="background:${k.bg}">${kindIcon(k.icon)}<span class="ph-title">${esc(prettyName(item.title))}</span></div>`;
+}
 function prettyName(name){return name.replace(/\.[^.]+$/,"").replace(/[-_]+/g," ").trim()||name}
 
 function starsHtml(item){
@@ -403,46 +746,149 @@ function starsHtml(item){
  const full=Math.round(item.rating_average);
  return `<span class="stars">${"★".repeat(full)}<span class="off">${"☆".repeat(5-full)}</span></span>`;
 }
-function cardHtml(item,library=false){
- const k=item.kind==="folder"?{icon:"📁",label:"Pasta",bg:"linear-gradient(135deg,#854d0e,#eab308)"}:kindOf(item.title),ready=item.availability_percent>=100;
+function downloadAction(item){
+ const d=downloads.get(item.content_hash);
+ if(d&&d.done)return `<button data-download="${item.content_hash}">Baixar de novo</button>`;
+ if(d&&d.paused)return `<button class="primary" data-resume="${item.content_hash}">Continuar download</button>`;
+ if(d)return `<button data-pause-download="${item.content_hash}">Pausar download</button>`;
+ return `<button class="primary" data-download="${item.content_hash}">Baixar</button>`;
+}
+function progressHtml(item){
  const d=downloads.get(item.content_hash);
  const pct=d&&d.total?Math.round(d.next/d.total*100):0;
- let action;
- if(d&&d.done)action=`<button data-download="${item.content_hash}">Baixar de novo</button>`;
- else if(d&&d.paused)action=`<button class="primary" data-resume="${item.content_hash}">Continuar download</button>`;
- else if(d)action=`<button data-pause-download="${item.content_hash}">Pausar download</button>`;
- else action=`<button class="primary" data-download="${item.content_hash}">⬇ Baixar</button>`;
- return `<article class="card">
-  <div class="cover" style="background:${k.bg}">${item.cover_url?`<img src="${esc(endpoint+item.cover_url)}" alt="Capa de ${esc(item.title)}" loading="lazy" onerror="this.remove()">`:`<span class="big" aria-hidden="true">${k.icon}</span>`}<span class="kind">${k.label}</span></div>
+ return `<div class="progress ${d?"show":""}"><small>${d?(d.done?"Download concluído":(d.paused?"Pausado em ":"Baixando… ")+pct+"%"):""}</small><div class="track"><div class="fill" style="width:${d&&d.done?100:pct}%"></div></div></div>`;
+}
+function rateHtml(item){
+ return `<div class="rate" aria-label="Avaliar ${esc(item.title)}"><span>Sua nota:</span>${[1,2,3,4,5].map(n=>`<button type="button" data-rate="${item.content_hash}" data-stars="${n}" class="${item.my_rating&&n<=item.my_rating?"on":""}" title="${n} estrela(s)">${item.my_rating&&n<=item.my_rating?"★":"☆"}</button>`).join("")}</div>`;
+}
+function cardHtml(item){
+ const k=itemKind(item),ready=item.availability_percent>=100;
+ return `<article class="card" data-open-item="${item.content_hash}" tabindex="0" role="button" aria-label="Abrir ${esc(item.title)}">
+  <div class="cover">${coverHtml(item)}<span class="kind">${k.label}</span>${item.remote?`<span class="net">Na rede</span>`:""}</div>
   <div class="card-body">
    <h3>${esc(prettyName(item.title))}</h3>
    ${item.description?`<div class="desc">${esc(item.description)}</div>`:""}
-   <div class="meta">${esc(item.title)} · ${bytes(item.size)}</div>
-   <div>${starsHtml(item)} <span class="meta">${item.rating_count?item.rating_average.toFixed(1).replace(".",",")+" · "+item.rating_count+(item.rating_count===1?" avaliação":" avaliações"):"Sem avaliações ainda"}</span></div>
-   <div class="meta" title="Contagem deste computador: ${item.downloads_local||0} baixado(s) nesta tela e ${item.downloads_served||0} entregue(s) por completo a outras pessoas">⬇ ${item.downloads||0} download(s) neste computador</div>
-   <div class="meta">🗂️ Cópias na rede: ${item.copies_on_network||0} computador(es) guardam este item (meta ${item.replica_target||3})${item.auto_replica?" · cópia automática neste PC ✓":""}${item.publisher_pro_level?` · <span class="pro-badge">⭐ ${esc(item.publisher_pro_label)}</span> de quem guarda`:""}</div>
-   <div class="rate" aria-label="Avaliar ${esc(item.title)}"><span>Sua nota:</span>${[1,2,3,4,5].map(n=>`<button type="button" data-rate="${item.content_hash}" data-stars="${n}" class="${item.my_rating&&n<=item.my_rating?"on":""}" title="${n} estrela(s)">${item.my_rating&&n<=item.my_rating?"★":"☆"}</button>`).join("")}</div>
-   <div class="${ready||item.remote?"ready":"missing"}">${item.remote?"🌐 Na rede, pronto para baixar":ready?"✓ Pronto para baixar":"⚠ Faltando pedaços ("+Math.round(item.availability_percent)+"%)"}</div>
-   <div class="meta">${item.remote?"Guardado em outro computador da rede":library?"Guardado neste computador":"Disponível na sua biblioteca"}</div>
-   <div class="progress ${d?"show":""}"><small>${d?(d.done?"Download concluído ✓":(d.paused?"Pausado em ":"Baixando… ")+pct+"%"):""}</small><div class="track"><div class="fill" style="width:${d&&d.done?100:pct}%"></div></div></div>
-   <div class="grow"></div>${item.can_edit_meta?`<button data-edit-meta="${item.content_hash}" type="button">🖼️ Editar capa e descrição</button>`:""}${action}
+   <div>${starsHtml(item)} <span class="meta">${item.rating_count?item.rating_average.toFixed(1).replace(".",",")+" · "+item.rating_count+(item.rating_count===1?" avaliação":" avaliações"):"Sem avaliações"}</span></div>
+   <div class="meta">${bytes(item.size)} · ${item.downloads||0} download(s) · ${item.copies_on_network||0} cópia(s) na rede</div>
+   <div class="${ready||item.remote?"ready":"missing"}">${item.remote?"Na rede, pronto para baixar":ready?"Pronto para baixar":"Faltando pedaços ("+Math.round(item.availability_percent)+"%)"}</div>
+   ${progressHtml(item)}
+   <div class="grow"></div>
+   <div class="card-actions">${downloadAction(item)}</div>
   </div></article>`;
+}
+function bindActions(){
+ document.querySelectorAll("[data-download]").forEach(b=>b.onclick=e=>{e.stopPropagation();startDownload(b.dataset.download)});
+ document.querySelectorAll("[data-pause-download]").forEach(b=>b.onclick=e=>{e.stopPropagation();const d=downloads.get(b.dataset.pauseDownload);if(d){d.paused=true;draw()}});
+ document.querySelectorAll("[data-resume]").forEach(b=>b.onclick=e=>{e.stopPropagation();const d=downloads.get(b.dataset.resume);if(d){d.paused=false;runDownload(b.dataset.resume)}});
+ document.querySelectorAll("[data-edit-meta]").forEach(b=>b.onclick=e=>{e.stopPropagation();openEditMeta(b.dataset.editMeta)});
+ document.querySelectorAll("[data-open-item]").forEach(c=>{
+  c.onclick=()=>openDetail(c.dataset.openItem);
+  c.onkeydown=e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();openDetail(c.dataset.openItem)}};
+ });
+ document.querySelectorAll("[data-lib-item]").forEach(b=>b.onclick=()=>{selectedLibrary=b.dataset.libItem;draw()});
+ document.querySelectorAll("[data-rate]").forEach(b=>b.onclick=async e=>{
+  e.stopPropagation();
+  try{await localPost("/local/v1/rate",{content_hash:b.dataset.rate,stars:Number(b.dataset.stars)});
+   toast("Nota salva: "+b.dataset.stars+" estrela(s). Obrigado!");refresh();}
+  catch(err){notice("Não consegui salvar sua nota: "+err.message,"bad")}
+ });
+}
+let selectedLibrary=null,detailHash=null;
+function openDetail(hash){
+ detailHash=hash;drawDetail();showScreen("detalhe");
+}
+function drawDetail(){
+ const item=items.find(x=>x.content_hash===detailHash);const area=$("#detailArea");
+ if(!item){area.innerHTML=`<div class="empty"><strong>Item não encontrado</strong>Ele pode ter sido despublicado.</div>`;return}
+ const k=itemKind(item),ready=item.availability_percent>=100;
+ area.innerHTML=`
+  <div class="detail-hero">${item.cover_url?`<img class="bg" src="${esc(endpoint+item.cover_url)}" alt="Capa de ${esc(item.title)}" onerror="this.remove()">`:`<div class="ph" style="position:absolute;inset:0;background:${k.bg};display:grid;place-items:center;color:#8fa0b8">${kindIcon(k.icon,72)}</div>`}
+   <div class="shade"></div>
+   <div class="detail-hero-body"><span class="featured-tag">${k.label}${item.remote?" · na rede":" · neste computador"}</span>
+   <h2>${esc(prettyName(item.title))}</h2>
+   <div>${starsHtml(item)} <span class="meta">${item.rating_count?item.rating_average.toFixed(1).replace(".",",")+" · "+item.rating_count+" avaliação(ões)":"Sem avaliações ainda"}</span></div></div>
+  </div>
+  <div class="detail-cols">
+   <div class="panel"><h3>Sobre</h3>
+    <p>${item.description?esc(item.description):"Quem publicou ainda não escreveu uma descrição."}</p>
+    ${rateHtml(item)}
+    <p class="${ready||item.remote?"ready":"missing"}">${item.remote?"Guardado em outro computador da rede, pronto para baixar":ready?"Pronto para baixar":"Faltando pedaços ("+Math.round(item.availability_percent)+"%)"}</p>
+    ${progressHtml(item)}
+   </div>
+   <div>
+    <div class="detail-actions">${downloadAction(item)}${item.can_edit_meta?`<button data-edit-meta="${item.content_hash}" type="button">Editar capa e descrição</button>`:""}</div>
+    <div class="panel"><h3>Detalhes</h3><dl class="kv">
+     <dt>Arquivo</dt><dd>${esc(item.title)}</dd>
+     <dt>Tamanho</dt><dd>${bytes(item.size)}</dd>
+     <dt>Downloads</dt><dd>${item.downloads||0} neste computador</dd>
+     <dt>Cópias na rede</dt><dd>${item.copies_on_network||0} computador(es) · meta ${item.replica_target||3}</dd>
+     ${item.auto_replica?`<dt>Cópia automática</dt><dd>neste PC</dd>`:""}
+     <dt>Quem publicou</dt><dd>${item.publisher_public_key?`<button type="button" class="nick-link" data-open-profile="${esc(item.publisher_public_key)}">${esc(item.publisher_nick||"ver perfil")}</button> <span class="level-badge">Nv ${item.publisher_level||1}</span>${item.publisher_pro_level?` <span class="pro-badge">⭐ ${esc(item.publisher_pro_label)}</span>`:""}`:"—"}</dd>
+     <dt>Disponibilidade</dt><dd>${Math.round(item.availability_percent)}%</dd>
+    </dl></div>
+   </div>
+  </div>`;
+ bindActions();
+}
+function drawLibrary(){
+ const libItems=items.filter(x=>!x.remote);
+ const box=$("#library");
+ if(!libItems.length){box.innerHTML=`<div class="empty"><strong>Nada por aqui ainda</strong>Quando um arquivo estiver guardado neste PC, ele aparece aqui. Adicione um na área “Adicionar” ou baixe da Loja.</div>`;return}
+ if(!libItems.some(x=>x.content_hash===selectedLibrary))selectedLibrary=libItems[0].content_hash;
+ const item=libItems.find(x=>x.content_hash===selectedLibrary);
+ const k=itemKind(item);
+ box.innerHTML=`<div class="lib-layout">
+  <div class="lib-list">${libItems.map(x=>`<button type="button" class="lib-item ${x.content_hash===selectedLibrary?"active":""}" data-lib-item="${x.content_hash}">
+    <span class="lib-thumb">${x.cover_url?`<img src="${esc(endpoint+x.cover_url)}" alt="" loading="lazy" onerror="this.remove()">`:kindIcon(itemKind(x).icon,20)}</span>
+    <span><span class="t">${esc(prettyName(x.title))}</span><br><span class="s">${bytes(x.size)} · ${itemKind(x).label}</span></span>
+   </button>`).join("")}</div>
+  <div class="lib-detail">
+   <div class="lib-cover">${item.cover_url?`<img src="${esc(endpoint+item.cover_url)}" alt="Capa de ${esc(item.title)}" onerror="this.remove()">`:`<div class="ph" style="background:${k.bg}">${kindIcon(k.icon,56)}</div>`}</div>
+   <h3>${esc(prettyName(item.title))}</h3>
+   <p class="meta">${esc(item.title)} · ${bytes(item.size)} · guardado neste computador</p>
+   ${item.description?`<p>${esc(item.description)}</p>`:""}
+   <div>${starsHtml(item)} <span class="meta">${item.rating_count?item.rating_average.toFixed(1).replace(".",",")+" · "+item.rating_count+" avaliação(ões)":"Sem avaliações ainda"}</span></div>
+   ${rateHtml(item)}
+   <p class="meta">${item.downloads||0} download(s) neste computador · ${item.copies_on_network||0} cópia(s) na rede (meta ${item.replica_target||3})${item.auto_replica?" · cópia automática neste PC":""}</p>
+   ${progressHtml(item)}
+   <div class="card-actions" style="max-width:420px">${downloadAction(item)}${item.can_edit_meta?`<button data-edit-meta="${item.content_hash}" type="button">Editar capa e descrição</button>`:""}</div>
+  </div></div>`;
+}
+function drawStoreExtras(list,searching){
+ const featured=$("#featured"),rows=$("#storeRows"),allHead=$("#allHead");
+ if(searching||!items.length){featured.innerHTML="";rows.innerHTML="";allHead.innerHTML=`<h3>${searching?"Resultados da busca":"Todos os itens"}</h3>`;return}
+ const byDownloads=[...items].sort((a,b)=>(b.downloads||0)-(a.downloads||0));
+ const top=byDownloads.find(x=>x.cover_url)||byDownloads[0];
+ const k=itemKind(top);
+ featured.innerHTML=`<div class="featured" data-open-item="${top.content_hash}" tabindex="0" role="button" aria-label="Destaque: ${esc(top.title)}">
+   ${top.cover_url?`<img class="bg" src="${esc(endpoint+top.cover_url)}" alt="Capa de ${esc(top.title)}" onerror="this.remove()">`:`<div class="ph" style="position:absolute;inset:0;background:${k.bg};display:grid;place-items:center;color:#5f7089">${kindIcon(k.icon,110)}</div>`}
+   <div class="shade"></div>
+   <div class="featured-body"><span class="featured-tag">Em destaque</span>
+    <h3>${esc(prettyName(top.title))}</h3>
+    ${top.description?`<div class="desc">${esc(top.description)}</div>`:""}
+    <div class="meta">${k.label} · ${bytes(top.size)} · ${top.downloads||0} download(s)${top.rating_count?" · nota "+top.rating_average.toFixed(1).replace(".",","):""}</div>
+    <div class="featured-actions">${downloadAction(top)}<button type="button" data-open-item="${top.content_hash}">Ver detalhes</button></div>
+   </div></div>`;
+ const rowDefs=[
+  ["Em alta",byDownloads],
+  ["Melhor avaliados",[...items].sort((a,b)=>((b.rating_average||0)-(a.rating_average||0))||((b.rating_count||0)-(a.rating_count||0)))],
+  ["Recentes na rede",[...items].reverse()],
+ ];
+ rows.innerHTML=rowDefs.filter(([,l])=>l.length>1).map(([title,l])=>`
+  <div class="row-block"><div class="row-head"><h3>${title}</h3><span>${l.length} item(ns)</span></div>
+  <div class="row-scroll">${l.slice(0,12).map(x=>cardHtml(x)).join("")}</div></div>`).join("");
+ allHead.innerHTML=`<h3>Todos os itens</h3><span>${list.length} item(ns)</span>`;
 }
 function draw(){
  const q=$("#search").value.trim().toLowerCase();let list=items.filter(x=>x.title.toLowerCase().includes(q)||(x.description||"").toLowerCase().includes(q));
  const sort=$("#sort").value;list.sort((a,b)=>sort==="size"?b.size-a.size:sort==="ready"?b.availability_percent-a.availability_percent:sort==="rating"?((b.rating_average||0)-(a.rating_average||0)||(b.rating_count||0)-(a.rating_count||0)):sort==="downloads"?(b.downloads||0)-(a.downloads||0):a.title.localeCompare(b.title,"pt-BR"));
- $("#catalog").innerHTML=list.length?list.map(x=>cardHtml(x)).join(""):`<div class="empty"><strong>${items.length?"Nada com esse nome":"Nenhum arquivo ainda"}</strong>${items.length?"Tente outra busca.":"Adicione o primeiro arquivo aqui embaixo — leva menos de um minuto."}</div>`;
- const localItems=items.filter(x=>!x.remote);$("#library").innerHTML=localItems.length?localItems.map(x=>cardHtml(x,true)).join(""):`<div class="empty"><strong>Nada por aqui ainda</strong>Quando um arquivo estiver guardado neste PC, ele aparece aqui.</div>`;
+ $("#catalog").innerHTML=list.length?list.map(x=>cardHtml(x)).join(""):`<div class="empty"><strong>${items.length?"Nada com esse nome":"Nenhum arquivo ainda"}</strong>${items.length?"Tente outra busca.":"Adicione o primeiro arquivo na área Adicionar — leva menos de um minuto."}</div>`;
+ drawStoreExtras(list,!!q);
+ drawLibrary();
+ if(detailHash&&document.querySelector('[data-screen="detalhe"]').classList.contains("active"))drawDetail();
  $("#catalogSummary").textContent=items.length===1?"1 arquivo disponível.":items.length+" arquivos disponíveis.";
- document.querySelectorAll("[data-download]").forEach(b=>b.onclick=()=>startDownload(b.dataset.download));
- document.querySelectorAll("[data-pause-download]").forEach(b=>b.onclick=()=>{const d=downloads.get(b.dataset.pauseDownload);if(d){d.paused=true;draw()}});
- document.querySelectorAll("[data-resume]").forEach(b=>b.onclick=()=>{const d=downloads.get(b.dataset.resume);if(d){d.paused=false;runDownload(b.dataset.resume)}});
- document.querySelectorAll("[data-edit-meta]").forEach(b=>b.onclick=()=>openEditMeta(b.dataset.editMeta));
- document.querySelectorAll("[data-rate]").forEach(b=>b.onclick=async()=>{
-  try{await localPost("/local/v1/rate",{content_hash:b.dataset.rate,stars:Number(b.dataset.stars)});
-   toast("Nota salva: "+b.dataset.stars+" estrela(s) ★ Obrigado!");refresh();}
-  catch(e){notice("Não consegui salvar sua nota: "+e.message,"bad")}
- });
+ bindActions();
+ updateStatusBar();
 }
 async function sha256Hex(buffer){
  if(!crypto?.subtle)return null;
@@ -567,15 +1013,30 @@ async function dirHandleFor(root,path,create){
  return dir;
 }
 
+function updateStatusBar(){
+ const active=[...downloads.values()].filter(d=>!d.done);
+ $("#sbDownloads").textContent=active.length?active.length+" download(s) ativo(s)":"Nenhum download ativo";
+ const nick=($("#chatNick").value||"").trim();
+ if(nick){$("#topNick").textContent=nick;$("#topAvatar").textContent=nick[0].toUpperCase()}
+ const bal=$("#creditBalance").textContent;
+ if(bal&&bal!=="—")$("#topCredits").textContent=bal;
+ if(proData&&proData.status&&proData.status.level)
+  $("#topPro").innerHTML=`<span class="pro-badge">${esc(proData.status.label)}</span>`;
+}
 function drawStatus(){
  const s=localStatus;if(!s)return;
+ $("#sbDot").className="dot on";
+ $("#sbSync").textContent=s.paused?"Pausado por você":({sincronizado:"Rede sincronizada",sincronizando:"Sincronizando…",aguardando:"Procurando a rede…",pausado:"Pausado por você"}[s.sync_state]||"Funcionando");
+ setTimeout(()=>{$("#sbRates").textContent="enviando "+$("#uploadValue").textContent+" · baixando "+$("#downloadValue").textContent},0);
+ $("#sbPause").textContent=s.paused?"Continuar tudo":"Pausar tudo";
+ updateStatusBar();
  $("#statusDot").className="dot on";
  $("#statusText").textContent=s.paused?"Pausado por você":"Funcionando";
  const syncLabels={sincronizado:"✓ Rede sincronizada",sincronizando:"↻ Sincronizando…",aguardando:"Procurando a rede…",pausado:"Pausado por você"};
  $("#syncValue").textContent=syncLabels[s.sync_state]||"—";
  $("#syncHint").textContent=s.last_sync_at?"última sincronização às "+new Date(s.last_sync_at*1000).toLocaleTimeString("pt-BR"):"loja, votos e chat se espalham sozinhos";
  const pause=$("#pauseButton");pause.disabled=false;
- pause.textContent=s.paused?"▶ Continuar tudo":"⏸ Pausar tudo";
+ pause.textContent=s.paused?"Continuar tudo":"Pausar tudo";
  pause.className=s.paused?"primary":"danger";
  $("#ramValue").textContent=s.process_ram_bytes==null?"Não medido":bytes(s.process_ram_bytes);
  $("#ramHint").textContent=s.process_ram_bytes==null?"este sistema não informou a memória":"usada pelo programa agora";
@@ -603,7 +1064,7 @@ function drawAdmin(){
  if(!adminData){area.innerHTML=`<div class="empty"><strong>Administração indisponível</strong>Abra o programa neste computador para ver os ADMs e as votações.</div>`;return}
  const a=adminData;
  const roleText=a.my_role==="master"?"Você é o ADM master (fundador) 👑":a.my_role==="adm"?"Você é ADM do conselho 🗳️":"Você está vendo como usuário comum: pode acompanhar tudo, mas quem vota são os ADMs.";
- const council=a.council.length?a.council.map(m=>`<span class="adm-chip">${esc(m.member_id)}${m.pro_level?` <span class="pro-badge">⭐ ${esc(m.pro_label)}</span>`:""}${m.is_master?" 👑":""}${m.is_me?" (você)":""} <small>${esc(m.key_short)}…</small></span>`).join(""):`<p>Nenhum ADM no conselho ainda. ${a.master_is_me?"Adicione pessoas de confiança com uma proposta abaixo; com pelo menos 2 ADMs além de você, ative o conselho e as decisões passam a ser por votação.":""}</p>`;
+ const council=a.council.length?a.council.map(m=>`<span class="adm-chip">${avatarHtml(m.nick||m.member_id,m.avatar_url,"sm")} <button type="button" class="nick-link" data-open-profile="${esc(m.public_key||"")}">${esc(m.nick||m.member_id)}</button> <span class="level-badge">Nv ${m.level||1}</span>${m.pro_level?` <span class="pro-badge">⭐ ${esc(m.pro_label)}</span>`:""}${m.is_master?" 👑":""}${m.is_me?" (você)":""} <small>${esc(m.key_short)}…</small></span>`).join(""):`<p>Nenhum ADM no conselho ainda. ${a.master_is_me?"Adicione pessoas de confiança com uma proposta abaixo; com pelo menos 2 ADMs além de você, ative o conselho e as decisões passam a ser por votação.":""}</p>`;
  const proposals=a.proposals.length?a.proposals.map(pr=>{
   const canVote=a.can_vote&&pr.status==="open"&&pr.my_vote==null;
   const myVote=pr.my_vote==null?"":`<p>Seu voto: <b>${pr.my_vote?"a favor ✓":"contra ✗"}</b></p>`;
@@ -875,7 +1336,7 @@ $("#clearCover").onclick=()=>{
  pendingCoverBlob=null;
  if(pendingCoverUrl)URL.revokeObjectURL(pendingCoverUrl);
  pendingCoverUrl=null;
- showCoverPreview($("#coverPreview"),null,"Sem capa — fundo colorido da loja");
+ showCoverPreview($("#coverPreview"),null,"Sem capa");
  $("#clearCover").hidden=true;
 };
 async function applyPendingMeta(contentHash){
@@ -885,7 +1346,7 @@ async function applyPendingMeta(contentHash){
  if(pendingCoverBlob)body.cover_base64=await blobToBase64(pendingCoverBlob);
  await localPost("/local/v1/item-meta",body);
  $("#clearCover").click();$("#itemDescription").value="";
- toast("Capa e descrição publicadas na loja 🖼️");
+ toast("Capa e descrição publicadas na loja.");
 }
 
 // Editar capa/descrição de item já publicado (só quem publicou).
@@ -896,7 +1357,7 @@ function openEditMeta(hash){
  if(editingPreviewUrl)URL.revokeObjectURL(editingPreviewUrl);editingPreviewUrl=null;
  $("#editMetaName").textContent=item.title;
  $("#editDescription").value=item.description||"";
- showCoverPreview($("#editCoverPreview"),item.cover_url?endpoint+item.cover_url:null,"Sem capa — fundo colorido da loja");
+ showCoverPreview($("#editCoverPreview"),item.cover_url?endpoint+item.cover_url:null,"Sem capa");
  $("#editMetaModal").classList.add("show");
 }
 $("#editChooseCover").onclick=()=>$("#editCoverInput").click();
@@ -911,7 +1372,7 @@ $("#editCoverInput").onchange=async()=>{
 };
 $("#editRemoveCover").onclick=()=>{
  editingCoverBlob=null;editingRemoveCover=true;
- showCoverPreview($("#editCoverPreview"),null,"Sem capa — fundo colorido da loja");
+ showCoverPreview($("#editCoverPreview"),null,"Sem capa");
 };
 $("#editMetaCancel").onclick=()=>$("#editMetaModal").classList.remove("show");
 $("#editMetaModal").addEventListener("click",e=>{if(e.target.id==="editMetaModal")$("#editMetaModal").classList.remove("show")});
@@ -922,7 +1383,7 @@ $("#editMetaSave").onclick=async()=>{
   if(editingCoverBlob)body.cover_base64=await blobToBase64(editingCoverBlob);
   await localPost("/local/v1/item-meta",body);
   $("#editMetaModal").classList.remove("show");
-  toast("Capa e descrição atualizadas 🖼️");refresh();
+  toast("Capa e descrição atualizadas.");refresh();
  }catch(e){notice("Não consegui salvar: "+e.message,"bad")}
 };
 
@@ -1109,15 +1570,15 @@ function drawChat(){
  const banner=$("#officialNotice");
  if(!chatData){box.innerHTML=`<p class="meta">Chat indisponível: abra o programa neste computador.</p>`;if(banner)banner.hidden=true;return}
  const c=chatData;
- if(c.notice&&banner){banner.hidden=false;banner.innerHTML=`📢 <b>Aviso oficial</b> · ${esc(c.notice.nick)} · ${chatTime(c.notice.created_at)}<br>${esc(c.notice.text)}`}
+ if(c.notice&&banner){banner.hidden=false;banner.innerHTML=`<b>Aviso oficial</b> · ${esc(c.notice.nick)} · ${chatTime(c.notice.created_at)}<br>${esc(c.notice.text)}`}
  else if(banner)banner.hidden=true;
  const noticeBox=$("#chatNotice");
- if(c.notice){noticeBox.hidden=false;noticeBox.innerHTML=`📌 <b>Aviso oficial</b> · ${esc(c.notice.nick)} · ${chatTime(c.notice.created_at)}<br>${esc(c.notice.text)}`}
+ if(c.notice){noticeBox.hidden=false;noticeBox.innerHTML=`<b>Aviso oficial</b> · ${esc(c.notice.nick)} · ${chatTime(c.notice.created_at)}<br>${esc(c.notice.text)}`}
  else noticeBox.hidden=true;
  $("#chatTabAdms").hidden=!c.i_am_adm;
  if(!c.i_am_adm&&chatRoom==="adms")chatRoom="geral";
- $("#chatTabGeral").className=chatRoom==="geral"?"primary":"";
- $("#chatTabAdms").className=chatRoom==="adms"?"primary":"";
+ $("#chatTabGeral").classList.toggle("active",chatRoom==="geral");$("#chatRoomName").textContent=chatRoom==="geral"?"Geral":"ADMs";
+ $("#chatTabAdms").classList.toggle("active",chatRoom==="adms");
  $("#chatNoticeButton").hidden=!c.i_am_adm;
  const nickInput=$("#chatNick");
  if(c.nick&&document.activeElement!==nickInput)nickInput.value=c.nick;
@@ -1134,7 +1595,7 @@ function drawChat(){
    </span>`:"";
   const localMute=m.mine?"":`<span class="chat-mod"><button type="button" data-chat-mute-local="${esc(m.public_key)}" title="Esconder as mensagens desta pessoa só neste computador">${(c.muted_local||[]).includes(m.public_key)?"🔊 Mostrar pra mim":"🔇 Silenciar pra mim"}</button></span>`;
   return `<div class="chat-msg${m.mine?" mine":""}${m.removed?" removed":""}">
-   <div class="chat-head"><b>${esc(m.nick)}</b>${m.author_pro_level?` <span class="pro-badge" title="Ajuda a rede com prova assinada">⭐ ${esc(m.author_pro_label)}</span>`:""}${m.author_is_adm?` <span class="chat-adm-badge">ADM</span>`:""} <span class="meta">#${esc(m.node_short)} · ${chatTime(m.created_at)}</span>${mod}${localMute}</div>
+   <div class="chat-head">${avatarHtml(m.nick,m.author_avatar_url,"sm")}<button type="button" class="nick-link" data-open-profile="${esc(m.public_key)}" title="Ver perfil, nível e conquistas">${esc(m.nick)}</button> <span class="level-badge">Nv ${m.author_level||1}</span>${m.author_pro_level?` <span class="pro-badge" title="Ajuda a rede com prova assinada">⭐ ${esc(m.author_pro_label)}</span>`:""}${m.author_is_adm?` <span class="chat-adm-badge">ADM</span>`:""} <span class="meta">#${esc(m.node_short)} · ${chatTime(m.created_at)}</span>${mod}${localMute}</div>
    <div class="chat-text">${esc(m.text)}</div>
   </div>`}).join(""):`<p class="meta">${chatRoom==="adms"?"Nenhuma mensagem dos ADMs ainda. Esta sala é cifrada: só ADM lê.":"Nenhuma mensagem ainda. Seja a primeira pessoa a falar! 👋"}</p>`;
  box.scrollTop=box.scrollHeight;
@@ -1198,24 +1659,25 @@ setInterval(loadChat,15000);
 
 // Mini tutorial de boas-vindas.
 const tutorialSteps=[
- {icon:"👋",title:"Bem-vindo ao DB Universal!",text:"Pense nele como uma loja dos seus próprios arquivos: tudo guardado, fácil de achar e de baixar de novo, sem comandos e sem palavras difíceis."},
- {icon:"🛍️",title:"Na Loja você baixa",text:"Cada cartão é um arquivo guardado. Aperte o botão verde Baixar e ele vem para o seu computador, conferido pedaço por pedaço. Dá para pausar e continuar depois."},
- {icon:"📦",title:"Adicionar é arrastar",text:"Solte um arquivo ou uma pasta inteira na área “Adicionar” ou aperte Escolher arquivo/pasta. O DB prepara, confere e coloca na sua biblioteca automaticamente, com as subpastas nos lugares."},
- {icon:"🖼️",title:"Capa igual loja de jogos",text:"Ao adicionar um arquivo ou pasta, você pode escolher uma imagem de capa e uma descrição curta. Elas aparecem no cartão da Loja pra todo mundo — e dá pra trocar depois no botão “Editar capa e descrição”."},
- {icon:"🖥️",title:"Você manda no seu PC",text:"No topo, “Meu PC” mostra memória, espaço em disco e velocidade. Você escolhe quanto espaço o DB pode usar e pode pausar tudo com um clique."},
- {icon:"⭐",title:"Créditos: ajudar rende prioridade",text:"Quando seu computador entrega pedaços de arquivo para outras pessoas, você ganha créditos. Baixar gasta créditos; sem saldo o download vai pela fila lenta, nunca trava. Crédito não é dinheiro."},
- {icon:"🤝",title:"Como os computadores se acham",text:"Servidores de encontro só apresentam os computadores uns aos outros pela internet — não guardam seus arquivos. Seu PC usa vários ao mesmo tempo: se um cair, os outros continuam. Dá pra adicionar mais na área “Servidores de encontro”."},
- {icon:"🗳️",title:"Administração é votação",text:"Na área Administração você vê quem são os ADMs, as propostas em votação e o histórico de decisões. Decisão importante só vale com votos suficientes dos ADMs — ninguém manda sozinho."},
- {icon:"💬",title:"Chat da comunidade",text:"Na área Chat você conversa com todo mundo, sem servidor central: as mensagens viajam entre os computadores e são assinadas pelo seu nick. ADMs têm uma sala cifrada só deles e cuidam da moderação: apagar mensagem ofensiva, silenciar e banir do chat."},
- {icon:"💛",title:"Gratuito, com doação voluntária",text:"O DB é feito por uma pessoa só. Se ele te ajudar, você pode doar qualquer valor via Pix na área “Apoiar o criador” — coloque seu nick na doação. Doação é separada dos créditos da rede."},
- {icon:"🗂️",title:"Cópias que protegem a rede",text:"Na área “Cópias na rede” você pode aceitar guardar cópias de itens raros ou muito pedidos, até o limite que escolher, ganhando créditos. Assim o arquivo não some quando alguém desliga o PC."},
- {icon:"⭐",title:"Ajudar vira Pro",text:"Na área “Virar Pro” você pode aceitar ajudar a rede: seu PC apresenta computadores e guarda cópias até o limite que você escolher. Com prova assinada de ajuda, ganha selo Pro no nick, baixa na frente da fila e ganha créditos em dobro. Sair é um clique — nada é obrigatório."},
- {icon:"🔑",title:"Guarde cópia da sua conta",text:"Na área “Minha conta”, baixe o arquivo cifrado da sua conta e guarde com a senha master. Esqueceu a senha e perdeu o arquivo = perdeu a conta: não há servidor pra recuperar. Pronto, pode usar!"}
+ {title:"Bem-vindo ao DB Universal!",text:"Pense nele como uma loja dos seus próprios arquivos: tudo guardado, fácil de achar e de baixar de novo, sem comandos e sem palavras difíceis."},
+ {title:"Na Loja você baixa",text:"Cada cartão é um arquivo guardado. Aperte o botão verde Baixar e ele vem para o seu computador, conferido pedaço por pedaço. Dá para pausar e continuar depois."},
+ {title:"Adicionar é arrastar",text:"Solte um arquivo ou uma pasta inteira na área “Adicionar” ou aperte Escolher arquivo/pasta. O DB prepara, confere e coloca na sua biblioteca automaticamente, com as subpastas nos lugares."},
+ {title:"Capa igual loja de jogos",text:"Ao adicionar um arquivo ou pasta, você pode escolher uma imagem de capa e uma descrição curta. Elas aparecem no cartão da Loja pra todo mundo — e dá pra trocar depois no botão “Editar capa e descrição”."},
+ {title:"Você manda no seu PC",text:"No topo, “Meu PC” mostra memória, espaço em disco e velocidade. Você escolhe quanto espaço o DB pode usar e pode pausar tudo com um clique."},
+ {title:"Créditos: ajudar rende prioridade",text:"Quando seu computador entrega pedaços de arquivo para outras pessoas, você ganha créditos. Baixar gasta créditos; sem saldo o download vai pela fila lenta, nunca trava. Crédito não é dinheiro."},
+ {title:"Como os computadores se acham",text:"Servidores de encontro só apresentam os computadores uns aos outros pela internet — não guardam seus arquivos. Seu PC usa vários ao mesmo tempo: se um cair, os outros continuam. Dá pra adicionar mais na área “Servidores de encontro”."},
+ {title:"Administração é votação",text:"Na área Administração você vê quem são os ADMs, as propostas em votação e o histórico de decisões. Decisão importante só vale com votos suficientes dos ADMs — ninguém manda sozinho."},
+ {title:"Chat da comunidade",text:"Na área Chat você conversa com todo mundo, sem servidor central: as mensagens viajam entre os computadores e são assinadas pelo seu nick. ADMs têm uma sala cifrada só deles e cuidam da moderação: apagar mensagem ofensiva, silenciar e banir do chat."},
+ {title:"Gratuito, com doação voluntária",text:"O DB é feito por uma pessoa só. Se ele te ajudar, você pode doar qualquer valor via Pix na área “Apoiar o criador” — coloque seu nick na doação. Doação é separada dos créditos da rede."},
+ {title:"Cópias que protegem a rede",text:"Na área “Cópias na rede” você pode aceitar guardar cópias de itens raros ou muito pedidos, até o limite que escolher, ganhando créditos. Assim o arquivo não some quando alguém desliga o PC."},
+ {title:"Ajudar vira Pro",text:"Na área “Virar Pro” você pode aceitar ajudar a rede: seu PC apresenta computadores e guarda cópias até o limite que você escolher. Com prova assinada de ajuda, ganha selo Pro no nick, baixa na frente da fila e ganha créditos em dobro. Sair é um clique — nada é obrigatório."},
+ {title:"Perfil, nível e conquistas",text:"Em “Meu perfil e conquistas” você coloca foto e nick, vê seu nível e mais de mil conquistas pra desbloquear ajudando a rede. Clicando no nick de qualquer pessoa no chat ou na loja, você vê o perfil dela: nível, conquistas, o que ela publicou e o que ela ajuda a guardar."},
+ {title:"Guarde cópia da sua conta",text:"Na área “Minha conta”, baixe o arquivo cifrado da sua conta e guarde com a senha master. Esqueceu a senha e perdeu o arquivo = perdeu a conta: não há servidor pra recuperar. Pronto, pode usar!"}
 ];
 let tutorialIndex=0;
 function drawTutorial(){
  const step=tutorialSteps[tutorialIndex];
- $("#tutorialIcon").textContent=step.icon;$("#tutorialTitle").textContent=step.title;$("#tutorialText").textContent=step.text;
+ $("#tutorialIcon").textContent="Passo "+(tutorialIndex+1)+" de "+tutorialSteps.length;$("#tutorialTitle").textContent=step.title;$("#tutorialText").textContent=step.text;
  $("#tutorialDots").innerHTML=tutorialSteps.map((_,i)=>`<i class="${i===tutorialIndex?"on":""}"></i>`).join("");
  $("#tutorialBack").disabled=tutorialIndex===0;
  $("#tutorialNext").textContent=tutorialIndex===tutorialSteps.length-1?"Começar a usar":"Continuar";
@@ -1328,7 +1790,182 @@ $("#rendezvousForm").onsubmit=async e=>{
 };
 loadRendezvous();
 
+
+// Perfil público, foto, nível/XP e conquistas. Nível e conquistas vêm
+// calculados do núcleo só de provas assinadas — a tela só mostra.
+let profileData=null,profileKey=null,profileReturn="loja";
+function avatarHtml(nick,url,cls=""){
+ const initial=esc((nick||"?").trim()[0]?.toUpperCase()||"?");
+ return `<span class="avatar ${cls}">${url?`<img src="${esc(endpoint+url)}" alt="Foto de ${esc(nick||"perfil")}" loading="lazy" onerror="this.remove()">`:initial}</span>`;
+}
+async function openProfile(publicKey){
+ if(!publicKey)return;
+ profileReturn=document.querySelector(".screen.active")?.dataset.screen||"loja";
+ if(profileReturn==="perfil")profileReturn="loja";
+ profileKey=publicKey;showScreen("perfil");
+ $("#profileArea").innerHTML=`<div class="empty"><strong>Carregando perfil…</strong>Procurando nível, conquistas e itens.</div>`;
+ try{
+  profileData=await getJson("/local/v1/profile?public_key="+encodeURIComponent(publicKey));
+  drawProfile();
+ }catch(e){$("#profileArea").innerHTML=`<div class="empty"><strong>Não consegui abrir este perfil</strong>${esc(e.message)}</div>`}
+}
+function achCardHtml(a){
+ const pct=a.threshold?Math.min(100,Math.round((a.progress||0)/a.threshold*100)):0;
+ const pct2=a.threshold2?Math.min(100,Math.round((a.progress2||0)/a.threshold2*100)):null;
+ const showPct=pct2==null?pct:Math.min(pct,pct2);
+ return `<article class="ach-card${a.unlocked?" unlocked":""}">
+  <span class="ach-rarity ${esc(a.rarity)}">${esc(a.rarity)}</span>
+  <h4>${a.unlocked?"🏆 ":"🔒 "}${esc(a.name)}</h4>
+  <p>${esc(a.description)}</p>
+  <div class="meta">${a.unlocked?"Desbloqueada ✓":`${(a.progress||0).toLocaleString("pt-BR")} / ${Number(a.threshold).toLocaleString("pt-BR")}${a.threshold2?` · ${(a.progress2||0).toLocaleString("pt-BR")} / ${Number(a.threshold2).toLocaleString("pt-BR")}`:""}`} · ${String(a.owners_percent).replace(".",",")}% das pessoas conhecidas têm</div>
+  <div class="track"><div class="fill" style="width:${showPct}%"></div></div>
+ </article>`;
+}
+function drawProfile(){
+ const p=profileData;if(!p)return;
+ const xpSpan=p.xp_next_level==null?1:Math.max(1,p.xp_next_level-p.xp_current_level);
+ const xpPct=p.xp_next_level==null?100:Math.min(100,Math.round((p.xp-p.xp_current_level)/xpSpan*100));
+ const s=p.stats||{};
+ const stat=(label,value)=>`<div class="meter"><small>${label}</small><strong>${Number(value||0).toLocaleString("pt-BR")}</strong></div>`;
+ const itemHtml=x=>`<button type="button" class="profile-item" data-open-item="${esc(x.content_hash)}">
+   ${x.cover_url?`<img src="${esc(endpoint+x.cover_url)}" alt="" loading="lazy" onerror="this.remove()">`:`<span class="ph">${kindIcon(itemKind(x).icon,22)}</span>`}
+   <span><b>${esc(prettyName(x.title))}</b><br><span class="meta">${bytes(x.size)}</span></span></button>`;
+ const families=[...new Set((p.achievements||[]).map(a=>a.family))];
+ $("#profileArea").innerHTML=`
+  <div class="profile-head">
+   ${avatarHtml(p.nick,p.avatar_url,"lg")}
+   <div style="flex:1;min-width:260px">
+    <h2>${esc(p.nick)}${p.is_me?' <span class="meta">(você)</span>':""}</h2>
+    <div><span class="level-badge">Nível ${p.level}</span>
+    ${p.pro_level?`<span class="pro-badge">⭐ ${esc(p.pro_label)}</span>`:""}
+    <span class="meta">${p.xp.toLocaleString("pt-BR")} XP${p.xp_next_level==null?" · nível máximo":` · faltam ${(p.xp_next_level-p.xp).toLocaleString("pt-BR")} XP pro nível ${p.level+1}`}</span></div>
+    <div class="xp-track"><div class="xp-fill" style="width:${xpPct}%"></div></div>
+    <p class="meta" style="margin:8px 0 0">🏆 ${p.achievements_unlocked} de ${p.achievements_total} conquistas · zerar tudo é bem difícil mesmo.</p>
+   </div>
+   ${p.is_me?`<div>
+     <input id="avatarInput" type="file" accept="image/jpeg,image/png,image/webp" hidden>
+     <button class="primary" id="chooseAvatar" type="button">Trocar foto do perfil</button>
+     ${p.avatar_url?`<button class="ghost" id="removeAvatar" type="button">Remover foto</button>`:""}
+     <form id="profileNickForm" style="display:flex;gap:8px;margin-top:10px">
+       <input id="profileNick" value="${esc(p.nick)}" maxlength="40" aria-label="Seu nick" autocomplete="off">
+       <button type="submit">Salvar nick</button>
+     </form>
+   </div>`:""}
+  </div>
+  <div class="profile-stats">
+   ${stat("Pedaços entregues",s.chunks_served)}${stat("Pessoas ajudadas",s.receivers)}
+   ${stat("Apresentações",s.presentations)}${stat("Cópias guardadas",s.copies_held)}
+   ${stat("Itens publicados",s.published_items)}${stat("Itens que ajuda a guardar",s.helping_items)}
+   ${stat("Itens baixados",s.download_items)}${stat("Dias ativo",s.days_active)}
+  </div>
+  <div class="screen-head"><div><h2>Conquistas</h2><p>${esc(p.how||"")}</p></div></div>
+  <div class="ach-tools">
+   <input id="achSearch" type="search" placeholder="Buscar conquista…" aria-label="Buscar conquista">
+   <select id="achFilter" aria-label="Filtrar conquistas">
+    <option value="todas">Todas</option><option value="desbloqueadas">Desbloqueadas</option>
+    <option value="bloqueadas">Bloqueadas</option><option value="perto">Quase lá</option>
+   </select>
+   <select id="achFamily" aria-label="Família de conquistas">
+    <option value="">Todas as famílias</option>${families.map(f=>`<option>${esc(f)}</option>`).join("")}
+   </select>
+  </div>
+  <div class="ach-grid" id="achGrid"></div>
+  <div class="screen-head" style="margin-top:26px"><div><h2>Publicou originalmente</h2><p>Itens que entraram na rede por esta pessoa.</p></div></div>
+  <div class="profile-items">${p.published_items?.length?p.published_items.map(itemHtml).join(""):`<div class="empty"><strong>Nada publicado ainda</strong>Quando esta pessoa publicar um item, ele aparece aqui.</div>`}</div>
+  <div class="screen-head" style="margin-top:26px"><div><h2>Ajuda a guardar</h2><p>Cópias que este computador mantém pra rede não perder os itens.</p></div></div>
+  <div class="profile-items">${p.helping_items?.length?p.helping_items.map(itemHtml).join(""):`<div class="empty"><strong>Nenhuma cópia de ajuda ainda</strong>Guardar cópias rende créditos, XP e conquistas.</div>`}</div>`;
+ const drawAch=()=>{
+  const q=($("#achSearch").value||"").toLowerCase(),filter=$("#achFilter").value,family=$("#achFamily").value;
+  let list=(p.achievements||[]).filter(a=>
+   (!family||a.family===family)&&
+   (!q||(a.name+" "+a.description+" "+a.family).toLowerCase().includes(q))&&
+   (filter==="todas"||(filter==="desbloqueadas"&&a.unlocked)||(filter==="bloqueadas"&&!a.unlocked)||
+    (filter==="perto"&&!a.unlocked&&a.threshold&&(a.progress||0)/a.threshold>=0.5)));
+  list.sort((a,b)=>(b.unlocked-a.unlocked)||(((b.progress||0)/(b.threshold||1))-((a.progress||0)/(a.threshold||1))));
+  $("#achGrid").innerHTML=list.length?list.slice(0,240).map(achCardHtml).join("")+
+   (list.length>240?`<div class="empty"><strong>Mostrando 240 de ${list.length}</strong>Use a busca ou o filtro pra achar as outras.</div>`:"")
+   :`<div class="empty"><strong>Nenhuma conquista aqui</strong>Tente outro filtro.</div>`;
+ };
+ ["achSearch","achFilter","achFamily"].forEach(id=>$("#"+id).addEventListener("input",drawAch));
+ drawAch();bindActions();
+ if(p.is_me){
+  $("#chooseAvatar").onclick=()=>$("#avatarInput").click();
+  $("#avatarInput").onchange=async()=>{
+   const file=$("#avatarInput").files[0];$("#avatarInput").value="";if(!file)return;
+   try{
+    const blob=await processAvatarFile(file);
+    profileData=await localPost("/local/v1/profile",{avatar_base64:await blobToBase64(blob)});
+    toast("Foto do perfil atualizada ✓ Ela viaja assinada pra rede.");drawProfile();loadMyProfile();
+   }catch(e){notice("Não consegui trocar a foto: "+e.message,"bad")}
+  };
+  const remove=$("#removeAvatar");
+  if(remove)remove.onclick=async()=>{
+   try{profileData=await localPost("/local/v1/profile",{remove_avatar:true});
+    toast("Foto removida. Fica o avatar com sua inicial.");drawProfile();loadMyProfile();}
+   catch(e){notice(e.message,"bad")}
+  };
+  $("#profileNickForm").onsubmit=async e=>{
+   e.preventDefault();
+   try{profileData=await localPost("/local/v1/profile",{nick:$("#profileNick").value});
+    $("#chatNick").value=profileData.nick;toast("Nick salvo ✓");drawProfile();loadMyProfile();}
+   catch(err){notice("Não consegui salvar o nick: "+err.message,"bad")}
+  };
+ }
+}
+async function processAvatarFile(file){
+ if(!/^image\/(jpeg|png|webp)$/.test(file.type))throw new Error("a foto precisa ser JPG, PNG ou WebP");
+ const bitmap=await createImageBitmap(file).catch(()=>null);
+ if(!bitmap)throw new Error("não consegui ler esta imagem; escolha outra foto");
+ const side=Math.min(bitmap.width,bitmap.height),size=256;
+ const canvas=document.createElement("canvas");canvas.width=size;canvas.height=size;
+ canvas.getContext("2d").drawImage(bitmap,(bitmap.width-side)/2,(bitmap.height-side)/2,side,side,0,0,size,size);
+ const blob=await new Promise(res=>canvas.toBlob(res,"image/jpeg",0.88));
+ if(!blob)throw new Error("não consegui preparar esta foto");
+ return blob;
+}
+async function loadMyProfile(){
+ try{
+  const p=await getJson("/local/v1/profile");
+  $("#topNick").textContent=p.nick;
+  $("#topAvatar").outerHTML=avatarHtml(p.nick,p.avatar_url).replace('class="avatar "','class="avatar" id="topAvatar" data-my-key="'+esc(p.public_key)+'" ');
+  const level=document.createElement("span");level.className="level-badge";level.textContent="Nv "+p.level;
+  const old=$("#topLevel");if(old)old.remove();level.id="topLevel";
+  $("#topNick").after(level);
+  if(p.pro_level)$("#topPro").innerHTML=`<span class="pro-badge">⭐ ${esc(p.pro_label)}</span>`;
+  return p;
+ }catch{return null}
+}
+$("#profileBack").onclick=()=>showScreen(profileReturn);
+document.addEventListener("click",e=>{
+ const b=e.target.closest("[data-open-profile]");
+ if(b){e.stopPropagation();openProfile(b.dataset.openProfile)}
+});
+
+// Navegação do programa: uma tela por vez, sem rolar a página inteira.
+function showScreen(name){
+ document.querySelectorAll(".screen").forEach(s=>s.classList.toggle("active",s.dataset.screen===name));
+ document.querySelectorAll("[data-nav]").forEach(b=>b.classList.toggle("active",b.dataset.nav===name));
+ const el=document.querySelector(`[data-screen="${name}"]`);
+ if(el)el.scrollTop=0;
+}
+document.querySelectorAll("[data-nav]").forEach(b=>b.onclick=()=>{
+ if(b.dataset.nav==="perfil"){loadMyProfile().then(p=>{if(p)openProfile(p.public_key);else showScreen("perfil")});return}
+ showScreen(b.dataset.nav);
+});
+$("#topNickWrap").onclick=()=>loadMyProfile().then(p=>{if(p)openProfile(p.public_key)});
+ $("#detailBack").onclick=()=>showScreen("loja");
+ $("#sbPause").onclick=()=>$("#pauseButton").click();
+document.addEventListener("keydown",e=>{
+ const tag=(e.target.tagName||"").toLowerCase();
+ if(e.key==="/"&&tag!=="input"&&tag!=="textarea"&&tag!=="select"){
+  e.preventDefault();showScreen("loja");$("#search").focus();
+ }
+});
+$("#search").addEventListener("input",()=>showScreen("loja"));
+showScreen("loja");
+
 refresh(true);
+loadMyProfile();
 maybeShowDonate();
 setInterval(()=>refresh(false),4000);
 </script>
