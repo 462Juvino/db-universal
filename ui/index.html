@@ -406,6 +406,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0d1015;border:1px so
  padding:0 6px;font-size:11px;font-weight:700;white-space:nowrap}
 .nick-link{background:none;border:0;padding:0;color:var(--text);font:inherit;font-weight:700;cursor:pointer}
 .nick-link:hover{color:var(--accent-hi);text-decoration:underline;background:none}
+.nick-code{color:var(--muted);font-size:.82em;font-weight:400;white-space:nowrap}
 .top-nick{cursor:pointer}
 .profile-head{display:flex;gap:20px;align-items:center;background:var(--panel);
  border:1px solid var(--line);border-radius:10px;padding:22px;margin-bottom:18px;flex-wrap:wrap}
@@ -1111,7 +1112,7 @@ function drawDetail(){
      <dt>Downloads</dt><dd>${item.downloads||0} neste computador</dd>
      <dt>Cópias na rede</dt><dd>${item.copies_on_network||0} computador(es) · meta ${item.replica_target||3}</dd>
      ${item.auto_replica?`<dt>Cópia automática</dt><dd>neste PC</dd>`:""}
-     <dt>Quem publicou</dt><dd>${item.publisher_public_key?`<button type="button" class="nick-link" data-open-profile="${esc(item.publisher_public_key)}">${esc(item.publisher_nick||"ver perfil")}</button> <span class="level-badge">Nv ${item.publisher_level||1}</span>${item.publisher_pro_level?` <span class="pro-badge">⭐ ${esc(item.publisher_pro_label)}</span>`:""}`:"—"}</dd>
+     <dt>Quem publicou</dt><dd>${item.publisher_public_key?`<button type="button" class="nick-link" data-open-profile="${esc(item.publisher_public_key)}">${esc(item.publisher_nick||"ver perfil")}</button>${nickCodeHtml(item.publisher_code)} <span class="level-badge">Nv ${item.publisher_level||1}</span>${item.publisher_pro_level?` <span class="pro-badge">⭐ ${esc(item.publisher_pro_label)}</span>`:""}`:"—"}</dd>
      <dt>Disponibilidade</dt><dd>${Math.round(item.availability_percent)}%</dd>
     </dl></div>
    </div>
@@ -1408,7 +1409,7 @@ function drawAdmin(){
  if(!adminData){area.innerHTML=`<div class="empty"><strong>Administração indisponível</strong>Abra o programa neste computador para ver os ADMs e as votações.</div>`;return}
  const a=adminData;
  const roleText=a.my_role==="master"?"Você é o ADM master (fundador) 👑":a.my_role==="adm"?"Você é ADM do conselho 🗳️":"Você está vendo como usuário comum: pode acompanhar tudo, mas quem vota são os ADMs.";
- const council=a.council.length?a.council.map(m=>`<span class="adm-chip">${avatarHtml(m.nick||m.member_id,m.avatar_url,"sm")} <button type="button" class="nick-link" data-open-profile="${esc(m.public_key||"")}">${esc(m.nick||m.member_id)}</button> <span class="level-badge">Nv ${m.level||1}</span>${m.pro_level?` <span class="pro-badge">⭐ ${esc(m.pro_label)}</span>`:""}${m.is_master?" 👑":""}${m.is_me?" (você)":""} <small>${esc(m.key_short)}…</small></span>`).join(""):`<p>Nenhum ADM no conselho ainda. ${a.master_is_me?"Adicione pessoas de confiança com uma proposta abaixo; com pelo menos 2 ADMs além de você, ative o conselho e as decisões passam a ser por votação.":""}</p>`;
+ const council=a.council.length?a.council.map(m=>`<span class="adm-chip">${avatarHtml(m.nick||m.member_id,m.avatar_url,"sm")} <button type="button" class="nick-link" data-open-profile="${esc(m.public_key||"")}">${esc(m.nick||m.member_id)}</button> <span class="level-badge">Nv ${m.level||1}</span>${m.pro_level?` <span class="pro-badge">⭐ ${esc(m.pro_label)}</span>`:""}${m.is_master?" 👑":""}${m.is_me?" (você)":""}${nickCodeHtml(m.nick_code)}</span>`).join(""):`<p>Nenhum ADM no conselho ainda. ${a.master_is_me?"Adicione pessoas de confiança com uma proposta abaixo; com pelo menos 2 ADMs além de você, ative o conselho e as decisões passam a ser por votação.":""}</p>`;
  const proposals=a.proposals.length?a.proposals.map(pr=>{
   const canVote=a.can_vote&&pr.status==="open"&&pr.my_vote==null;
   const myVote=pr.my_vote==null?"":`<p>Seu voto: <b>${pr.my_vote?"a favor ✓":"contra ✗"}</b></p>`;
@@ -1441,7 +1442,7 @@ function drawAdmin(){
  area.innerHTML=`
   <div class="admin-box"><h3>${a.mode==="council"?"Conselho de ADMs ativo 🗳️":"Modo fundador 👑"}</h3>
    <p>${esc(a.how)}</p><p><b>${esc(roleText)}</b></p>
-   <p>ADM master (fundador): <b>${esc(a.master_short)}…</b>${a.master_pro_level?` <span class="pro-badge">⭐ ${esc(a.master_pro_label)}</span>`:""}${a.master_is_me?" (você)":""} · Quórum atual: <b>${a.threshold} voto(s) a favor</b> de ${a.voter_total} votante(s).</p>
+   <p>ADM master (fundador): <b>${esc(a.master_nick||a.master_short+"…")}</b>${nickCodeHtml(a.master_code)}${a.master_pro_level?` <span class="pro-badge">⭐ ${esc(a.master_pro_label)}</span>`:""}${a.master_is_me?" (você)":""} · Quórum atual: <b>${a.threshold} voto(s) a favor</b> de ${a.voter_total} votante(s).</p>
    <p>Regra atual: ${esc(a.rules)}</p>
    <h3 style="margin-top:16px">ADMs do conselho</h3><div class="adm-list">${council}</div>
    <p>${esc(a.scope_note)}</p></div>
@@ -1788,18 +1789,66 @@ $("#editMetaSave").onclick=async()=>{
 };
 
 // ---------- Importar em lote + ver dentro da pasta (Rafael) ----------
-let importPreviewData=null,importPolling=false;
-async function importPreview(path){
- const box=$("#importPreview");box.innerHTML='<p class="meta">Varrendo a pasta…</p>';
- try{
-  const r=await localPost("/local/v1/import/preview",{path:path||""});
-  importPreviewData=r;$("#importPath").value=r.path;
+// Estado da importação mora FORA do desenho: a tela redesenha a cada
+// poucos segundos e o aviso do topo some no redesenho — varrendo,
+// prévia e erro precisam ficar dentro da caixa, sem sumir.
+let importState={phase:"idle",data:null,error:"",startedAt:0,report:"",runError:""};
+let importPolling=false,importPreviewPolling=false;
+function drawImport(){
+ const box=$("#importPreview");if(!box)return;
+ const st=importState;
+ const scanning=st.phase==="scanning";
+ const pick=$("#importPick"),btn=$("#importPreviewBtn");
+ if(pick)pick.disabled=scanning;
+ if(btn){btn.disabled=scanning;btn.textContent=scanning?"Varrendo…":"Ver prévia"}
+ if(scanning){
+  const secs=Math.max(0,Math.round((Date.now()-st.startedAt)/1000));
+  box.innerHTML=`<p class="meta">Varrendo a pasta… <span id="importScanSecs">${secs}s</span> — pasta grande demora um pouco. Pode mudar de aba, a varredura continua no programa e o resultado aparece aqui.</p>`;
+ }else if(st.phase==="error"){
+  box.innerHTML=`<div class="panel" style="margin:0;border-color:var(--bad,#e66)"><b>Não consegui varrer essa pasta.</b><br><span class="meta">${esc(st.error)}</span><br><span class="meta">Confere se o caminho está certo e clica em “Ver prévia” de novo.</span></div>`;
+ }else if(st.phase==="preview"&&st.data){
+  const r=st.data;
   const sample=r.sample.slice(0,12).map(i=>`<li>${esc(i.relative)} · ${bytes(i.size)}${i.category?" · "+esc(categoryLabel(i.category)||i.category):""}${i.has_cover?" · 🖼 capa":""}</li>`).join("");
   box.innerHTML=`<div class="panel" style="margin:0"><b>${r.items} item(ns)</b> · ${bytes(r.total_bytes)} no total<br>
    <span class="meta">🖼 ${r.covers_matched} com capa casada (de ${r.covers_found} capas achadas${r.covers_invalid?", "+r.covers_invalid+" imagem(ns) recusada(s) por não ser imagem de verdade":""}) · ${r.categorized} catalogado(s) pela pasta/extensão${r.possible_duplicates?" · "+r.possible_duplicates+" possível(is) duplicado(s)":""}${r.skipped_symlinks?" · "+r.skipped_symlinks+" atalho(s) ignorado(s)":""}${r.skipped_empty?" · "+r.skipped_empty+" vazio(s)":""}${r.skipped_names?" · "+r.skipped_names+" nome(s) recusado(s)":""}</span>
    <ul class="meta" style="margin:10px 0 0;padding-left:18px">${sample}${r.items>12?"<li>… e mais "+(r.items-12)+"</li>":""}</ul></div>`;
-  $("#importRunBox").hidden=false;$("#importReport").innerHTML="";$("#importStatus").textContent="";
- }catch(e){box.innerHTML="";notice("Não consegui varrer essa pasta: "+e.message,"bad")}
+ }else{
+  box.innerHTML="";
+ }
+ const runBox=$("#importRunBox");
+ if(runBox)runBox.hidden=!(st.phase==="preview"&&st.data);
+ const report=$("#importReport");
+ if(report)report.innerHTML=st.runError?`<div class="panel" style="margin:0;border-color:var(--bad,#e66)"><b>Não consegui importar.</b><br><span class="meta">${esc(st.runError)}</span></div>`:st.report;
+}
+async function importPreviewPoll(){
+ if(importPreviewPolling)return;importPreviewPolling=true;
+ try{
+  while(importState.phase==="scanning"){
+   const s=await getJson("/local/v1/import/preview/status");
+   if(s.finished){
+    if(s.error){importState.phase="error";importState.error=s.error;importState.data=null}
+    else if(s.result){importState.phase="preview";importState.data=s.result;importState.error="";const inp=$("#importPath");if(inp&&s.result.path)inp.value=s.result.path}
+    else{importState.phase="error";importState.error="a varredura terminou sem resultado; tenta de novo"}
+    drawImport();break;
+   }
+   drawImport();
+   await new Promise(r=>setTimeout(r,1000));
+  }
+ }catch(e){
+  importState.phase="error";importState.error="perdi o contato com o programa durante a varredura ("+e.message+"); confere se ele continua aberto e tenta de novo";drawImport();
+ }
+ importPreviewPolling=false;
+}
+async function importPreview(path){
+ if(importState.phase==="scanning")return;
+ importState={phase:"scanning",data:null,error:"",startedAt:Date.now(),report:"",runError:""};
+ drawImport();
+ try{
+  await localPost("/local/v1/import/preview",{path:path||""});
+  importPreviewPoll();
+ }catch(e){
+  importState.phase="error";importState.error=e.message;drawImport();
+ }
 }
 async function importPoll(){
  if(importPolling)return;importPolling=true;
@@ -1811,12 +1860,13 @@ async function importPoll(){
    $("#importProgressLabel").textContent=s.running?`Importando ${s.done} de ${s.total} — ${s.current||""}`:"Importação terminada";
    $("#importStatus").textContent=`${s.published} publicado(s) · ${s.duplicates} já existia(m) · ${s.covers_applied} capa(s) aplicada(s)`;
    if(!s.running){
-    $("#importReport").innerHTML=`<div class="panel" style="margin:0"><b>Pronto ✓</b> ${s.published} item(ns) novo(s) na rede, ${s.duplicates} já existia(m), ${s.covers_applied} capa(s) aplicada(s).${s.errors&&s.errors.length?`<br><span class="meta">Não entraram (${s.errors.length}):<br>${s.errors.slice(0,20).map(esc).join("<br>")}</span>`:""}</div>`;
-    $("#importRunBtn").disabled=false;toast("Importação terminada ✓");refresh();break;
+    importState.report=`<div class="panel" style="margin:0"><b>Pronto ✓</b> ${s.published} item(ns) novo(s) na rede, ${s.duplicates} já existia(m), ${s.covers_applied} capa(s) aplicada(s).${s.errors&&s.errors.length?`<br><span class="meta">Não entraram (${s.errors.length}):<br>${s.errors.slice(0,20).map(esc).join("<br>")}</span>`:""}</div>`;
+    importState.runError="";
+    $("#importRunBtn").disabled=false;drawImport();toast("Importação terminada ✓");refresh();break;
    }
    await new Promise(r=>setTimeout(r,1000));
   }
- }catch(e){notice("Perdi o andamento da importação: "+e.message,"bad");$("#importRunBtn").disabled=false}
+ }catch(e){importState.runError="perdi o andamento da importação ("+e.message+"); confere se o programa continua aberto";$("#importRunBtn").disabled=false;drawImport()}
  importPolling=false;
 }
 function bindImport(){
@@ -1824,12 +1874,21 @@ function bindImport(){
  pick.onclick=()=>importPreview("");
  $("#importPreviewBtn").onclick=()=>importPreview($("#importPath").value.trim());
  $("#importRunBtn").onclick=async()=>{
-  if(!importPreviewData){toast("Veja a prévia primeiro.");return}
+  if(importState.phase!=="preview"||!importState.data){toast("Veja a prévia primeiro.");return}
   const mode=document.querySelector('input[name="importMode"]:checked')?.value||"original";
-  $("#importRunBtn").disabled=true;$("#importReport").innerHTML="";
-  try{await localPost("/local/v1/import/run",{path:importPreviewData.path,mode});importPoll()}
-  catch(e){notice("Não consegui começar a importação: "+e.message,"bad");$("#importRunBtn").disabled=false}
+  $("#importRunBtn").disabled=true;importState.report="";importState.runError="";drawImport();
+  try{await localPost("/local/v1/import/run",{path:importState.data.path,mode});importPoll()}
+  catch(e){importState.runError=e.message;$("#importRunBtn").disabled=false;drawImport()}
  };
+ // Voltou pra tela com varredura/prévia/erro de antes: mostra de novo
+ // em vez de caixa vazia (o estado mora no programa).
+ getJson("/local/v1/import/preview/status").then(s=>{
+  if(importState.phase!=="idle")return;
+  if(s.running){importState.phase="scanning";importState.startedAt=Date.now();drawImport();importPreviewPoll()}
+  else if(s.finished&&s.error){importState.phase="error";importState.error=s.error;drawImport()}
+  else if(s.finished&&s.result){importState.phase="preview";importState.data=s.result;const inp=$("#importPath");if(inp&&s.result.path)inp.value=s.result.path;drawImport()}
+ }).catch(()=>{});
+ drawImport();
 }
 // Ver dentro da pasta e baixar só parte (igual torrent). O estado mora
 // fora do desenho: a tela redesenha a cada atualização e a marcação,
@@ -2226,17 +2285,17 @@ function drawChat(){
  const banner=$("#officialNotice");
  if(!chatData){box.innerHTML=`<p class="meta">Chat indisponível: abra o programa neste computador.</p>`;if(banner)banner.hidden=true;return}
  const c=chatData;
- if(c.notice&&banner){banner.hidden=false;banner.innerHTML=`<b>Aviso oficial</b> · ${esc(c.notice.nick)} · ${chatTime(c.notice.created_at)}<br>${esc(c.notice.text)}`}
+ if(c.notice&&banner){banner.hidden=false;banner.innerHTML=`<b>Aviso oficial</b> · ${esc(c.notice.nick)}${nickCodeHtml(c.notice.nick_code)} · ${chatTime(c.notice.created_at)}<br>${esc(c.notice.text)}`}
  else if(banner)banner.hidden=true;
  const noticeBox=$("#chatNotice");
- if(c.notice){noticeBox.hidden=false;noticeBox.innerHTML=`<b>Aviso oficial</b> · ${esc(c.notice.nick)} · ${chatTime(c.notice.created_at)}<br>${esc(c.notice.text)}`}
+ if(c.notice){noticeBox.hidden=false;noticeBox.innerHTML=`<b>Aviso oficial</b> · ${esc(c.notice.nick)}${nickCodeHtml(c.notice.nick_code)} · ${chatTime(c.notice.created_at)}<br>${esc(c.notice.text)}`}
  else noticeBox.hidden=true;
  $("#chatTabAdms").hidden=!c.i_am_adm;
  if(!c.i_am_adm&&chatRoom==="adms")chatRoom="geral";
  $("#chatTabGeral").classList.toggle("active",chatRoom==="geral");$("#chatRoomName").textContent=chatRoom==="geral"?"Geral":"ADMs";
  $("#chatTabAdms").classList.toggle("active",chatRoom==="adms");
  $("#chatNoticeButton").hidden=!c.i_am_adm;
- $("#chatMyNick").textContent=c.nick||"seu perfil";
+ $("#chatMyNick").innerHTML=esc(c.nick||"seu perfil")+nickCodeHtml(c.nick_code);
  const block=$("#chatBlock");
  if(c.my_block){block.hidden=false;block.textContent="Você está "+c.my_block+" e não pode postar agora. Baixar arquivos continua normal."}
  else block.hidden=true;
@@ -2250,7 +2309,7 @@ function drawChat(){
    </span>`:"";
   const localMute=m.mine?"":`<span class="chat-mod"><button type="button" data-chat-mute-local="${esc(m.public_key)}" title="Esconder as mensagens desta pessoa só neste computador">${(c.muted_local||[]).includes(m.public_key)?"🔊 Mostrar pra mim":"🔇 Silenciar pra mim"}</button></span>`;
   return `<div class="chat-msg${m.mine?" mine":""}${m.removed?" removed":""}">
-   <div class="chat-head">${avatarHtml(m.nick,m.author_avatar_url,"sm")}<button type="button" class="nick-link" data-open-profile="${esc(m.public_key)}" title="Ver perfil, nível e conquistas">${esc(m.nick)}</button> <span class="level-badge">Nv ${m.author_level||1}</span>${m.author_pro_level?` <span class="pro-badge" title="Ajuda a rede com prova assinada">⭐ ${esc(m.author_pro_label)}</span>`:""}${m.author_is_adm?` <span class="chat-adm-badge">ADM</span>`:""} <span class="meta">#${esc(m.node_short)} · ${chatTime(m.created_at)}</span>${mod}${localMute}</div>
+   <div class="chat-head">${avatarHtml(m.nick,m.author_avatar_url,"sm")}<button type="button" class="nick-link" data-open-profile="${esc(m.public_key)}" title="Ver perfil, nível e conquistas">${esc(m.nick)}</button>${nickCodeHtml(m.nick_code||m.node_short)} <span class="level-badge">Nv ${m.author_level||1}</span>${m.author_pro_level?` <span class="pro-badge" title="Ajuda a rede com prova assinada">⭐ ${esc(m.author_pro_label)}</span>`:""}${m.author_is_adm?` <span class="chat-adm-badge">ADM</span>`:""} <span class="meta">${chatTime(m.created_at)}</span>${mod}${localMute}</div>
    <div class="chat-text">${esc(m.text)}</div>
   </div>`}).join(""):`<p class="meta">${chatRoom==="adms"?"Nenhuma mensagem dos ADMs ainda. Esta sala é cifrada: só ADM lê.":"Nenhuma mensagem ainda. Seja a primeira pessoa a falar! 👋"}</p>`;
  box.scrollTop=box.scrollHeight;
@@ -2492,7 +2551,7 @@ function drawProfile(){
   <div class="profile-head">
    ${avatarHtml(p.nick,p.avatar_url,"lg")}
    <div style="flex:1;min-width:260px">
-    <h2>${esc(p.nick)}${p.is_me?' <span class="meta">(você)</span>':""}</h2>
+    <h2>${esc(p.nick)}${nickCodeHtml(p.nick_code)}${p.is_me?' <span class="meta">(você)</span>':""}</h2>
     <div><span class="level-badge">Nível ${p.level}</span>
     ${p.pro_level?`<span class="pro-badge">⭐ ${esc(p.pro_label)}</span>`:""}
     <span class="meta">${p.xp.toLocaleString("pt-BR")} XP${p.xp_next_level==null?" · nível máximo":` · faltam ${(p.xp_next_level-p.xp).toLocaleString("pt-BR")} XP pro nível ${p.level+1}`}</span></div>
@@ -2581,7 +2640,7 @@ function drawProfile(){
   $("#profileNickForm").onsubmit=async e=>{
    e.preventDefault();
    try{profileData=await localPost("/local/v1/profile",{nick:$("#profileNick").value});
-    $("#chatMyNick").textContent=profileData.nick;toast("Nick salvo ✓ Vale pro chat, pra loja e pro perfil.");drawProfile();loadMyProfile();loadChat();}
+    $("#chatMyNick").innerHTML=esc(profileData.nick)+nickCodeHtml(profileData.nick_code);toast("Nick salvo ✓ Vale pro chat, pra loja e pro perfil.");drawProfile();loadMyProfile();loadChat();}
    catch(err){notice("Não consegui salvar o nick: "+err.message,"bad")}
   };
  }
@@ -2600,7 +2659,7 @@ async function processAvatarFile(file){
 async function loadMyProfile(){
  try{
   const p=await getJson("/local/v1/profile");
-  $("#topNick").textContent=p.nick;
+  $("#topNick").innerHTML=esc(p.nick)+nickCodeHtml(p.nick_code);
   $("#topAvatar").outerHTML=avatarHtml(p.nick,p.avatar_url).replace('class="avatar "','class="avatar" id="topAvatar" data-my-key="'+esc(p.public_key)+'" ');
   const level=document.createElement("span");level.className="level-badge";level.textContent="Nv "+p.level;
   const old=$("#topLevel");if(old)old.remove();level.id="topLevel";
@@ -2633,8 +2692,13 @@ function myPublicKey(){return communityData?communityData.my_public_key:null}
 function isFollowing(publicKey){
  return !!(publicKey&&communityData&&(communityData.follows||[]).some(f=>f.public_key===publicKey));
 }
-function nickLinkHtml(publicKey,nick){
- return publicKey?`<button type="button" class="nick-link" data-open-profile="${esc(publicKey)}">${esc(nick||"ver perfil")}</button>`:esc(nick||"alguém");
+// Código curto da conta (#a3f9c1): vem do programa, derivado da chave
+// pública — não muda ao trocar nick/foto e distingue nicks iguais.
+function nickCodeHtml(code){
+ return code?` <span class="nick-code" title="Código da conta: distingue pessoas com o mesmo nick; não muda ao trocar o nick">#${esc(code)}</span>`:"";
+}
+function nickLinkHtml(publicKey,nick,code){
+ return (publicKey?`<button type="button" class="nick-link" data-open-profile="${esc(publicKey)}">${esc(nick||"ver perfil")}</button>`:esc(nick||"alguém"))+nickCodeHtml(code);
 }
 function itemTitleLinkHtml(hash,title){
  const known=items.some(x=>x.content_hash===hash);
@@ -2653,14 +2717,14 @@ function requestHtml(r){
  const mine=r.author&&r.author===myPublicKey();
  const fulfillments=r.fulfillments||[];
  const fulfillList=fulfillments.length?fulfillments.map(f=>`<div class="fulfill-row">
-   <span>${nickLinkHtml(f.fulfiller,f.fulfiller_nick)} atendeu com ${itemTitleLinkHtml(f.content_hash,f.item_title)}</span>
+   <span>${nickLinkHtml(f.fulfiller,f.fulfiller_nick,f.fulfiller_code)} atendeu com ${itemTitleLinkHtml(f.content_hash,f.item_title)}</span>
    <span class="meta">${commDate(f.created_at)}</span><span class="spacer"></span>
    ${mine&&r.status==="open"?`<button type="button" class="primary" data-confirm-fulfill="${esc(r.id)}" data-content-hash="${esc(f.content_hash)}" data-fulfilled-by="${esc(f.fulfiller)}">Confirmar — era isso</button>`:""}
   </div>`).join(""):"";
  let action="";
  if(r.status==="fulfilled"){
   const done=fulfillments.find(f=>f.content_hash===r.fulfilled_item_hash)||fulfillments[0];
-  action=`<p>Atendido${done?` com ${itemTitleLinkHtml(done.content_hash,done.item_title)}, por ${nickLinkHtml(done.fulfiller||r.fulfilled_by,done.fulfiller_nick)}`:""} ✓</p>`;
+  action=`<p>Atendido${done?` com ${itemTitleLinkHtml(done.content_hash,done.item_title)}, por ${nickLinkHtml(done.fulfiller||r.fulfilled_by,done.fulfiller_nick,done.fulfiller_code)}`:""} ✓</p>`;
  }else if(r.status==="open"&&mine){
   action=`<div class="req-actions"><button type="button" class="danger" data-cancel-request="${esc(r.id)}">Cancelar pedido</button></div>`;
  }else if(r.status==="open"){
@@ -2674,7 +2738,7 @@ function requestHtml(r){
  return `<article class="req-card">
   <div class="req-head"><h3>${esc(r.title)}</h3>
    <span class="status-badge ${esc(r.status)}">${esc(requestStatusLabel[r.status]||r.status)}</span></div>
-  <p class="meta">Pedido de ${nickLinkHtml(r.author,r.author_nick)}${mine?" (você)":""} · ${commDate(r.created_at)}</p>
+  <p class="meta">Pedido de ${nickLinkHtml(r.author,r.author_nick,r.author_code)}${mine?" (você)":""} · ${commDate(r.created_at)}</p>
   ${r.description?`<p>${esc(r.description)}</p>`:""}
   ${fulfillList}${action}
  </article>`;
@@ -2735,7 +2799,7 @@ function drawFollowsPanel(){
  if(badge){badge.hidden=!news.length;badge.textContent=news.length}
  if(newsBox){
   newsBox.innerHTML=news.length?news.map(n=>`<div class="follow-row">
-    <span>${itemTitleLinkHtml(n.content_hash,n.title)}<br><span class="meta">publicado por ${nickLinkHtml(n.publisher,n.nick)} · ${commDate(n.updated_at)}</span></span>
+    <span>${itemTitleLinkHtml(n.content_hash,n.title)}<br><span class="meta">publicado por ${nickLinkHtml(n.publisher,n.nick,n.nick_code)} · ${commDate(n.updated_at)}</span></span>
    </div>`).join("")+`<div style="margin-top:10px"><button type="button" id="seenNewsBtn">Marcar como vistas</button></div>`
    :`<p class="meta">Nada novo por enquanto. Quando alguém que você segue publicar um arquivo, ele aparece aqui.</p>`;
   const seen=$("#seenNewsBtn");
@@ -2748,7 +2812,7 @@ function drawFollowsPanel(){
  }
  if(listBox){
   listBox.innerHTML=follows.length?follows.map(f=>`<div class="follow-row">
-    <span>${nickLinkHtml(f.public_key,f.nick)}</span><span class="spacer"></span>
+    <span>${nickLinkHtml(f.public_key,f.nick,f.nick_code)}</span><span class="spacer"></span>
     <button type="button" class="ghost" data-unfollow="${esc(f.public_key)}">Deixar de seguir</button>
    </div>`).join("")
    :`<p class="meta">Você ainda não segue ninguém. Abra o perfil de alguém e aperte Seguir.</p>`;
@@ -2794,7 +2858,7 @@ function collectionsRowHtml(){
    <div class="cover"><div class="ph" style="background:#22332e"><svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 3 8l9 5 9-5-9-5Z"/><path d="m3 13 9 5 9-5"/></svg><span class="ph-title">${esc(c.title)}</span></div><span class="kind">${c.automatic?"Coleção automática":"Coleção"}</span></div>
    <div class="card-body"><h3>${esc(c.title)}</h3>
    ${c.description?`<div class="desc">${esc(c.description)}</div>`:""}
-   <div class="meta">por ${esc(c.author_nick||"alguém")} · ${collectionCount(c)} item(ns)</div>
+   <div class="meta">por ${esc(c.author_nick||"alguém")}${nickCodeHtml(c.author_code)} · ${collectionCount(c)} item(ns)</div>
    </div></article>`).join("")}</div></div>`;
 }
 function profileCollectionsHtml(p){
@@ -2907,7 +2971,7 @@ function drawCollections(){
   }).join("");
   box.innerHTML=`<button type="button" class="back-link" id="collectionBack">← Voltar pras coleções</button>
    <div class="panel"><h3 style="font-size:19px">${esc(open.title)}</h3>
-    <p class="meta">${open.automatic?"Coleção automática do DB Universal — junta sozinha tudo dessa categoria":("Coleção de "+nickLinkHtml(open.author,open.author_nick)+(mine?" (você)":""))} · ${collectionCount(open)} item(ns)${open.created_at?" · "+commDate(open.created_at):""}${open.category_filter_label?" · junta tudo de “"+esc(open.category_filter_label)+"”":""}</p>
+    <p class="meta">${open.automatic?"Coleção automática do DB Universal — junta sozinha tudo dessa categoria":("Coleção de "+nickLinkHtml(open.author,open.author_nick,open.author_code)+(mine?" (você)":""))} · ${collectionCount(open)} item(ns)${open.created_at?" · "+commDate(open.created_at):""}${open.category_filter_label?" · junta tudo de “"+esc(open.category_filter_label)+"”":""}</p>
     ${open.description?`<p>${esc(open.description)}</p>`:""}
     ${mine?`<div class="req-actions"><button type="button" data-edit-collection="${esc(open.id)}">Editar</button><button type="button" class="danger" data-delete-collection="${esc(open.id)}">Apagar coleção</button></div>`:""}
     <div style="margin-top:10px">${rows||`<p class="meta">Esta coleção ainda não tem itens.</p>`}</div>
@@ -2918,7 +2982,7 @@ function drawCollections(){
    return `<article class="card coll-card" data-open-collection="${esc(c.id)}" tabindex="0" role="button" aria-label="Abrir a coleção ${esc(c.title)}">
     <div class="card-body"><h3>${esc(c.title)}</h3>
     ${c.description?`<div class="desc">${esc(c.description)}</div>`:""}
-    <div class="meta">${c.automatic?"automática · junta sozinha":("por "+nickLinkHtml(c.author,c.author_nick)+(mine?" (você)":""))} · ${collectionCount(c)} item(ns)${c.category_filter_label?" · "+esc(c.category_filter_label):""}</div>
+    <div class="meta">${c.automatic?"automática · junta sozinha":("por "+nickLinkHtml(c.author,c.author_nick,c.author_code)+(mine?" (você)":""))} · ${collectionCount(c)} item(ns)${c.category_filter_label?" · "+esc(c.category_filter_label):""}</div>
     <div class="grow"></div>
     ${mine?`<div class="card-actions"><button type="button" data-edit-collection="${esc(c.id)}">Editar</button><button type="button" class="danger" data-delete-collection="${esc(c.id)}">Apagar</button></div>`:""}
     </div></article>`;
@@ -2952,7 +3016,7 @@ function commentsHtml(){
  if(commentsData===null||commentsFor!==detailHash)return `<p class="meta">Carregando comentários…</p>`;
  if(!commentsData.length)return `<p class="meta">Nenhum comentário ainda. Seja o primeiro.</p>`;
  return commentsData.map(c=>`<div class="comment">
-  <div class="chat-head">${nickLinkHtml(c.author,c.author_nick)}${c.stars!=null?" "+starsText(c.stars):""} <span class="meta">${commDate(c.created_at)}</span></div>
+  <div class="chat-head">${nickLinkHtml(c.author,c.author_nick,c.author_code)}${c.stars!=null?" "+starsText(c.stars):""} <span class="meta">${commDate(c.created_at)}</span></div>
   <div class="comment-text">${esc(c.body)}</div>
  </div>`).join("");
 }

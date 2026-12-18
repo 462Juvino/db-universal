@@ -650,6 +650,8 @@ struct CatalogItem {
     #[serde(default)]
     publisher_nick: String,
     #[serde(default)]
+    publisher_code: String,
+    #[serde(default)]
     publisher_level: u64,
     #[serde(default)]
     publisher_avatar_url: Option<String>,
@@ -3674,6 +3676,28 @@ struct ImportJobState {
     errors: Vec<String>,
 }
 
+/// Prévia da importação rodando em segundo plano: varrer pasta grande
+/// não pode segurar o pedido da tela (parecia que "sumia e nada
+/// acontecia" — o erro ia pro aviso do topo e o redesenho apagava).
+/// A tela pergunta o andamento e o resultado/erro ficam guardados aqui.
+#[derive(Debug, Clone, Default)]
+struct ImportPreviewState {
+    running: bool,
+    finished: bool,
+    result: Option<serde_json::Value>,
+    error: String,
+}
+
+fn import_preview_state_json(state: &ImportPreviewState) -> serde_json::Value {
+    serde_json::json!({
+        "ok": true,
+        "running": state.running,
+        "finished": state.finished,
+        "result": state.result,
+        "error": state.error,
+    })
+}
+
 fn import_job_json(job: &ImportJobState) -> serde_json::Value {
     serde_json::json!({
         "ok": true,
@@ -4735,6 +4759,7 @@ struct LocalControl {
     // digital conferida); consumido uma vez na sincronização.
     // Importação em lote rodando em segundo plano (progresso na tela).
     import_job: Mutex<Option<ImportJobState>>,
+    import_preview_job: Mutex<Option<ImportPreviewState>>,
     confirmed_founder_adoption: Mutex<Option<String>>,
 }
 
@@ -5105,6 +5130,7 @@ impl LocalControl {
             network_hint: Mutex::new(String::new()),
             confirmed_founder_adoption: Mutex::new(None),
             import_job: Mutex::new(None),
+            import_preview_job: Mutex::new(None),
         })
     }
 
@@ -6363,6 +6389,7 @@ impl LocalControl {
                     ));
                 }
             }
+            item.publisher_code = nick_code(&item.publisher_public_key);
             item.publisher_level = metrics_all
                 .get(&item.publisher_public_key)
                 .map(|metrics| metrics.get("level"))
@@ -7714,6 +7741,7 @@ impl LocalControl {
                 .map(|r| r.node_id[..10].to_string())
                 .unwrap_or_default(),
             "nick": nick,
+            "nick_code": nick_code(public_key),
             "is_me": public_key == self.public_key,
             "avatar_url": record
                 .as_ref()
@@ -8129,6 +8157,53 @@ impl LocalControl {
             bail!("não achei arquivos pra importar nessa pasta (capas sozinhas não viram item)");
         }
         Ok(import_preview_json(&scan))
+    }
+
+    /// Começa a prévia em segundo plano e devolve na hora; a tela
+    /// acompanha por `import_preview_status`. Erro da varredura fica
+    /// guardado no estado (a tela mostra dentro da caixa, sem sumir).
+    fn start_import_preview(self: &Arc<Self>, root: &Path) -> Result<serde_json::Value> {
+        {
+            let mut job = self
+                .import_preview_job
+                .lock()
+                .map_err(|_| anyhow::anyhow!("prévia indisponível agora"))?;
+            if job.as_ref().map(|state| state.running).unwrap_or(false) {
+                bail!("já estou varrendo uma pasta; espera a prévia aparecer");
+            }
+            *job = Some(ImportPreviewState {
+                running: true,
+                ..Default::default()
+            });
+        }
+        let control = Arc::clone(self);
+        let root = root.to_path_buf();
+        thread::spawn(move || {
+            let outcome = control.import_preview(&root);
+            if let Ok(mut job) = control.import_preview_job.lock() {
+                if let Some(state) = job.as_mut() {
+                    state.running = false;
+                    state.finished = true;
+                    match outcome {
+                        Ok(result) => state.result = Some(result),
+                        Err(error) => state.error = format!("{error:#}"),
+                    }
+                }
+            }
+        });
+        Ok(serde_json::json!({ "ok": true, "running": true }))
+    }
+
+    fn import_preview_status(&self) -> serde_json::Value {
+        match self
+            .import_preview_job
+            .lock()
+            .ok()
+            .and_then(|job| job.clone())
+        {
+            Some(state) => import_preview_state_json(&state),
+            None => import_preview_state_json(&ImportPreviewState::default()),
+        }
     }
 
     /// Importação em lote em segundo plano, com progresso consultável.
@@ -8939,6 +9014,7 @@ fn catalog_item(
         publisher_pro_level: 0,
         publisher_pro_label: String::new(),
         publisher_nick: String::new(),
+        publisher_code: String::new(),
         publisher_level: 1,
         publisher_avatar_url: None,
         original_mode: package.original.is_some(),
@@ -9015,6 +9091,7 @@ fn remote_catalog_item(
         publisher_pro_level: 0,
         publisher_pro_label: String::new(),
         publisher_nick: String::new(),
+        publisher_code: String::new(),
         publisher_level: 1,
         publisher_avatar_url: None,
         original_mode: false,
@@ -13017,6 +13094,18 @@ fn hex_hash(h: [u8; 32]) -> String {
     hex::encode(h)
 }
 
+/// Código curto que acompanha o nick em toda a tela (ex.: "Rafael
+/// #a3f9c1"): derivado só da chave pública da conta — os 6 primeiros
+/// caracteres do node_id (hash da chave), o mesmo código que o chat
+/// já mostrava. Não muda ao trocar nick/foto e distingue duas contas
+/// com o mesmo nick. Chave inválida/vazia = sem código.
+fn nick_code(public_key: &str) -> String {
+    match decode_hash(public_key, "public_key") {
+        Ok(key) => hex_hash(hash(&key)).chars().take(6).collect(),
+        Err(_) => String::new(),
+    }
+}
+
 fn response_signature(path: &str, request_id: &str, body: &[u8], secret: &str) -> Result<String> {
     let secret = decode_hash(secret, "secret")?;
     let signing_key = SigningKey::from_bytes(&secret);
@@ -15204,6 +15293,8 @@ impl LocalControl {
             "ok": true,
             "mode": governance.mode,
             "master_short": short(&governance.master_public_key),
+            "master_nick": self.community_nick(&governance.master_public_key),
+            "master_code": nick_code(&governance.master_public_key),
             "master_is_me": governance.master_public_key == self.public_key,
             "my_role": my_role,
             "can_vote": can_vote,
@@ -15221,6 +15312,7 @@ impl LocalControl {
                 "level": level,
                 "avatar_url": avatar_url,
                 "key_short": short(&member.public_key),
+                "nick_code": nick_code(&member.public_key),
                 "is_me": member.public_key == self.public_key,
                 "is_master": member.public_key == governance.master_public_key,
                 "joined_at": member.joined_at,
@@ -17072,7 +17164,8 @@ impl LocalControl {
                 // texto que veio dentro da mensagem.
                 "nick": profile.as_ref().map(|r| r.nick.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| message.nick.clone()),
                 "public_key": message.public_key,
-                "node_short": message.node_id.chars().take(6).collect::<String>(),
+                "nick_code": nick_code(&message.public_key),
+                "node_short": nick_code(&message.public_key),
                 "text": text,
                 "removed": is_removed,
                 "mine": message.public_key == self.public_key,
@@ -17147,6 +17240,7 @@ impl LocalControl {
         Ok(serde_json::json!({
             "ok": true,
             "nick": self.chat_nick(),
+            "nick_code": nick_code(&self.public_key),
             "i_am_adm": i_am_adm,
             "i_am_master": governance.master_public_key == self.public_key,
             "my_block": my_block,
@@ -17809,6 +17903,7 @@ impl LocalControl {
             .map(|record| {
                 let mut value = serde_json::to_value(record).unwrap_or(serde_json::Value::Null);
                 value["author_nick"] = serde_json::json!(self.community_nick(&record.author));
+                value["author_code"] = serde_json::json!(nick_code(&record.author));
                 value
             })
             .collect();
@@ -17980,6 +18075,7 @@ impl LocalControl {
                     "title": record.title,
                     "publisher": record.publisher,
                     "nick": self.community_nick(&record.publisher),
+                    "nick_code": nick_code(&record.publisher),
                     "updated_at": record.updated_at,
                 })
             })
@@ -18028,6 +18124,7 @@ impl LocalControl {
                         serde_json::json!({
                             "public_key": entry.public_key,
                             "nick": self.community_nick(&entry.public_key),
+                            "nick_code": nick_code(&entry.public_key),
                             "followed_at": entry.followed_at,
                         })
                     })
@@ -18109,6 +18206,7 @@ impl LocalControl {
                             serde_json::to_value(item).unwrap_or(serde_json::Value::Null);
                         value["fulfiller_nick"] =
                             serde_json::json!(self.community_nick(&item.fulfiller));
+                        value["fulfiller_code"] = serde_json::json!(nick_code(&item.fulfiller));
                         value["item_title"] =
                             serde_json::json!(self.item_title_known(&item.content_hash));
                         value
@@ -18116,6 +18214,7 @@ impl LocalControl {
                     .collect();
                 let mut value = serde_json::to_value(record).unwrap_or(serde_json::Value::Null);
                 value["author_nick"] = serde_json::json!(self.community_nick(&record.author));
+                value["author_code"] = serde_json::json!(nick_code(&record.author));
                 value["fulfillments"] = serde_json::json!(fulfillments);
                 value
             })
@@ -18145,6 +18244,7 @@ impl LocalControl {
                 }
                 let mut value = serde_json::to_value(record).unwrap_or(serde_json::Value::Null);
                 value["author_nick"] = serde_json::json!(self.community_nick(&record.author));
+                value["author_code"] = serde_json::json!(nick_code(&record.author));
                 value["items"] = serde_json::json!(effective);
                 value["item_count"] = serde_json::json!(effective.len());
                 value["automatic"] = serde_json::json!(false);
@@ -18168,6 +18268,7 @@ impl LocalControl {
                     "description": format!("Tudo que a rede catalogou como {label}, junto sozinho."),
                     "author": "",
                     "author_nick": "DB Universal",
+                    "author_code": "",
                     "items": hashes,
                     "item_count": hashes.len(),
                     "automatic": true,
@@ -25617,7 +25718,7 @@ fn serve_connection(
                         } else {
                             normalize_manual_path(&request.path)
                         };
-                        control.import_preview(&path)
+                        control.start_import_preview(&path)
                     });
                 match outcome {
                     Ok(value) => local_json(&mut stream, value, origin),
@@ -25660,6 +25761,9 @@ fn serve_connection(
             }
             ("GET", "/local/v1/import/status") => {
                 local_json(&mut stream, control.import_status(), origin)
+            }
+            ("GET", "/local/v1/import/preview/status") => {
+                local_json(&mut stream, control.import_preview_status(), origin)
             }
             ("POST", "/local/v1/folder-index") => {
                 // Ver dentro da pasta antes de baixar: lista conferida
@@ -37935,6 +38039,68 @@ mod tests {
     }
 
     #[test]
+    fn nick_code_distinguishes_same_nick_and_never_changes() {
+        // Dois "rafael", contas diferentes: código curto diferente,
+        // derivado da chave pública (prefixo do node_id, o mesmo que o
+        // chat já mostrava) e estável ao trocar o nick.
+        let root = std::env::temp_dir().join(format!(
+            "db-nick-code-test-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let manifest = manifest_from_bytes("jogo.zip".into(), b"conteudo");
+        let a = rendezvous_test_identity(0xe1);
+        let b = rendezvous_test_identity(0xe2);
+        let control_a = chat_test_control(&root, "a", &a, &manifest);
+        let control_b = chat_test_control(&root, "b", &b, &manifest);
+        control_a
+            .set_my_profile(Some("rafael"), None, &a.secret)
+            .unwrap();
+        control_b
+            .set_my_profile(Some("rafael"), None, &b.secret)
+            .unwrap();
+
+        let view_a = control_a.profile_view(&a.public_key);
+        let view_b = control_b.profile_view(&b.public_key);
+        assert_eq!(view_a["nick"], "rafael");
+        assert_eq!(view_b["nick"], "rafael");
+        let code_a = view_a["nick_code"].as_str().unwrap().to_string();
+        let code_b = view_b["nick_code"].as_str().unwrap().to_string();
+        assert_eq!(code_a.len(), 6);
+        assert_ne!(code_a, code_b, "nicks iguais têm que se distinguir");
+        assert_eq!(code_a, a.node_id[..6]);
+        assert_eq!(code_b, b.node_id[..6]);
+        assert_eq!(nick_code(&a.public_key), code_a);
+        assert_eq!(nick_code(""), "");
+        assert_eq!(nick_code("não-é-chave"), "");
+
+        // Trocar o nick não muda o código (é da conta, não do nome).
+        control_a
+            .set_my_profile(Some("outro-nick"), None, &a.secret)
+            .unwrap();
+        let view_a2 = control_a.profile_view(&a.public_key);
+        assert_eq!(view_a2["nick"], "outro-nick");
+        assert_eq!(view_a2["nick_code"], code_a.as_str());
+
+        // Loja (quem publicou), chat e seguir pessoas usam o mesmo código.
+        let items = control_a.catalog_items();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].publisher_code, code_a);
+        let now = now_secs();
+        control_a
+            .chat_post_at("geral", "message", "oi", &a.secret, now)
+            .unwrap();
+        let chat = control_a.chat_view_at(&a.secret, now).unwrap();
+        assert_eq!(chat["nick_code"], code_a.as_str());
+        assert_eq!(chat["geral"][0]["nick_code"], code_a.as_str());
+        assert_eq!(chat["geral"][0]["node_short"], code_a.as_str());
+        control_a.follow_person(Some(&b.public_key), None).unwrap();
+        let follows = control_a.follows_view();
+        assert_eq!(follows["follows"][0]["nick_code"], code_b.as_str());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn follows_notifications_seen_and_old_item() {
         let root = std::env::temp_dir().join(format!(
             "db-follows-test-{}-{}",
@@ -37972,6 +38138,10 @@ mod tests {
         assert_eq!(notifications[0]["content_hash"], new_item.content_hash);
         assert_eq!(notifications[0]["title"], "novo.zip");
         assert_eq!(notifications[0]["publisher"], publisher.public_key);
+        assert_eq!(
+            notifications[0]["nick_code"],
+            nick_code(&publisher.public_key).as_str()
+        );
         control.mark_follow_notifications_seen();
         assert!(control.follow_notifications().is_empty());
 
@@ -38013,6 +38183,10 @@ mod tests {
         assert!(control.follow_notifications().is_empty());
         let view = control.follows_view();
         assert_eq!(view["follows"][0]["nick"], "publicador");
+        assert_eq!(
+            view["follows"][0]["nick_code"],
+            nick_code(&publisher.public_key).as_str()
+        );
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -39117,6 +39291,42 @@ mod tests {
         );
         let preview = control.import_preview(&roms).unwrap();
         assert_eq!(preview["covers_matched"], 1);
+        // Prévia em segundo plano (a da tela): resultado e erro ficam
+        // guardados no estado — erro não some mais da caixa.
+        control.start_import_preview(&roms).unwrap();
+        for _ in 0..200 {
+            let status = control.import_preview_status();
+            if status["finished"].as_bool().unwrap_or(false) {
+                assert_eq!(status["result"]["items"], 3, "{status}");
+                assert_eq!(status["error"], "", "{status}");
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(control.import_preview_status()["finished"]
+            .as_bool()
+            .unwrap());
+        control
+            .start_import_preview(&root.join("nao-existe"))
+            .unwrap();
+        for _ in 0..200 {
+            let status = control.import_preview_status();
+            if status["finished"].as_bool().unwrap_or(false) {
+                assert!(
+                    status["error"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .contains("não achei essa pasta"),
+                    "{status}"
+                );
+                assert!(status["result"].is_null(), "{status}");
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(control.import_preview_status()["finished"]
+            .as_bool()
+            .unwrap());
         control
             .start_import(&roms, false, &identity.secret)
             .unwrap();
