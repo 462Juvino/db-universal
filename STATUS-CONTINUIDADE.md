@@ -1,5 +1,76 @@
 # DB Universal — Status de Continuidade
 
+## 2026-12-18 — v0.5.13 (não publicada) — importar em lote + ver dentro/baixar só parte
+- Importar em lote (sistema de ROMs do Rafael): bloco na tela
+  Adicionar aponta a pasta principal; prévia varre sem publicar
+  (itens, bytes, capas casadas/achadas/inválidas, catalogados,
+  duplicados prováveis, ignorados) e importar roda em segundo plano
+  com progresso/relatório (publicados, já existiam, capas aplicadas,
+  erros por item). Capa casa por nome igual (com/sem extensão, caixa
+  ignorada), prefere mesma pasta > pasta de capas (capas/cover/boxart/
+  images...) > qualquer lugar; categoria pela pasta do caminho, depois
+  nome/extensão; modo original padrão, duplicar opcional; duplicado é
+  pelo hash (already_existed no add_original) e só completa
+  capa/categoria se faltar. Endpoints locais import/preview|run|status.
+- Ver dentro e baixar só parte (igual torrent): detalhe de pasta tem
+  "Ver arquivos dentro" (POST /local/v1/folder-index): índice vem do
+  cabeçalho do fluxo, pedaço a pedaço conferido contra o manifesto
+  (local lê daqui; remoto busca só os pedaços do cabeçalho na origem
+  via remote_chunk). Tela marca arquivos, mostra total selecionado e
+  baixa só os pedaços que encostam nos marcados (hash de cada pedaço
+  conferido), gravando na pasta escolhida com pausar/continuar na
+  sessão; estado fora do redesenho da tela.
+- Bateria anti-invasão focada: varredura nunca segue symlink/junction
+  e confere caminho real dentro da raiz canônica; capa disfarçada
+  (script renomeado) recusada por magic bytes na prévia e de novo ao
+  aplicar; nome ADS/reservado Windows recusado no lote;
+  validate_folder_index endurecido (colisão de caixa A.txt/a.txt,
+  arquivo/pasta conflitante a + a/b, caminho >1024, total com
+  checked_add e teto 16 TiB) e assign_folder_offsets saturando
+  (tamanho forjado gigante não estoura/dá a volta); parse_folder_header
+  recusa ../, ADS, reservado, absoluto, offset inconsistente e índice
+  que não combina com o tamanho do manifesto; tela revalida caminho
+  antes de escrever. serve_connection passou a receber &Arc<LocalControl>
+  (thread de importação vive além do pedido).
+- Testes: cargo test 123/123 (2 novos: lote casa capa/categoria e
+  recusa armadilhas + reimportar só duplicado; índice da pasta e
+  forjados recusados), novo scripts/test_import_partial.sh
+  IMPORT_PARTIAL_OK (HTTP: prévia não publica, importa com capa,
+  índice + fatia do arquivo escolhido com hash), regressões
+  FOLDER_TRANSFER_DEDUP=OK, ORIGINAL_OK, ADD_FLOW_OK, COVER_OK
+  (asserção velha do script corrigida: API pública não expõe
+  can_edit_meta desde a auditoria), CATEGORY_OK, PROFILE_OK, JS
+  node --check OK, cargo fmt limpo. NÃO publicado; próxima release
+  precisa ser v0.5.13 (sai junto com a v0.5.12).
+- Limites honestos: baixar só parte exige Chrome/Edge (escolher pasta
+  de destino) e a retomada é na sessão (fechar a aba perde o ponto,
+  igual ao download comum); lista mostra os primeiros 500 arquivos;
+  visual real só no PC do Rafael; junction do Windows não testada
+  aqui (symlink Unix testado, canonicalize é a segunda trava).
+
+## 2026-12-18 — v0.5.12 (não publicada) — conquistas paginadas + perfil enxerga o que publicou
+- Conquistas: paginação de 48 por página com "Página anterior"/
+  "Próxima página" e "Página X de Y · mostrando A–B de N" (antes
+  despejava 240 cards de uma vez); busca/filtro/família voltam pra
+  página 1; trocar de página rola até o topo da grade.
+- Cards "Publicou originalmente"/"Ajuda a guardar" vazios mesmo com
+  itens publicados: o registro de catálogo assinado do próprio item
+  só nascia ao sincronizar com outro PC (sync_bundle) — quem publicou
+  e ainda não sincronizou (NAT do Rafael) tinha perfil vazio.
+  Correção em três frentes: registro nasce ao publicar (upload finish
+  e original/add) e ao abrir o perfil (GET /local/v1/profile);
+  profile_view e métricas mesclam pacotes locais do próprio perfil
+  mesmo sem registro (dono original conhecido de outra pessoa, via
+  registro mais antigo ou capa assinada, = ajudando a guardar; senão
+  publicado por mim), sem duplicar quando o registro existe.
+  ensure_local_catalog_records com HashSet (não varre registros por
+  pacote).
+- Testes: cargo test 121/121 (perfil: publicado sem registro, sem
+  duplicar com registro, capa de outro vira ajudando), test_profile.sh
+  PROFILE_OK (arquivo-a.zip no perfil sem sincronizar + marcadores da
+  paginação), test_original.sh ORIGINAL_OK, JS ok, fmt ok.
+  NÃO publicado; próxima release precisa ser v0.5.12.
+
 ## 2026-12-18 — v0.5.11 (não publicada) — performance + defesa 2 + troca de exe + ADM
 - Performance (números no relatório da bateria, harness em
   target/perf/): catálogo 5.000 itens 104s→142ms, chat 13,4s→29ms,

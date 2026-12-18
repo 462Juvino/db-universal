@@ -47,6 +47,9 @@ curl -fsS "http://127.0.0.1:$PORT_A/" > "$TMP/ui.html"
 grep -q "Meu perfil e conquistas" "$TMP/ui.html"
 grep -q "Trocar foto do perfil" "$TMP/ui.html"
 grep -q "zerar tudo é bem difícil" "$TMP/ui.html"
+grep -q "Próxima página" "$TMP/ui.html"
+grep -q "achPrev" "$TMP/ui.html"
+grep -q "ACH_PAGE_SIZE=48" "$TMP/ui.html"
 CODE="$(curl -sS -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$PORT_A/api/v1/profile")"
 [[ "$CODE" == "405" ]]
 python3 - "http://127.0.0.1:$PORT_A" "http://127.0.0.1:$PORT_B" \
@@ -87,6 +90,10 @@ code, view = post(base_a, "/local/v1/profile",
 assert code == 200, view
 assert view["nick"] == "rafael" and view["avatar_url"], view
 assert view["achievements_total"] >= 1000, view["achievements_total"]
+# Item local publicado aparece no perfil sem sincronizar com ninguém.
+titles = [i["title"] for i in view["published_items"]]
+assert "arquivo-a.zip" in titles, view["published_items"]
+assert view["stats"]["published_items"] >= 1, view["stats"]
 assert view["level"] >= 1 and "xp" in view, view
 key_a = view["public_key"]
 

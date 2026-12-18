@@ -3350,6 +3350,393 @@ fn normalize_manual_path(raw: &str) -> PathBuf {
 /// /local/v1/original/add, chamado só pelo botão final. (Rafael,
 /// 2026-12-18: escolher enviava na hora e não havia botão de
 /// submeter, então ele achava que não tinha subido nada.)
+// ---------- Importar em lote (sistema de ROMs do Rafael) ----------
+// Aponta uma pasta com muitos arquivos (ROMs) e pastas de fotos de
+// capa; publica tudo de uma vez casando capa por nome. A varredura é
+// só leitura local: nunca segue atalho (symlink/junction), confere que
+// cada arquivo continua dentro da pasta apontada e capa só entra se
+// for imagem de verdade (magic bytes), igual à capa manual.
+
+const IMPORT_MAX_ITEMS: usize = 20_000;
+const IMPORT_MAX_DEPTH: usize = 12;
+const IMPORT_MAX_SCANNED: usize = 200_000;
+
+#[derive(Debug, Clone)]
+struct ImportCandidate {
+    path: PathBuf,
+    relative: String,
+    name: String,
+    size: u64,
+    category: Option<String>,
+    cover_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ImportScan {
+    root: PathBuf,
+    items: Vec<ImportCandidate>,
+    covers_found: usize,
+    covers_matched: usize,
+    covers_invalid: usize,
+    skipped_symlinks: usize,
+    skipped_empty: usize,
+    skipped_names: usize,
+    total_bytes: u64,
+}
+
+fn is_cover_image_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [".jpg", ".jpeg", ".png", ".webp"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
+fn is_cover_dir_name(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "capa"
+            | "capas"
+            | "cover"
+            | "covers"
+            | "boxart"
+            | "box-art"
+            | "images"
+            | "imagens"
+            | "art"
+            | "artes"
+            | "thumbnails"
+            | "thumbs"
+    )
+}
+
+/// Chave de casamento capa↔item: nome sem extensão, minúsculas,
+/// espaços/aparados normalizados. "3 Ninjas Kick Back.sfc" casa com
+/// "3 ninjas kick back.png" e também com "3 Ninjas Kick Back.sfc.png".
+fn import_match_keys(name: &str) -> Vec<String> {
+    let lower = name.trim().to_ascii_lowercase();
+    let mut keys = vec![lower.clone()];
+    if let Some((stem, _)) = lower.rsplit_once('.') {
+        if !stem.is_empty() {
+            keys.push(stem.to_string());
+            if let Some((stem2, _)) = stem.rsplit_once('.') {
+                if !stem2.is_empty() {
+                    keys.push(stem2.to_string());
+                }
+            }
+        }
+    }
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
+fn scan_import_folder(root: &Path) -> Result<ImportScan> {
+    let absolute = if root.is_absolute() {
+        root.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(root)
+    };
+    if !absolute.is_dir() {
+        bail!("não achei essa pasta: {}", absolute.display());
+    }
+    // Raiz canônica: tudo que entrar tem que continuar dentro dela,
+    // mesmo se houver junction/atalho no caminho (Windows).
+    let canonical_root = fs::canonicalize(&absolute)
+        .with_context(|| format!("não consegui abrir a pasta {}", absolute.display()))?;
+    let mut scan = ImportScan {
+        root: absolute.clone(),
+        ..Default::default()
+    };
+    // Capas candidatas: chave -> (prioridade, caminho). Prioridade
+    // menor vence: mesma pasta do item é resolvida depois; aqui pasta
+    // de capas conhecida ganha de pasta qualquer.
+    let mut covers: std::collections::HashMap<String, Vec<(u8, PathBuf)>> =
+        std::collections::HashMap::new();
+    let mut raw_items: Vec<(PathBuf, String, String, u64)> = Vec::new();
+    let mut stack: Vec<(PathBuf, usize)> = vec![(absolute.clone(), 0)];
+    let mut scanned = 0usize;
+    while let Some((dir, depth)) = stack.pop() {
+        let mut children: Vec<PathBuf> = match fs::read_dir(&dir) {
+            Ok(entries) => entries.flatten().map(|entry| entry.path()).collect(),
+            Err(_) => continue,
+        };
+        children.sort();
+        for child in children {
+            scanned += 1;
+            if scanned > IMPORT_MAX_SCANNED {
+                bail!("pasta grande demais pra importar de uma vez (mais de {IMPORT_MAX_SCANNED} arquivos); importe por partes");
+            }
+            let Ok(metadata) = fs::symlink_metadata(&child) else {
+                continue;
+            };
+            if metadata.file_type().is_symlink() {
+                // Atalho/junction nunca é seguido: poderia apontar pra
+                // fora da pasta (documentos, sistema) e publicar o que
+                // a pessoa não apontou.
+                scan.skipped_symlinks += 1;
+                continue;
+            }
+            let Some(name) = child
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_string)
+            else {
+                scan.skipped_names += 1;
+                continue;
+            };
+            if metadata.is_dir() {
+                if depth < IMPORT_MAX_DEPTH {
+                    stack.push((child, depth + 1));
+                }
+                continue;
+            }
+            if !metadata.is_file() {
+                continue;
+            }
+            // Defesa em profundidade: caminho real dentro da raiz.
+            match fs::canonicalize(&child) {
+                Ok(real) if real.starts_with(&canonical_root) => {}
+                _ => {
+                    scan.skipped_symlinks += 1;
+                    continue;
+                }
+            }
+            let relative = child
+                .strip_prefix(&absolute)
+                .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| name.clone());
+            if is_cover_image_name(&name) {
+                // Capa só vira capa se for imagem de verdade e caber no
+                // teto; disfarçada (script/executável renomeado) é
+                // descartada aqui e nunca publicada como capa.
+                let valid = metadata.len() > 0
+                    && metadata.len() <= COVER_MAX_BYTES as u64
+                    && fs::read(&child)
+                        .map(|bytes| validate_cover_image(&bytes).is_ok())
+                        .unwrap_or(false);
+                if !valid {
+                    scan.covers_invalid += 1;
+                    continue;
+                }
+                scan.covers_found += 1;
+                let parent_is_cover_dir = child
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    .map(is_cover_dir_name)
+                    .unwrap_or(false);
+                let priority = if parent_is_cover_dir { 1 } else { 2 };
+                for key in import_match_keys(&name) {
+                    covers
+                        .entry(key)
+                        .or_default()
+                        .push((priority, child.clone()));
+                }
+                continue;
+            }
+            if metadata.len() == 0 {
+                scan.skipped_empty += 1;
+                continue;
+            }
+            // Nome que o Windows interpretaria como outro caminho
+            // (ADS "arquivo:fluxo", reservado CON, ponto final) não
+            // entra no lote: seria publicado com nome traiçoeiro.
+            if validate_folder_path(&name).is_err() {
+                scan.skipped_names += 1;
+                continue;
+            }
+            raw_items.push((child, relative, name, metadata.len()));
+            if raw_items.len() > IMPORT_MAX_ITEMS {
+                bail!("itens demais pra importar de uma vez (mais de {IMPORT_MAX_ITEMS}); importe por partes");
+            }
+        }
+    }
+    raw_items.sort_by(|a, b| a.1.cmp(&b.1));
+    for (path, relative, name, size) in raw_items {
+        // Categoria: nome das pastas do caminho primeiro (SNES/,
+        // "Super Nintendo/"), depois nome/extensão do arquivo.
+        let mut category = None;
+        for component in relative.split('/').rev().skip(1) {
+            if let Some(found) = suggest_category(component) {
+                category = Some(found.to_string());
+                break;
+            }
+        }
+        if category.is_none() {
+            category = suggest_category(&name).map(str::to_string);
+        }
+        // Capa: mesmo nome; prefere capa na mesma pasta do item, depois
+        // pasta de capas, depois qualquer lugar da árvore.
+        let item_dir = path.parent().map(Path::to_path_buf);
+        let mut best: Option<(u8, PathBuf)> = None;
+        for key in import_match_keys(&name) {
+            if let Some(candidates) = covers.get(&key) {
+                for (priority, cover) in candidates {
+                    let effective = if cover.parent() == item_dir.as_deref() {
+                        0
+                    } else {
+                        *priority
+                    };
+                    let better = best
+                        .as_ref()
+                        .map(|(current, _)| effective < *current)
+                        .unwrap_or(true);
+                    if better {
+                        best = Some((effective, cover.clone()));
+                    }
+                }
+            }
+        }
+        let cover_path = best.map(|(_, cover)| cover);
+        if cover_path.is_some() {
+            scan.covers_matched += 1;
+        }
+        scan.total_bytes = scan.total_bytes.saturating_add(size);
+        scan.items.push(ImportCandidate {
+            path,
+            relative,
+            name,
+            size,
+            category,
+            cover_path,
+        });
+    }
+    Ok(scan)
+}
+
+fn import_preview_json(scan: &ImportScan) -> serde_json::Value {
+    let categorized = scan.items.iter().filter(|i| i.category.is_some()).count();
+    // Possíveis duplicados na prévia: mesmo nome+tamanho (o hash, na
+    // importação, é quem decide de verdade).
+    let mut seen = std::collections::HashSet::new();
+    let mut possible_duplicates = 0usize;
+    for item in &scan.items {
+        if !seen.insert((item.name.to_ascii_lowercase(), item.size)) {
+            possible_duplicates += 1;
+        }
+    }
+    serde_json::json!({
+        "ok": true,
+        "path": scan.root.display().to_string(),
+        "items": scan.items.len(),
+        "total_bytes": scan.total_bytes,
+        "covers_found": scan.covers_found,
+        "covers_matched": scan.covers_matched,
+        "covers_invalid": scan.covers_invalid,
+        "categorized": categorized,
+        "possible_duplicates": possible_duplicates,
+        "skipped_symlinks": scan.skipped_symlinks,
+        "skipped_empty": scan.skipped_empty,
+        "skipped_names": scan.skipped_names,
+        "sample": scan.items.iter().take(200).map(|item| serde_json::json!({
+            "name": item.name,
+            "relative": item.relative,
+            "size": item.size,
+            "category": item.category,
+            "has_cover": item.cover_path.is_some(),
+        })).collect::<Vec<_>>(),
+    })
+}
+
+#[derive(Debug, Clone, Default)]
+struct ImportJobState {
+    running: bool,
+    finished: bool,
+    total: usize,
+    done: usize,
+    published: usize,
+    duplicates: usize,
+    covers_applied: usize,
+    current: String,
+    errors: Vec<String>,
+}
+
+fn import_job_json(job: &ImportJobState) -> serde_json::Value {
+    serde_json::json!({
+        "ok": true,
+        "running": job.running,
+        "finished": job.finished,
+        "total": job.total,
+        "done": job.done,
+        "published": job.published,
+        "duplicates": job.duplicates,
+        "covers_applied": job.covers_applied,
+        "current": job.current,
+        "errors": job.errors,
+    })
+}
+
+/// Índice de uma pasta (ver dentro antes de baixar): o índice mora no
+/// cabeçalho do fluxo, que é parte do conteúdo endereçado por hash —
+/// cada pedaço do cabeçalho é conferido contra o manifesto antes de
+/// qualquer nome/tamanho ser mostrado. Lista forjada não passa:
+/// caminho malicioso, offset inconsistente ou tamanho que estoura o
+/// manifesto são recusados aqui, antes da tela.
+fn parse_folder_header(stream_prefix: &[u8], manifest_size: u64) -> Result<(FolderIndex, u64)> {
+    if stream_prefix.len() < FOLDER_MAGIC.len() + 8
+        || &stream_prefix[..FOLDER_MAGIC.len()] != FOLDER_MAGIC
+    {
+        bail!("este item não é uma pasta do DB");
+    }
+    let header_len = u64::from_be_bytes(
+        stream_prefix[FOLDER_MAGIC.len()..FOLDER_MAGIC.len() + 8]
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("cabeçalho de pasta inválido"))?,
+    );
+    if header_len == 0 || header_len > 256 * 1024 * 1024 || header_len > manifest_size {
+        bail!("índice de pasta fora do limite");
+    }
+    let json_end = (FOLDER_MAGIC.len() + 8) as u64 + header_len;
+    if (stream_prefix.len() as u64) < json_end {
+        bail!("cabeçalho de pasta incompleto");
+    }
+    let index: FolderIndex =
+        serde_json::from_slice(&stream_prefix[FOLDER_MAGIC.len() + 8..json_end as usize])?;
+    validate_folder_index(&index)?;
+    let mut entries = index.entries.clone();
+    let payload = assign_folder_offsets(&mut entries);
+    if entries != index.entries {
+        bail!("índice de pasta com offsets inconsistentes");
+    }
+    let header_total = json_end.div_ceil(CHUNK_SIZE as u64) * CHUNK_SIZE as u64;
+    // Fluxos antigos sem padding também são aceitos.
+    let payload_start = if header_total + payload == manifest_size {
+        header_total
+    } else if json_end + payload == manifest_size {
+        json_end
+    } else {
+        bail!("índice de pasta não combina com o tamanho do item");
+    };
+    Ok((index, payload_start))
+}
+
+fn folder_index_json(
+    content_hash: &str,
+    index: &FolderIndex,
+    payload_start: u64,
+    manifest: &Manifest,
+) -> serde_json::Value {
+    let files: Vec<&FolderEntry> = index.entries.iter().filter(|e| e.kind == "file").collect();
+    serde_json::json!({
+        "ok": true,
+        "content_hash": content_hash,
+        "name": index.name,
+        "payload_start": payload_start,
+        "chunk_size": manifest.chunk_size,
+        "chunks": manifest.chunks,
+        "size": manifest.size,
+        "file_count": files.len(),
+        "files_bytes": files.iter().map(|e| e.size).sum::<u64>(),
+        "entries": index.entries.iter().map(|entry| serde_json::json!({
+            "path": entry.path,
+            "kind": entry.kind,
+            "size": entry.size,
+            "offset": entry.offset,
+            "sha256": entry.sha256,
+        })).collect::<Vec<_>>(),
+    })
+}
+
 fn describe_original_path(path: &Path) -> Result<serde_json::Value> {
     let absolute = if path.is_absolute() {
         path.to_path_buf()
@@ -4314,6 +4701,8 @@ struct LocalControl {
     network_hint: Mutex<String>,
     // Fundador cuja adoção o dono confirmou explicitamente (impressão
     // digital conferida); consumido uma vez na sincronização.
+    // Importação em lote rodando em segundo plano (progresso na tela).
+    import_job: Mutex<Option<ImportJobState>>,
     confirmed_founder_adoption: Mutex<Option<String>>,
 }
 
@@ -4678,6 +5067,7 @@ impl LocalControl {
             relay_registered: Mutex::new(Vec::new()),
             network_hint: Mutex::new(String::new()),
             confirmed_founder_adoption: Mutex::new(None),
+            import_job: Mutex::new(None),
         })
     }
 
@@ -6954,7 +7344,13 @@ impl LocalControl {
             metrics.add("published_items", 1);
             metrics.add("published_bytes", *size);
         }
-        // Itens locais meus ainda sem registro de catálogo contam pra mim.
+        // Itens locais meus ainda sem registro de catálogo contam pra
+        // mim: o registro assinado só nascia ao sincronizar com outro
+        // PC, então quem publicou e ainda não sincronizou via o
+        // perfil vazio. Sem publicador original conhecido de outro
+        // dono (registro mais antigo ou capa assinada), item que está
+        // no meu disco entrou na rede por mim; com dono conhecido,
+        // estou ajudando a guardar.
         if let Ok(packages) = self.packages.lock() {
             for package in packages.iter().filter(|p| {
                 p.manifest.kind != "cover" && !hidden.contains(&p.manifest.content_hash)
@@ -6965,6 +7361,30 @@ impl LocalControl {
                     "copies",
                     &package.manifest.content_hash,
                 );
+                let known_original = original
+                    .get(&package.manifest.content_hash)
+                    .map(|(publisher, _, _)| publisher.clone())
+                    .or_else(|| {
+                        metas
+                            .get(&package.manifest.content_hash)
+                            .map(|meta| meta.publisher.clone())
+                    });
+                match known_original {
+                    Some(publisher) if publisher != self.public_key => {
+                        note_set(
+                            &mut sets,
+                            &self.public_key,
+                            "helping",
+                            &package.manifest.content_hash,
+                        );
+                    }
+                    Some(_) => {}
+                    None => {
+                        let metrics = all.entry(self.public_key.clone()).or_default();
+                        metrics.add("published_items", 1);
+                        metrics.add("published_bytes", package.manifest.size);
+                    }
+                }
             }
         }
         for rating in &stats.ratings {
@@ -7189,6 +7609,51 @@ impl LocalControl {
                 helping.push(entry);
             }
         }
+        // Meu perfil: item que está no meu disco aparece mesmo sem
+        // registro de catálogo (ele só nascia ao sincronizar). Dono
+        // original conhecido de outra pessoa = ajudando a guardar;
+        // senão entrou na rede por mim.
+        if public_key == self.public_key {
+            if let Ok(packages) = self.packages.lock() {
+                for package in packages.iter().filter(|p| {
+                    p.manifest.kind != "cover" && !hidden.contains(&p.manifest.content_hash)
+                }) {
+                    if !seen.insert(package.manifest.content_hash.clone()) {
+                        continue;
+                    }
+                    let original_publisher = metas
+                        .get(&package.manifest.content_hash)
+                        .map(|meta| meta.publisher.clone())
+                        .or_else(|| {
+                            earliest
+                                .get(&package.manifest.content_hash)
+                                .map(|(publisher, _)| publisher.clone())
+                        })
+                        .unwrap_or_default();
+                    let cover_url = metas
+                        .get(&package.manifest.content_hash)
+                        .filter(|meta| meta.cover_hash.is_some())
+                        .map(|_| {
+                            format!(
+                                "/api/v1/cover?content_hash={}",
+                                package.manifest.content_hash
+                            )
+                        });
+                    let entry = serde_json::json!({
+                        "title": package.manifest.name,
+                        "kind": package.manifest.kind,
+                        "content_hash": package.manifest.content_hash,
+                        "size": package.manifest.size,
+                        "cover_url": cover_url,
+                    });
+                    if original_publisher.is_empty() || original_publisher == public_key {
+                        published.push(entry);
+                    } else {
+                        helping.push(entry);
+                    }
+                }
+            }
+        }
         let nick = record
             .as_ref()
             .map(|r| r.nick.clone())
@@ -7401,6 +7866,15 @@ impl LocalControl {
             bail!("não achei esse arquivo ou pasta: {}", absolute.display());
         };
         validate_manifest(&manifest)?;
+        let already_existed = self
+            .packages
+            .lock()
+            .map(|packages| {
+                packages
+                    .iter()
+                    .any(|item| item.manifest.content_hash == manifest.content_hash)
+            })
+            .unwrap_or(false);
         let library = self.data_directory.join("library");
         fs::create_dir_all(&library)?;
         let directory = library.join(&manifest.content_hash);
@@ -7432,6 +7906,7 @@ impl LocalControl {
             "original_mode": !already_duplicated,
             "original_path": source.path,
             "already_duplicated": already_duplicated,
+            "already_existed": already_existed,
         }))
     }
 
@@ -7549,6 +8024,260 @@ impl LocalControl {
         Ok(serde_json::json!({
             "ok": true, "content_hash": content_hash, "original_mode": false,
         }))
+    }
+
+    /// Prévia da importação em lote: varre e conta, sem publicar nada.
+    fn import_preview(&self, root: &Path) -> Result<serde_json::Value> {
+        let scan = scan_import_folder(root)?;
+        if scan.items.is_empty() {
+            bail!("não achei arquivos pra importar nessa pasta (capas sozinhas não viram item)");
+        }
+        Ok(import_preview_json(&scan))
+    }
+
+    /// Importação em lote em segundo plano, com progresso consultável.
+    /// Modo original por padrão (sem duplicar GBs); duplicar é opção.
+    /// Um item que falha não para os outros; duplicado (mesmo conteúdo
+    /// já no DB) é contado e só recebe capa/categoria se faltar.
+    fn start_import(
+        self: &Arc<Self>,
+        root: &Path,
+        duplicate: bool,
+        secret: &str,
+    ) -> Result<serde_json::Value> {
+        let scan = scan_import_folder(root)?;
+        if scan.items.is_empty() {
+            bail!("não achei arquivos pra importar nessa pasta");
+        }
+        {
+            let mut job = self
+                .import_job
+                .lock()
+                .map_err(|_| anyhow::anyhow!("importação indisponível agora"))?;
+            if job.as_ref().map(|state| state.running).unwrap_or(false) {
+                bail!("já tem uma importação rodando; espera ela terminar");
+            }
+            *job = Some(ImportJobState {
+                running: true,
+                total: scan.items.len(),
+                ..Default::default()
+            });
+        }
+        let control = Arc::clone(self);
+        let total = scan.items.len();
+        let covers_matched = scan.covers_matched;
+        let secret = secret.to_string();
+        thread::spawn(move || {
+            for item in &scan.items {
+                if let Ok(mut job) = control.import_job.lock() {
+                    if let Some(state) = job.as_mut() {
+                        state.current = item.name.clone();
+                    }
+                }
+                let outcome = (|| -> Result<(bool, bool)> {
+                    // Já existia? O hash decide: add_original devolve o
+                    // content_hash; se o pacote já estava aqui, é
+                    // duplicado (não republica, só completa capa).
+                    let added = control.add_original(&item.path)?;
+                    let content_hash = added["content_hash"]
+                        .as_str()
+                        .context("importação sem hash do item")?
+                        .to_string();
+                    let already = added["already_existed"].as_bool().unwrap_or(false);
+                    let mut cover_applied = false;
+                    let existing = control.item_meta(&content_hash);
+                    let needs_cover = item.cover_path.is_some()
+                        && existing
+                            .as_ref()
+                            .map(|m| m.cover_hash.is_none())
+                            .unwrap_or(true);
+                    let needs_category = item.category.is_some()
+                        && existing
+                            .as_ref()
+                            .map(|m| m.category.is_none())
+                            .unwrap_or(true);
+                    if needs_cover || needs_category {
+                        let cover = if needs_cover {
+                            let cover_path = item.cover_path.as_ref().unwrap();
+                            // Relê conferindo tamanho e magic bytes na
+                            // hora de aplicar (arquivo pode ter mudado
+                            // entre a prévia e agora).
+                            let metadata = fs::metadata(cover_path)?;
+                            if metadata.len() > COVER_MAX_BYTES as u64 {
+                                bail!("capa grande demais");
+                            }
+                            Some(Some(fs::read(cover_path)?))
+                        } else {
+                            None
+                        };
+                        let category = if needs_category {
+                            Some(item.category.clone())
+                        } else {
+                            None
+                        };
+                        let description = existing
+                            .as_ref()
+                            .map(|m| m.description.clone())
+                            .unwrap_or_default();
+                        control.set_item_meta_with_category(
+                            &content_hash,
+                            &description,
+                            cover,
+                            category,
+                            &secret,
+                        )?;
+                        cover_applied = needs_cover;
+                    }
+                    if duplicate
+                        && control
+                            .package_for_hash(Some(&content_hash))
+                            .map(|package| package.original.is_some())
+                            .unwrap_or(false)
+                    {
+                        control.duplicate_original(&content_hash)?;
+                    }
+                    Ok((already, cover_applied))
+                })();
+                if let Ok(mut job) = control.import_job.lock() {
+                    if let Some(state) = job.as_mut() {
+                        state.done += 1;
+                        match outcome {
+                            Ok((already, cover_applied)) => {
+                                if already {
+                                    state.duplicates += 1;
+                                } else {
+                                    state.published += 1;
+                                }
+                                if cover_applied {
+                                    state.covers_applied += 1;
+                                }
+                            }
+                            Err(error) => {
+                                if state.errors.len() < 100 {
+                                    state.errors.push(format!("{}: {error:#}", item.name));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            control.ensure_local_catalog_records(&secret);
+            if let Ok(mut job) = control.import_job.lock() {
+                if let Some(state) = job.as_mut() {
+                    state.running = false;
+                    state.finished = true;
+                    state.current.clear();
+                }
+            }
+        });
+        Ok(serde_json::json!({
+            "ok": true,
+            "total": total,
+            "covers_matched": covers_matched,
+        }))
+    }
+
+    fn import_status(&self) -> serde_json::Value {
+        match self.import_job.lock().ok().and_then(|job| job.clone()) {
+            Some(job) => import_job_json(&job),
+            None => import_job_json(&ImportJobState::default()),
+        }
+    }
+
+    /// Ver dentro de uma pasta antes de baixar (igual torrent): lista
+    /// nome/tamanho de cada arquivo, vinda do cabeçalho conferido
+    /// pedaço a pedaço contra o manifesto. Item local lê daqui; item
+    /// da rede busca só os pedaços do cabeçalho na origem.
+    fn folder_index_view(&self, content_hash: &str, secret: &str) -> Result<serde_json::Value> {
+        decode_hash(content_hash, "content_hash")?;
+        if let Some(package) = self.package_for_hash(Some(content_hash)) {
+            if package.manifest.kind != "folder" {
+                bail!("este item não é uma pasta");
+            }
+            if let Some(source) = &package.original {
+                if let Some(index) = &source.folder_index {
+                    // Índice guardado do original: valida igual ao que
+                    // veio da rede antes de mostrar qualquer caminho.
+                    let header = folder_header_bytes(index)?;
+                    let (parsed, payload_start) =
+                        parse_folder_header(&header, package.manifest.size)?;
+                    return Ok(folder_index_json(
+                        content_hash,
+                        &parsed,
+                        payload_start,
+                        &package.manifest,
+                    ));
+                }
+            }
+            let manifest = package.manifest.clone();
+            let mut prefix = Vec::new();
+            let mut index_chunk = 0usize;
+            loop {
+                let data = read_package_chunk(&package, index_chunk)?;
+                prefix.extend_from_slice(&data);
+                index_chunk += 1;
+                if prefix.len() >= FOLDER_MAGIC.len() + 8 {
+                    let header_len = u64::from_be_bytes(
+                        prefix[FOLDER_MAGIC.len()..FOLDER_MAGIC.len() + 8]
+                            .try_into()
+                            .map_err(|_| anyhow::anyhow!("cabeçalho de pasta inválido"))?,
+                    );
+                    if header_len == 0 || header_len > 256 * 1024 * 1024 {
+                        bail!("índice de pasta fora do limite");
+                    }
+                    if (prefix.len() as u64) >= (FOLDER_MAGIC.len() + 8) as u64 + header_len {
+                        break;
+                    }
+                }
+                if index_chunk >= manifest.chunks {
+                    bail!("cabeçalho de pasta incompleto");
+                }
+            }
+            let (index, payload_start) = parse_folder_header(&prefix, manifest.size)?;
+            return Ok(folder_index_json(
+                content_hash,
+                &index,
+                payload_start,
+                &manifest,
+            ));
+        }
+        // Item da rede: manifesto conferido contra o catálogo assinado
+        // e só os pedaços do cabeçalho viajam (hash conferido um a um
+        // em remote_chunk).
+        let manifest = self.remote_manifest(content_hash)?;
+        if manifest.kind != "folder" {
+            bail!("este item não é uma pasta");
+        }
+        let mut prefix = Vec::new();
+        let mut index_chunk = 0usize;
+        loop {
+            let data = self.remote_chunk(content_hash, index_chunk, secret)?;
+            prefix.extend_from_slice(&data);
+            index_chunk += 1;
+            if prefix.len() >= FOLDER_MAGIC.len() + 8 {
+                let header_len = u64::from_be_bytes(
+                    prefix[FOLDER_MAGIC.len()..FOLDER_MAGIC.len() + 8]
+                        .try_into()
+                        .map_err(|_| anyhow::anyhow!("cabeçalho de pasta inválido"))?,
+                );
+                if header_len == 0 || header_len > 256 * 1024 * 1024 {
+                    bail!("índice de pasta fora do limite");
+                }
+                if (prefix.len() as u64) >= (FOLDER_MAGIC.len() + 8) as u64 + header_len {
+                    break;
+                }
+            }
+            if index_chunk >= manifest.chunks {
+                bail!("cabeçalho de pasta incompleto");
+            }
+        }
+        let (index, payload_start) = parse_folder_header(&prefix, manifest.size)?;
+        Ok(folder_index_json(
+            content_hash,
+            &index,
+            payload_start,
+            &manifest,
+        ))
     }
 
     fn package_for_hash(&self, content_hash: Option<&str>) -> Option<SharedPackage> {
@@ -16212,11 +16941,13 @@ impl LocalControl {
             .unwrap_or_default();
         let mut changed = false;
         if let Ok(mut records) = self.catalog_records.lock() {
+            let mut mine: std::collections::HashSet<String> = records
+                .iter()
+                .filter(|item| item.record.publisher == self.public_key)
+                .map(|item| item.record.content_hash.clone())
+                .collect();
             for package in packages.iter().filter(|p| p.manifest.kind != "cover") {
-                if records.iter().any(|item| {
-                    item.record.content_hash == package.manifest.content_hash
-                        && item.record.publisher == self.public_key
-                }) {
+                if !mine.insert(package.manifest.content_hash.clone()) {
                     continue;
                 }
                 let updated_at = fs::metadata(package.directory.join("manifest.json"))
@@ -18127,10 +18858,12 @@ fn assign_folder_offsets(entries: &mut [FolderEntry]) -> u64 {
         }
         if entry.size >= CHUNK_SIZE as u64 {
             let chunk = CHUNK_SIZE as u64;
-            cursor = cursor.div_ceil(chunk) * chunk;
+            cursor = cursor.div_ceil(chunk).saturating_mul(chunk);
         }
         entry.offset = cursor;
-        cursor += entry.size;
+        // Saturando: tamanho forjado gigante não estoura nem dá a
+        // volta; quem valida depois recusa a inconsistência.
+        cursor = cursor.saturating_add(entry.size);
     }
     cursor
 }
@@ -18178,14 +18911,49 @@ fn validate_folder_path(path: &str) -> Result<()> {
 }
 
 fn validate_folder_index(index: &FolderIndex) -> Result<()> {
-    if index.name.is_empty() || index.entries.len() > 1_000_000 {
+    if index.name.is_empty() || index.name.len() > 512 || index.entries.len() > 1_000_000 {
         bail!("índice de pasta inválido");
     }
     let mut seen = std::collections::HashSet::new();
+    let mut total: u64 = 0;
     for entry in &index.entries {
+        if entry.path.len() > 1024 {
+            bail!("caminho de pasta longo demais");
+        }
         validate_folder_path(&entry.path)?;
-        if !seen.insert(entry.path.clone()) {
+        // Windows não distingue caixa: "A.txt" e "a.txt" na mesma
+        // pasta se sobrescreveriam ao restaurar/baixar parte.
+        if !seen.insert(entry.path.to_ascii_lowercase()) {
             bail!("caminho repetido na pasta: {}", entry.path);
+        }
+        // Arquivo e pasta com o mesmo prefixo ("a" arquivo e "a/b")
+        // não coexistem em disco nenhum: índice forjado recusado.
+        let mut prefix = String::new();
+        for component in entry
+            .path
+            .split('/')
+            .collect::<Vec<_>>()
+            .iter()
+            .rev()
+            .skip(1)
+            .rev()
+        {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(&component.to_ascii_lowercase());
+            if seen.contains(&format!("file:{prefix}")) {
+                bail!("caminho de pasta conflitante: {}", entry.path);
+            }
+        }
+        if entry.kind == "file" {
+            seen.insert(format!("file:{}", entry.path.to_ascii_lowercase()));
+            total = total
+                .checked_add(entry.size)
+                .context("pasta com tamanho total impossível")?;
+            if total > 16 * 1024 * 1024 * 1024 * 1024 {
+                bail!("pasta grande demais no índice");
+            }
         }
         match entry.kind.as_str() {
             "dir" => {
@@ -21229,6 +21997,7 @@ fn handle_upload_finish(
     control: &LocalControl,
     query: &str,
     origin: Option<&str>,
+    secret: &str,
 ) -> Result<()> {
     let Some(upload_id) = query_value(query, "upload_id") else {
         return local_error(stream, "400 Bad Request", "envio não identificado", origin);
@@ -21389,6 +22158,9 @@ fn handle_upload_finish(
     match result {
         Ok(value) => {
             let _ = fs::remove_dir_all(&staging_root);
+            // Publicou: registro de catálogo assinado nasce agora,
+            // não só na primeira sincronização com outro PC.
+            control.ensure_local_catalog_records(secret);
             local_json(stream, value, origin)
         }
         Err(error) => {
@@ -21585,7 +22357,7 @@ fn serve_connection(
     max_upload_bytes_per_sec: Option<u64>,
     allowed_hours_utc: Option<&[u8]>,
     contribution_enabled: bool,
-    control: &LocalControl,
+    control: &Arc<LocalControl>,
     external_only: bool,
 ) -> Result<()> {
     stream.set_read_timeout(Some(std::time::Duration::from_secs(NETWORK_TIMEOUT_SECS)))?;
@@ -21810,7 +22582,7 @@ fn serve_connection(
                 origin,
             ),
             ("POST", "/local/v1/upload/finish") => {
-                handle_upload_finish(&mut stream, control, query, origin)
+                handle_upload_finish(&mut stream, control, query, origin, secret)
             }
             ("POST", "/local/v1/upload/cancel") => {
                 handle_upload_cancel(&mut stream, control, query, origin)
@@ -22212,6 +22984,10 @@ fn serve_connection(
             }
             ("GET", "/local/v1/profile") => {
                 control.ensure_my_profile(secret);
+                // Item local sem registro de catálogo (publicado antes
+                // de qualquer sincronização) ganha o registro agora,
+                // pra perfil/loja/rede enxergarem o que já é meu.
+                control.ensure_local_catalog_records(secret);
                 let key = query_value(query, "public_key")
                     .filter(|key| decode_hash(key, "public_key").is_ok())
                     .unwrap_or_else(|| control.public_key.clone());
@@ -23110,7 +23886,9 @@ fn serve_connection(
                         } else {
                             normalize_manual_path(&request.path)
                         };
-                        control.add_original(&path)
+                        let value = control.add_original(&path)?;
+                        control.ensure_local_catalog_records(secret);
+                        Ok(value)
                     });
                 match outcome {
                     Ok(value) => local_json(&mut stream, value, origin),
@@ -23165,6 +23943,90 @@ fn serve_connection(
                 let outcome = serde_json::from_slice::<OriginalDuplicate>(&body)
                     .map_err(|_| anyhow::anyhow!("pedido inválido"))
                     .and_then(|request| control.duplicate_original(&request.content_hash));
+                match outcome {
+                    Ok(value) => local_json(&mut stream, value, origin),
+                    Err(error) => local_error(
+                        &mut stream,
+                        "400 Bad Request",
+                        &format!("{error:#}"),
+                        origin,
+                    ),
+                }
+            }
+            ("POST", "/local/v1/import/preview") => {
+                // Importar em lote: prévia só varre e conta (itens,
+                // capas casadas, duplicados prováveis), sem publicar.
+                let length = content_length.unwrap_or(0) as usize;
+                let body = read_exact_body(&mut stream, &initial_body, length, 16 * 1024)?;
+                #[derive(Deserialize)]
+                struct ImportPreview {
+                    #[serde(default)]
+                    path: String,
+                }
+                let outcome = serde_json::from_slice::<ImportPreview>(&body)
+                    .map_err(|_| anyhow::anyhow!("pedido inválido"))
+                    .and_then(|request| {
+                        let path = if request.path.trim().is_empty() {
+                            pick_or_explain(true)?
+                        } else {
+                            normalize_manual_path(&request.path)
+                        };
+                        control.import_preview(&path)
+                    });
+                match outcome {
+                    Ok(value) => local_json(&mut stream, value, origin),
+                    Err(error) => local_error(
+                        &mut stream,
+                        "400 Bad Request",
+                        &format!("{error:#}"),
+                        origin,
+                    ),
+                }
+            }
+            ("POST", "/local/v1/import/run") => {
+                let length = content_length.unwrap_or(0) as usize;
+                let body = read_exact_body(&mut stream, &initial_body, length, 16 * 1024)?;
+                #[derive(Deserialize)]
+                struct ImportRun {
+                    #[serde(default)]
+                    path: String,
+                    #[serde(default)]
+                    mode: String,
+                }
+                let outcome = serde_json::from_slice::<ImportRun>(&body)
+                    .map_err(|_| anyhow::anyhow!("pedido inválido"))
+                    .and_then(|request| {
+                        if request.path.trim().is_empty() {
+                            bail!("escolha a pasta primeiro na prévia");
+                        }
+                        let path = normalize_manual_path(&request.path);
+                        control.start_import(&path, request.mode == "duplicate", secret)
+                    });
+                match outcome {
+                    Ok(value) => local_json(&mut stream, value, origin),
+                    Err(error) => local_error(
+                        &mut stream,
+                        "400 Bad Request",
+                        &format!("{error:#}"),
+                        origin,
+                    ),
+                }
+            }
+            ("GET", "/local/v1/import/status") => {
+                local_json(&mut stream, control.import_status(), origin)
+            }
+            ("POST", "/local/v1/folder-index") => {
+                // Ver dentro da pasta antes de baixar: lista conferida
+                // contra o manifesto (cabeçalho pedaço a pedaço).
+                let length = content_length.unwrap_or(0) as usize;
+                let body = read_exact_body(&mut stream, &initial_body, length, 16 * 1024)?;
+                #[derive(Deserialize)]
+                struct FolderIndexRequest {
+                    content_hash: String,
+                }
+                let outcome = serde_json::from_slice::<FolderIndexRequest>(&body)
+                    .map_err(|_| anyhow::anyhow!("pedido inválido"))
+                    .and_then(|request| control.folder_index_view(&request.content_hash, secret));
                 match outcome {
                     Ok(value) => local_json(&mut stream, value, origin),
                     Err(error) => local_error(
@@ -34282,10 +35144,44 @@ mod tests {
             unlocked_before < 20,
             "desbloqueadas sem prova: {unlocked_before}"
         );
-        assert!(
-            view["published_items"].as_array().unwrap().is_empty()
-                || view["stats"]["published_items"].as_u64().unwrap() <= 1
+        // Item local publicado aparece no perfil mesmo sem registro
+        // de catálogo (ele só nascia ao sincronizar — perfil vazio
+        // pra quem publicou e ainda não sincronizou era o bug).
+        let published = view["published_items"].as_array().unwrap();
+        assert_eq!(published.len(), 1, "{published:?}");
+        assert_eq!(published[0]["title"], "jogo.zip");
+        assert_eq!(view["stats"]["published_items"], 1);
+        assert!(view["helping_items"].as_array().unwrap().is_empty());
+        // Com o registro criado (abrir o perfil/publicar cria), não
+        // duplica: continua um item publicado.
+        control.ensure_local_catalog_records(&me.secret);
+        let view = control.profile_view(&me.public_key);
+        assert_eq!(view["published_items"].as_array().unwrap().len(), 1);
+        assert_eq!(view["stats"]["published_items"], 1);
+        // Capa assinada por outra pessoa = dono original é ela:
+        // o mesmo item local vira "ajuda a guardar", não publicado.
+        control.metas.lock().unwrap().insert(
+            manifest.content_hash.clone(),
+            ItemMeta {
+                version: "db-item-meta/1".into(),
+                content_hash: manifest.content_hash.clone(),
+                publisher: other.public_key.clone(),
+                node_id: other.node_id.clone(),
+                description: String::new(),
+                category: None,
+                cover_hash: None,
+                cover_media_type: None,
+                cover_size: None,
+                revision: 1,
+                updated_at: now_secs(),
+                signature: String::new(),
+            },
         );
+        let view = control.profile_view(&me.public_key);
+        assert!(view["published_items"].as_array().unwrap().is_empty());
+        assert_eq!(view["helping_items"].as_array().unwrap().len(), 1);
+        assert_eq!(view["stats"]["helping_items"], 1);
+        control.metas.lock().unwrap().remove(&manifest.content_hash);
 
         // Prova assinada de entrega (recibo de quem recebeu) gera XP e
         // desbloqueia conquista de entrega; recibo forjado não conta.
@@ -35939,6 +36835,205 @@ mod tests {
         // Estado gravado no fim da rodada (flush), legível do disco.
         let on_disk: AdminState = read_state_json(&root.join("data").join(ADMIN_FILE)).unwrap();
         assert_eq!(on_disk.proposals.len(), 5);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn tiny_png() -> Vec<u8> {
+        // PNG mínimo válido pro validador de capa (IHDR + IEND).
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend_from_slice(&[0, 0, 0, 13]);
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&1u32.to_be_bytes());
+        png.extend_from_slice(&1u32.to_be_bytes());
+        png.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0]);
+        png.extend_from_slice(b"IEND\xaeB`\x82");
+        png
+    }
+
+    #[test]
+    fn import_batch_matches_covers_categories_and_refuses_traps() {
+        let root = std::env::temp_dir().join(format!(
+            "db-import-test-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let roms = root.join("ROMs");
+        fs::create_dir_all(roms.join("Super Nintendo").join("capas")).unwrap();
+        fs::create_dir_all(roms.join("Mega Drive")).unwrap();
+        fs::write(
+            roms.join("Super Nintendo").join("3 Ninjas Kick Back.sfc"),
+            b"rom ninjas",
+        )
+        .unwrap();
+        fs::write(
+            roms.join("Super Nintendo")
+                .join("capas")
+                .join("3 ninjas kick back.PNG"),
+            tiny_png(),
+        )
+        .unwrap();
+        fs::write(roms.join("Mega Drive").join("Sonic.gen"), b"rom sonic").unwrap();
+        // Capa disfarçada: script renomeado pra .png não vira capa.
+        fs::write(
+            roms.join("Mega Drive").join("Sonic.png"),
+            b"<script>alert(1)</script>",
+        )
+        .unwrap();
+        // Duplicado de conteúdo e arquivo vazio.
+        fs::write(roms.join("copia.sfc"), b"rom ninjas").unwrap();
+        fs::write(roms.join("vazio.sfc"), b"").unwrap();
+        // Nome traiçoeiro pro Windows (ADS) e reservado.
+        fs::write(roms.join("jogo.txt:fluxo"), b"ads").unwrap();
+        fs::write(roms.join("CON.sfc"), b"reservado").unwrap();
+        // Atalho pra fora da pasta: nunca seguido nem publicado.
+        #[cfg(unix)]
+        {
+            let outside = root.join("segredo.txt");
+            fs::write(&outside, b"segredo").unwrap();
+            std::os::unix::fs::symlink(&outside, roms.join("atalho.sfc")).unwrap();
+            std::os::unix::fs::symlink(&root, roms.join("pasta-atalho")).unwrap();
+        }
+
+        let scan = scan_import_folder(&roms).unwrap();
+        let names: Vec<&str> = scan.items.iter().map(|i| i.name.as_str()).collect();
+        assert!(names.contains(&"3 Ninjas Kick Back.sfc"), "{names:?}");
+        assert!(names.contains(&"Sonic.gen"), "{names:?}");
+        assert!(!names
+            .iter()
+            .any(|n| n.contains("segredo") || *n == "atalho.sfc"));
+        assert_eq!(scan.covers_matched, 1, "só a capa de verdade casa");
+        assert_eq!(scan.covers_invalid, 1, "capa disfarçada recusada");
+        assert_eq!(scan.skipped_empty, 1);
+        assert!(scan.skipped_names >= 2, "ADS e reservado recusados");
+        #[cfg(unix)]
+        assert!(scan.skipped_symlinks >= 2);
+        let ninjas = scan
+            .items
+            .iter()
+            .find(|i| i.name.starts_with("3 Ninjas"))
+            .unwrap();
+        assert_eq!(ninjas.category.as_deref(), Some("snes"));
+        assert!(ninjas.cover_path.is_some());
+        let sonic = scan.items.iter().find(|i| i.name == "Sonic.gen").unwrap();
+        assert_eq!(sonic.category.as_deref(), Some("mega-drive"));
+        assert!(sonic.cover_path.is_none(), "capa falsa não casa");
+
+        // Importação de verdade num nó: publica, aplica capa/categoria,
+        // duplicado de conteúdo conta uma vez só.
+        let package = root.join("data").join("package");
+        fs::create_dir_all(package.join("chunks")).unwrap();
+        let manifest = manifest_from_bytes("base.zip".into(), b"base");
+        let identity = load_identity(&root.join("id.json")).unwrap();
+        let control = LocalControl::new(
+            &package,
+            manifest.clone(),
+            availability_from_manifest(&manifest),
+            None,
+            &identity.node_id,
+            &identity.public_key,
+        );
+        let preview = control.import_preview(&roms).unwrap();
+        assert_eq!(preview["covers_matched"], 1);
+        control
+            .start_import(&roms, false, &identity.secret)
+            .unwrap();
+        for _ in 0..200 {
+            let status = control.import_status();
+            if status["finished"].as_bool().unwrap_or(false) {
+                assert_eq!(status["published"], 2, "{status}");
+                assert_eq!(status["duplicates"], 1, "{status}");
+                assert_eq!(status["covers_applied"], 1, "{status}");
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(control.import_status()["finished"].as_bool().unwrap());
+        // Reimportar: tudo duplicado, nada republica.
+        control
+            .start_import(&roms, false, &identity.secret)
+            .unwrap();
+        for _ in 0..200 {
+            let status = control.import_status();
+            if status["finished"].as_bool().unwrap_or(false) {
+                assert_eq!(status["published"], 0, "{status}");
+                assert_eq!(status["duplicates"], 3, "{status}");
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn folder_index_view_and_forged_index_refused() {
+        let root = std::env::temp_dir().join(format!(
+            "db-folder-index-test-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let folder = root.join("Pack");
+        fs::create_dir_all(folder.join("sub")).unwrap();
+        fs::write(folder.join("a.txt"), b"aaaa").unwrap();
+        fs::write(folder.join("sub").join("b.txt"), vec![7u8; 3000]).unwrap();
+        let package = root.join("data").join("package");
+        fs::create_dir_all(package.join("chunks")).unwrap();
+        let manifest = manifest_from_bytes("base.zip".into(), b"base");
+        let identity = load_identity(&root.join("id.json")).unwrap();
+        let control = LocalControl::new(
+            &package,
+            manifest.clone(),
+            availability_from_manifest(&manifest),
+            None,
+            &identity.node_id,
+            &identity.public_key,
+        );
+        let added = control.add_original(&folder).unwrap();
+        let content_hash = added["content_hash"].as_str().unwrap().to_string();
+        let view = control
+            .folder_index_view(&content_hash, &identity.secret)
+            .unwrap();
+        assert_eq!(view["file_count"], 2);
+        assert_eq!(view["files_bytes"], 3004);
+        let entries = view["entries"].as_array().unwrap();
+        assert!(entries
+            .iter()
+            .any(|e| e["path"] == "sub/b.txt" && e["size"] == 3000));
+
+        // Índice forjado: caminho ../, ADS, reservado, colisão de
+        // caixa, arquivo/pasta conflitante, tamanho gigante e offset
+        // inconsistente — tudo recusado antes de mostrar/baixar.
+        let forged = |entries: Vec<FolderEntry>| {
+            let index = FolderIndex {
+                name: "Pack".into(),
+                entries,
+            };
+            let header = folder_header_bytes(&index).unwrap();
+            parse_folder_header(&header, header.len() as u64 + 10_000)
+        };
+        let file = |path: &str, size: u64| FolderEntry {
+            path: path.into(),
+            kind: "file".into(),
+            size,
+            sha256: hex_hash(hash(b"x")),
+            offset: 0,
+        };
+        assert!(forged(vec![file("../evil.exe", 1)]).is_err());
+        assert!(forged(vec![file("a.txt:fluxo", 1)]).is_err());
+        assert!(forged(vec![file("CON", 1)]).is_err());
+        assert!(forged(vec![file("C:/Users/x/Startup/evil.exe", 1)]).is_err());
+        assert!(forged(vec![file("A.txt", 1), file("a.txt", 1)]).is_err());
+        assert!(forged(vec![file("a", 1), file("a/b.txt", 1)]).is_err());
+        assert!(forged(vec![file("gigante.bin", u64::MAX)]).is_err());
+        let mut wrong_offset = file("a.txt", 4);
+        wrong_offset.offset = 999;
+        assert!(forged(vec![wrong_offset]).is_err());
+        // Item que não é pasta e hash inventado: erro claro.
+        assert!(control
+            .folder_index_view(&manifest.content_hash, &identity.secret)
+            .is_err());
+        assert!(control
+            .folder_index_view(&hex_hash(hash(b"nada")), &identity.secret)
+            .is_err());
         fs::remove_dir_all(root).unwrap();
     }
 }

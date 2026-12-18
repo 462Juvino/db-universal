@@ -615,6 +615,26 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0d1015;border:1px so
       <button class="primary" id="addDoneStore" type="button">Ver na loja</button>
       <button id="addDoneAnother" type="button">Adicionar outro</button>
     </div>
+    <div class="add-step-box" id="importBox">
+      <div class="add-step-head"><span class="n">⇪</span><b>Importar uma pasta inteira</b><span>muitos arquivos de uma vez, com capa casada pelo nome</span></div>
+      <p class="meta" style="margin:0 0 10px">Tem uma coleção organizada (ex.: pastas de ROMs e pastas de fotos de capa)? Aponte a pasta principal: o DB varre tudo, casa cada capa de mesmo nome com o arquivo, cataloga pela pasta/extensão e mostra a prévia antes de publicar qualquer coisa. Atalhos não são seguidos.</p>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <input id="importPath" type="text" placeholder="Ex.: D:\ROMs" style="flex:1;min-width:240px" aria-label="Pasta pra importar">
+        <button id="importPick" type="button">Escolher pasta…</button>
+        <button id="importPreviewBtn" type="button">Ver prévia</button>
+      </div>
+      <div id="importPreview" style="margin-top:12px"></div>
+      <div id="importRunBox" hidden style="margin-top:12px">
+        <label style="display:block"><input type="radio" name="importMode" value="original" checked> <b>Usar os arquivos onde estão</b> — sem cópia, economiza disco (recomendado pra coleção grande).</label>
+        <label style="display:block;margin-top:6px"><input type="radio" name="importMode" value="duplicate"> <b>Duplicar pro DB</b> — copia tudo pra dentro do DB; ocupa espaço em dobro.</label>
+        <div style="display:flex;gap:8px;align-items:center;margin-top:12px;flex-wrap:wrap">
+          <button class="primary" id="importRunBtn" type="button">Importar tudo pra rede</button>
+          <span class="meta" id="importStatus"></span>
+        </div>
+        <div class="progress" id="importProgress" hidden style="margin-top:10px"><small id="importProgressLabel">Importando…</small><div class="track"><div class="fill" id="importFill"></div></div></div>
+        <div id="importReport" style="margin-top:10px"></div>
+      </div>
+    </div>
     <div class="add-footer">
       <div class="add-step-head" style="margin:0"><span class="n">3</span><b>Subir pra rede</b></div>
       <span class="why" id="submitWhy">Escolha um arquivo ou pasta no passo 1 pra liberar o botão.</span>
@@ -1089,6 +1109,7 @@ function drawDetail(){
     </dl></div>
    </div>
   </div>
+  ${folderPanelHtml(item)}
   <div class="panel" style="margin-top:22px"><h3>Comentários</h3>
    <div id="commentsList">${commentsHtml()}</div>
    <form class="comment-form" id="commentForm">
@@ -1102,7 +1123,7 @@ function drawDetail(){
     </div>
    </form>
   </div>`;
- bindActions();
+ bindActions();bindFolderPanel();
  if(commentDraft)$("#commentText").value=commentDraft;
  if(commentStarsDraft)$("#commentStars").value=commentStarsDraft;
  $("#commentForm").onsubmit=async e=>{
@@ -1746,6 +1767,152 @@ $("#editMetaSave").onclick=async()=>{
  }catch(e){notice("Não consegui salvar: "+e.message,"bad")}
 };
 
+// ---------- Importar em lote + ver dentro da pasta (Rafael) ----------
+let importPreviewData=null,importPolling=false;
+async function importPreview(path){
+ const box=$("#importPreview");box.innerHTML='<p class="meta">Varrendo a pasta…</p>';
+ try{
+  const r=await localPost("/local/v1/import/preview",{path:path||""});
+  importPreviewData=r;$("#importPath").value=r.path;
+  const sample=r.sample.slice(0,12).map(i=>`<li>${esc(i.relative)} · ${bytes(i.size)}${i.category?" · "+esc(categoryLabel(i.category)||i.category):""}${i.has_cover?" · 🖼 capa":""}</li>`).join("");
+  box.innerHTML=`<div class="panel" style="margin:0"><b>${r.items} item(ns)</b> · ${bytes(r.total_bytes)} no total<br>
+   <span class="meta">🖼 ${r.covers_matched} com capa casada (de ${r.covers_found} capas achadas${r.covers_invalid?", "+r.covers_invalid+" imagem(ns) recusada(s) por não ser imagem de verdade":""}) · ${r.categorized} catalogado(s) pela pasta/extensão${r.possible_duplicates?" · "+r.possible_duplicates+" possível(is) duplicado(s)":""}${r.skipped_symlinks?" · "+r.skipped_symlinks+" atalho(s) ignorado(s)":""}${r.skipped_empty?" · "+r.skipped_empty+" vazio(s)":""}${r.skipped_names?" · "+r.skipped_names+" nome(s) recusado(s)":""}</span>
+   <ul class="meta" style="margin:10px 0 0;padding-left:18px">${sample}${r.items>12?"<li>… e mais "+(r.items-12)+"</li>":""}</ul></div>`;
+  $("#importRunBox").hidden=false;$("#importReport").innerHTML="";$("#importStatus").textContent="";
+ }catch(e){box.innerHTML="";notice("Não consegui varrer essa pasta: "+e.message,"bad")}
+}
+async function importPoll(){
+ if(importPolling)return;importPolling=true;
+ try{
+  while(true){
+   const s=await getJson("/local/v1/import/status");
+   const pct=s.total?Math.round(s.done*100/s.total):0;
+   $("#importProgress").hidden=false;$("#importFill").style.width=pct+"%";
+   $("#importProgressLabel").textContent=s.running?`Importando ${s.done} de ${s.total} — ${s.current||""}`:"Importação terminada";
+   $("#importStatus").textContent=`${s.published} publicado(s) · ${s.duplicates} já existia(m) · ${s.covers_applied} capa(s) aplicada(s)`;
+   if(!s.running){
+    $("#importReport").innerHTML=`<div class="panel" style="margin:0"><b>Pronto ✓</b> ${s.published} item(ns) novo(s) na rede, ${s.duplicates} já existia(m), ${s.covers_applied} capa(s) aplicada(s).${s.errors&&s.errors.length?`<br><span class="meta">Não entraram (${s.errors.length}):<br>${s.errors.slice(0,20).map(esc).join("<br>")}</span>`:""}</div>`;
+    $("#importRunBtn").disabled=false;toast("Importação terminada ✓");refresh();break;
+   }
+   await new Promise(r=>setTimeout(r,1000));
+  }
+ }catch(e){notice("Perdi o andamento da importação: "+e.message,"bad");$("#importRunBtn").disabled=false}
+ importPolling=false;
+}
+function bindImport(){
+ const pick=$("#importPick");if(!pick||pick._bound)return;pick._bound=true;
+ pick.onclick=()=>importPreview("");
+ $("#importPreviewBtn").onclick=()=>importPreview($("#importPath").value.trim());
+ $("#importRunBtn").onclick=async()=>{
+  if(!importPreviewData){toast("Veja a prévia primeiro.");return}
+  const mode=document.querySelector('input[name="importMode"]:checked')?.value||"original";
+  $("#importRunBtn").disabled=true;$("#importReport").innerHTML="";
+  try{await localPost("/local/v1/import/run",{path:importPreviewData.path,mode});importPoll()}
+  catch(e){notice("Não consegui começar a importação: "+e.message,"bad");$("#importRunBtn").disabled=false}
+ };
+}
+// Ver dentro da pasta e baixar só parte (igual torrent). O estado mora
+// fora do desenho: a tela redesenha a cada atualização e a marcação,
+// o progresso e a pausa precisam sobreviver ao redesenho.
+let folderView={hash:null,data:null,selected:new Set(),loading:false,error:"",partial:null};
+function folderPathSafe(path){
+ return !!path&&!path.startsWith("/")&&!path.includes("\\")&&path.split("/").every(c=>c&&c!=="."&&c!==".."&&!c.includes(":")&&!c.endsWith(".")&&!c.endsWith(" ")&&!/^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\.|$)/i.test(c));
+}
+function folderPanelHtml(item){
+ if(item.kind!=="folder")return "";
+ const fv=folderView;
+ let body="";
+ if(fv.hash!==item.content_hash||!fv.data){
+  body=fv.loading?'<p class="meta">Abrindo a lista de arquivos…</p>':fv.error?`<p class="meta" style="color:var(--bad,#e66)">${esc(fv.error)}</p>`:'<p class="meta">Veja o que tem dentro e baixe só os arquivos que quiser, sem baixar a pasta inteira.</p>';
+  return `<div class="panel" style="margin-top:22px"><h3>Arquivos dentro desta pasta</h3>${body}<button type="button" data-folder-open="${item.content_hash}">Ver arquivos dentro</button></div>`;
+ }
+ const files=fv.data.entries.filter(e=>e.kind==="file");
+ const sel=files.filter(e=>fv.selected.has(e.path));
+ const selBytes=sel.reduce((a,e)=>a+e.size,0);
+ const p=fv.partial;
+ const rows=fv.data.entries.slice(0,500).map(e=>{
+  if(e.kind==="dir")return `<div class="meta" style="padding:4px 0">📁 ${esc(e.path)}/</div>`;
+  const checked=fv.selected.has(e.path)?" checked":"";
+  return `<label style="display:flex;gap:8px;align-items:center;padding:4px 0"><input type="checkbox" data-folder-file="${esc(e.path)}"${checked}><span style="flex:1">${esc(e.path)}</span><span class="meta">${bytes(e.size)}</span></label>`;
+ }).join("");
+ body=`<p class="meta">${fv.data.file_count} arquivo(s) · ${bytes(fv.data.files_bytes)} no total. Marque o que quer baixar:</p>
+  <div style="display:flex;gap:8px;flex-wrap:wrap;margin:8px 0"><button type="button" data-folder-all="1">Marcar tudo</button><button type="button" data-folder-none="1">Desmarcar tudo</button></div>
+  <div style="max-height:360px;overflow:auto;border:1px solid var(--line,#333);border-radius:10px;padding:8px 12px">${rows}${fv.data.entries.length>500?'<p class="meta">Mostrando os primeiros 500 — baixe a pasta inteira pelo botão Baixar pra pegar o resto.</p>':""}</div>
+  <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:12px">
+   ${p&&!p.done?(p.paused?`<button class="primary" type="button" data-folder-resume="1">Continuar download</button>`:`<button type="button" data-folder-pause="1">Pausar</button>`):`<button class="primary" type="button" data-folder-download="1" ${sel.length?"":"disabled"}>Baixar selecionados (${sel.length} · ${bytes(selBytes)})</button>`}
+   <span class="meta">${p?(p.done?"Pronto! Arquivos baixados e conferidos ✓":`Baixando ${esc(p.current||"")} — ${bytes(p.bytesDone)} de ${bytes(p.bytesTotal)}${p.paused?" (pausado)":""}`):""}</span>
+  </div>`;
+ return `<div class="panel" style="margin-top:22px"><h3>Arquivos dentro desta pasta</h3>${body}</div>`;
+}
+async function openFolderView(hash){
+ folderView={hash,data:null,selected:new Set(),loading:true,error:"",partial:null};drawDetail();
+ try{
+  const data=await localPost("/local/v1/folder-index",{content_hash:hash});
+  for(const e of data.entries)if(!folderPathSafe(e.path))throw new Error("a pasta contém um caminho perigoso ("+e.path+") e foi recusada.");
+  folderView.data=data;folderView.loading=false;
+ }catch(e){folderView.loading=false;folderView.error="Não consegui abrir a lista: "+e.message}
+ drawDetail();
+}
+async function runPartialDownload(){
+ const fv=folderView,p=fv.partial;if(!p||p.running)return;p.running=true;
+ try{
+  const manifest=await getJson("/api/v1/manifest?content_hash="+encodeURIComponent(fv.hash));
+  const chunkSize=fv.data.chunk_size||1048576;
+  while(p.entryIdx<p.entries.length){
+   const entry=p.entries[p.entryIdx];p.current=entry.path;
+   if(!p.writable){
+    const parts=entry.path.split("/");const fileName=parts.pop();
+    const dir=parts.length?await dirHandleFor(p.root,parts.join("/"),true):p.root;
+    const handle=await dir.getFileHandle(fileName,{create:true});
+    p.writable=await handle.createWritable();
+    p.chunkPos=0;
+   }
+   const start=fv.data.payload_start+entry.offset,end=start+entry.size;
+   while(p.chunkPos<entry.size){
+    if(p.paused){p.running=false;drawDetail();return}
+    const pos=start+p.chunkPos,index=Math.floor(pos/chunkSize);
+    const r=await fetch(endpoint+"/api/v1/chunks/"+index+"?content_hash="+encodeURIComponent(fv.hash),{cache:"no-store"});
+    if(!r.ok)throw new Error("Não consegui baixar um pedaço (erro "+r.status+"). Você pode continuar de onde estava.");
+    const part=await r.arrayBuffer();
+    const actual=await sha256Hex(part);
+    if(actual&&manifest.chunk_hashes[index]&&actual!==manifest.chunk_hashes[index])throw new Error("Um pedaço veio diferente do esperado e foi recusado. Tente continuar de novo.");
+    const from=pos-index*chunkSize,take=Math.min(entry.size-p.chunkPos,part.byteLength-from);
+    await p.writable.write(new Uint8Array(part,from,take));
+    p.chunkPos+=take;p.bytesDone+=take;
+    if(Date.now()-(p.lastDraw||0)>600){p.lastDraw=Date.now();drawDetail()}
+   }
+   await p.writable.close();p.writable=null;p.entryIdx++;p.chunkPos=0;drawDetail();
+  }
+  p.done=true;p.current="";toast("Pronto! Arquivos selecionados baixados e conferidos ✓");
+  localPost("/local/v1/download-complete",{content_hash:fv.hash}).catch(()=>{});
+ }catch(e){p.paused=true;notice(e.message||"O download parou. Você pode continuar de onde estava.","bad")}
+ p.running=false;drawDetail();
+}
+async function startPartialDownload(){
+ const fv=folderView;if(!fv.data)return;
+ const entries=fv.data.entries.filter(e=>e.kind==="file"&&fv.selected.has(e.path)).sort((a,b)=>a.offset-b.offset);
+ if(!entries.length){toast("Marque pelo menos um arquivo.");return}
+ for(const e of entries)if(!folderPathSafe(e.path)){notice("Caminho perigoso recusado: "+e.path,"bad");return}
+ if(!window.showDirectoryPicker){notice("Baixar só parte precisa do Chrome ou Edge (escolher a pasta de destino). Neste navegador, use o botão Baixar pra pegar a pasta inteira.","bad");return}
+ let root;try{root=await window.showDirectoryPicker()}catch(e){if(e&&e.name==="AbortError")return;notice("Não consegui abrir a escolha da pasta.","bad");return}
+ fv.partial={root,entries,entryIdx:0,chunkPos:0,writable:null,paused:false,running:false,done:false,current:"",bytesDone:0,bytesTotal:entries.reduce((a,e)=>a+e.size,0),lastDraw:0};
+ drawDetail();runPartialDownload();
+}
+function bindFolderPanel(){
+ document.querySelectorAll("[data-folder-open]").forEach(b=>b.onclick=()=>openFolderView(b.dataset.folderOpen));
+ document.querySelectorAll("[data-folder-file]").forEach(c=>c.onchange=()=>{
+  if(c.checked)folderView.selected.add(c.dataset.folderFile);else folderView.selected.delete(c.dataset.folderFile);
+  drawDetail();
+ });
+ document.querySelectorAll("[data-folder-all]").forEach(b=>b.onclick=()=>{
+  folderView.data.entries.forEach(e=>{if(e.kind==="file")folderView.selected.add(e.path)});drawDetail();
+ });
+ document.querySelectorAll("[data-folder-none]").forEach(b=>b.onclick=()=>{folderView.selected.clear();drawDetail()});
+ document.querySelectorAll("[data-folder-download]").forEach(b=>b.onclick=startPartialDownload);
+ document.querySelectorAll("[data-folder-pause]").forEach(b=>b.onclick=()=>{if(folderView.partial){folderView.partial.paused=true;drawDetail()}});
+ document.querySelectorAll("[data-folder-resume]").forEach(b=>b.onclick=()=>{if(folderView.partial){folderView.partial.paused=false;drawDetail();runPartialDownload()}});
+}
+bindImport();
 // Adicionar em 3 passos (Rafael, 2026-12-18: escolher enviava na
 // hora e não havia botão de submeter — ele achava que não subia).
 // Passo 1 só PREPARA o item (staged); capa/categoria são o passo 2;
@@ -2130,6 +2297,7 @@ setInterval(loadChat,15000);
 const tutorialSteps=[
  {title:"Bem-vindo ao DB Universal!",text:"Pense nele como uma loja dos seus próprios arquivos: tudo guardado, fácil de achar e de baixar de novo, sem comandos e sem palavras difíceis."},
  {title:"Na Loja você baixa",text:"Cada cartão é um arquivo guardado. Aperte o botão verde Baixar e ele vem para o seu computador, conferido pedaço por pedaço. Dá para pausar e continuar depois."},
+ {title:"Importar uma pasta inteira",text:"Tem coleção organizada (ROMs + pastas de capas)? Em Adicionar, no bloco Importar uma pasta inteira, aponte a pasta principal: o DB casa cada capa de mesmo nome, cataloga pela pasta e mostra a prévia antes de publicar. E numa pasta da loja, Ver arquivos dentro deixa baixar só os arquivos marcados, igual torrent."},
  {title:"Adicionar em 3 passos",text:"Na área “Adicionar”: 1) escolha ou arraste o arquivo/pasta (isso só prepara); 2) categoria, capa e descrição se quiser; 3) aperte o botão grande “Subir pra rede” no rodapé. Só aí ele publica."},
  {title:"Capa igual loja de jogos",text:"Ao adicionar um arquivo ou pasta, você pode escolher uma imagem de capa e uma descrição curta. Elas aparecem no cartão da Loja pra todo mundo — e dá pra trocar depois no botão “Editar capa e descrição”."},
  {title:"Você manda no seu PC",text:"No topo, “Meu PC” mostra memória, espaço em disco e velocidade. Você escolhe quanto espaço o DB pode usar e pode pausar tudo com um clique."},
@@ -2341,11 +2509,13 @@ function drawProfile(){
    </select>
   </div>
   <div class="ach-grid" id="achGrid"></div>
+  <div id="achPager" style="display:flex;gap:10px;align-items:center;justify-content:center;margin:16px 0 4px;flex-wrap:wrap"></div>
   <div class="screen-head" style="margin-top:26px"><div><h2>Publicou originalmente</h2><p>Itens que entraram na rede por esta pessoa.</p></div></div>
   <div class="profile-items">${p.published_items?.length?p.published_items.map(itemHtml).join(""):`<div class="empty"><strong>Nada publicado ainda</strong>Quando esta pessoa publicar um item, ele aparece aqui.</div>`}</div>
   <div class="screen-head" style="margin-top:26px"><div><h2>Ajuda a guardar</h2><p>Cópias que este computador mantém pra rede não perder os itens.</p></div></div>
   <div class="profile-items">${p.helping_items?.length?p.helping_items.map(itemHtml).join(""):`<div class="empty"><strong>Nenhuma cópia de ajuda ainda</strong>Guardar cópias rende créditos, XP e conquistas.</div>`}</div>
   ${profileCollectionsHtml(p)}`;
+ let achPage=0;const ACH_PAGE_SIZE=48;
  const drawAch=()=>{
   const q=($("#achSearch").value||"").toLowerCase(),filter=$("#achFilter").value,family=$("#achFamily").value;
   let list=(p.achievements||[]).filter(a=>
@@ -2354,11 +2524,21 @@ function drawProfile(){
    (filter==="todas"||(filter==="desbloqueadas"&&a.unlocked)||(filter==="bloqueadas"&&!a.unlocked)||
     (filter==="perto"&&!a.unlocked&&a.threshold&&(a.progress||0)/a.threshold>=0.5)));
   list.sort((a,b)=>(b.unlocked-a.unlocked)||(((b.progress||0)/(b.threshold||1))-((a.progress||0)/(a.threshold||1))));
-  $("#achGrid").innerHTML=list.length?list.slice(0,240).map(achCardHtml).join("")+
-   (list.length>240?`<div class="empty"><strong>Mostrando 240 de ${list.length}</strong>Use a busca ou o filtro pra achar as outras.</div>`:"")
+  const pages=Math.max(1,Math.ceil(list.length/ACH_PAGE_SIZE));
+  achPage=Math.min(Math.max(0,achPage),pages-1);
+  const start=achPage*ACH_PAGE_SIZE,shown=list.slice(start,start+ACH_PAGE_SIZE);
+  $("#achGrid").innerHTML=list.length?shown.map(achCardHtml).join("")
    :`<div class="empty"><strong>Nenhuma conquista aqui</strong>Tente outro filtro.</div>`;
+  $("#achPager").innerHTML=list.length>ACH_PAGE_SIZE?`
+   <button type="button" id="achPrev" ${achPage===0?"disabled":""}>← Página anterior</button>
+   <span class="meta">Página ${achPage+1} de ${pages} · mostrando ${start+1}–${start+shown.length} de ${list.length} conquistas</span>
+   <button type="button" id="achNext" ${achPage>=pages-1?"disabled":""}>Próxima página →</button>`:"";
+  const go=delta=>{achPage+=delta;drawAch();$("#achGrid").scrollIntoView({block:"start",behavior:"smooth"})};
+  const prev=$("#achPrev"),next=$("#achNext");
+  if(prev)prev.onclick=()=>go(-1);
+  if(next)next.onclick=()=>go(1);
  };
- ["achSearch","achFilter","achFamily"].forEach(id=>$("#"+id).addEventListener("input",drawAch));
+ ["achSearch","achFilter","achFamily"].forEach(id=>$("#"+id).addEventListener("input",()=>{achPage=0;drawAch()}));
  drawAch();bindActions();
  const followBtn=$("#profileFollowBtn");
  if(followBtn)followBtn.onclick=()=>toggleFollow(p.public_key||profileKey,p.nick);
