@@ -827,6 +827,12 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0d1015;border:1px so
       <button id="storageMove" type="button">Mudar de lugar</button>
     </div>
     <p id="originalHint" style="margin:6px 0 0"></p>
+    <div class="limit" style="flex-wrap:wrap">
+      <label for="autostartToggle">Abrir o DB Universal quando ligar o PC</label>
+      <input id="autostartToggle" type="checkbox" checked>
+      <span id="autostartState">ligado</span>
+    </div>
+    <p style="margin:6px 0 0">Ele abre quietinho na bandeja, perto do relógio, sem janela preta e sem pedir senha na hora. A senha só é pedida quando você abrir a loja — e a rede só vê você depois de entrar. Desligue aqui se não quiser.</p>
     <p id="storageHint" style="margin:6px 0 0">A mudança copia e confere tudo antes de trocar; se algo falhar, continua no lugar antigo. Sua conta vai junto.</p>
   </div></div></div></section>
  </main>
@@ -1332,6 +1338,7 @@ function drawStatus(){
  const now=Date.now(),elapsed=(now-lastUpload.at)/1000;
  if(elapsed>=1){$("#uploadValue").textContent=rate(Math.max(0,s.uploaded_bytes-lastUpload.bytes)/elapsed);lastUpload={bytes:s.uploaded_bytes,at:now}}
  $("#saveLimit").disabled=false;$("#clearLimit").disabled=false;
+ const at=$("#autostartToggle");if(at&&document.activeElement!==at){at.checked=s.autostart!==false;$("#autostartState").textContent=at.checked?"ligado":"desligado"}
  if(s.disk_limit_bytes&&document.activeElement!==$("#diskLimit")){
    const gb=Math.max(1,Math.min(100,Math.round(s.disk_limit_bytes/(1024**3))));
    $("#diskLimit").value=gb;$("#diskLimitValue").textContent=gb+" GB";
@@ -1604,6 +1611,12 @@ $("#saveLimit").onclick=async()=>{
 $("#clearLimit").onclick=async()=>{
  try{localStatus=await localPost("/local/v1/settings",{disk_limit_bytes:null});drawStatus();toast("Limite removido.")}
  catch(e){notice("Não consegui remover o limite: "+e.message,"bad")}
+};
+$("#autostartToggle").onchange=async e=>{
+ const enabled=e.target.checked;e.target.disabled=true;
+ try{localStatus=await localPost("/local/v1/autostart",{enabled});drawStatus();toast(enabled?"Pronto: o DB Universal abre sozinho quando ligar o PC.":"Pronto: não abre mais sozinho ao ligar o PC.")}
+ catch(err){e.target.checked=!enabled;notice("Não consegui mudar a abertura automática: "+err.message,"bad")}
+ e.target.disabled=false;
 };
 $("#saveEndpoint").onclick=()=>{endpoint=$("#endpoint").value.trim().replace(/\/$/,"");localStorage.setItem("db-universal-endpoint",endpoint);refresh(true)};
 

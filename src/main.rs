@@ -109,6 +109,10 @@ fn read_p2p_frame_limited<R: Read>(reader: &mut R, maximum: usize) -> Result<Vec
     about = "DB Universal — armazenamento P2P local, Fase 2"
 )]
 struct Cli {
+    /// Aberto sozinho quando o PC liga: fica na bandeja e só pede a
+    /// senha quando a pessoa abrir a loja.
+    #[arg(long)]
+    autostart: bool,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -713,6 +717,10 @@ struct LocalSettings {
     // mora neste PC, apagou/quebrou sem cópia = já era.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     account_backup_done: Option<bool>,
+    // Abrir quando o PC liga. None = nunca mexeu: LIGADO por padrão
+    // (pedido do Rafael); desligar na tela Meu PC grava Some(false).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    autostart: Option<bool>,
 }
 
 /// Lista de servidores de encontro vigente fora da tela (CLI/download):
@@ -741,6 +749,104 @@ fn configured_rendezvous_servers() -> Vec<String> {
         }
     }
     default_rendezvous_servers()
+}
+
+/// Comando gravado na inicialização do Windows (HKCU Run): exe atual
+/// entre aspas (caminho pode ter espaço) + --autostart, que sobe pra
+/// bandeja sem janela preta e sem pedir senha na hora.
+fn autostart_command(exe: &Path) -> String {
+    format!("\"{}\" --autostart", exe.display())
+}
+
+/// Argumentos do reg.exe pra ligar/desligar a inicialização com o
+/// Windows. Só a conta do usuário (HKCU): sem pedir administrador.
+fn autostart_reg_args(enabled: bool, exe: &Path) -> Vec<String> {
+    let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+    if enabled {
+        vec![
+            "add".into(),
+            key.into(),
+            "/v".into(),
+            "DB Universal".into(),
+            "/t".into(),
+            "REG_SZ".into(),
+            "/d".into(),
+            autostart_command(exe),
+            "/f".into(),
+        ]
+    } else {
+        vec![
+            "delete".into(),
+            key.into(),
+            "/v".into(),
+            "DB Universal".into(),
+            "/f".into(),
+        ]
+    }
+}
+
+/// Arquivo de inicialização do Linux (freedesktop autostart).
+fn autostart_desktop_entry(exe: &Path) -> String {
+    format!(
+        "[Desktop Entry]\nType=Application\nName=DB Universal\nComment=Seus arquivos guardados pela rede\nExec=\"{}\" --autostart\nTerminal=false\nX-GNOME-Autostart-enabled=true\n",
+        exe.display()
+    )
+}
+
+fn autostart_desktop_path() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("DB_UNIVERSAL_AUTOSTART_DIR") {
+        return Some(PathBuf::from(dir).join("db-universal.desktop"));
+    }
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))?;
+    Some(config.join("autostart/db-universal.desktop"))
+}
+
+/// Liga/desliga "abrir quando o PC liga" no sistema, apontando pro
+/// exe ATUAL (chamado a cada abertura normal: se o exe mudou de
+/// pasta ou atualizou, o caminho se corrige sozinho).
+fn apply_autostart(enabled: bool) -> Result<()> {
+    let exe = std::env::current_exe().context("não achei o programa atual")?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let output = std::process::Command::new("reg")
+            .args(autostart_reg_args(enabled, &exe))
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .context("não consegui falar com o registro do Windows")?;
+        // Desligar quando já não existe entrada não é erro.
+        if enabled && !output.status.success() {
+            bail!("o Windows recusou gravar a inicialização automática");
+        }
+        return Ok(());
+    }
+    #[cfg(not(windows))]
+    {
+        let Some(path) = autostart_desktop_path() else {
+            bail!("não achei a pasta de inicialização deste sistema");
+        };
+        if enabled {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&path, autostart_desktop_entry(&exe))?;
+        } else if path.exists() {
+            fs::remove_file(&path)?;
+        }
+        Ok(())
+    }
+}
+
+/// Ajuste salvo de inicialização automática (padrão: ligado).
+fn saved_autostart(root: &Path) -> bool {
+    fs::read(root.join("data").join(LOCAL_SETTINGS_FILE))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<LocalSettings>(&bytes).ok())
+        .and_then(|settings| settings.autostart)
+        .unwrap_or(true)
 }
 
 /// Quadro de encontro padrao (bootstrap). A variavel de ambiente existe
@@ -819,6 +925,13 @@ struct LocalStatus {
     original_saved_bytes: u64,
     #[serde(default)]
     original_unavailable: usize,
+    // Abrir quando o PC liga (ligado por padrão; tela Meu PC desliga).
+    #[serde(default = "default_true")]
+    autostart: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// Fonte original de um item "usar onde ele está": o DB guarda só o
@@ -3680,6 +3793,7 @@ struct LocalControl {
     follows_path: PathBuf,
     follows: Mutex<FollowStore>,
     account_backup_done: AtomicBool,
+    autostart: AtomicBool,
     // Presença anunciada no quadro de encontro (nunca silenciosa:
     // sucesso e falha viram estado visível na tela).
     presence_visible: AtomicBool,
@@ -3764,6 +3878,11 @@ impl LocalControl {
             .as_ref()
             .and_then(|settings| settings.account_backup_done)
             .unwrap_or(false);
+        // Padrão LIGADO: só desliga quem desligou na tela Meu PC.
+        let autostart = saved_settings
+            .as_ref()
+            .and_then(|settings| settings.autostart)
+            .unwrap_or(true);
         let mut rendezvous_servers = saved_settings
             .and_then(|settings| settings.rendezvous_servers)
             .filter(|servers| !servers.is_empty())
@@ -4050,6 +4169,7 @@ impl LocalControl {
             follows_path,
             follows: Mutex::new(follows),
             account_backup_done: AtomicBool::new(account_backup_done),
+            autostart: AtomicBool::new(autostart),
             presence_visible: AtomicBool::new(false),
             presence_attempted: AtomicBool::new(false),
             presence_last_ok: AtomicU64::new(0),
@@ -4087,6 +4207,7 @@ impl LocalControl {
                 replica_consent: self.replica_consent(),
                 replica_limit_bytes: self.replica_limit(),
                 account_backup_done: Some(self.account_backup_done()),
+                autostart: Some(self.autostart_enabled()),
             },
             &self.settings_path,
         )?;
@@ -4135,6 +4256,7 @@ impl LocalControl {
                 replica_consent: self.replica_consent(),
                 replica_limit_bytes: self.replica_limit(),
                 account_backup_done: Some(self.account_backup_done()),
+                autostart: Some(self.autostart_enabled()),
             },
             &self.settings_path,
         )?;
@@ -4226,6 +4348,7 @@ impl LocalControl {
                 replica_consent: self.replica_consent(),
                 replica_limit_bytes: self.replica_limit(),
                 account_backup_done: Some(self.account_backup_done()),
+                autostart: Some(self.autostart_enabled()),
             },
             &self.settings_path,
         )?;
@@ -4290,6 +4413,7 @@ impl LocalControl {
                 replica_consent: Some(consent),
                 replica_limit_bytes: limit,
                 account_backup_done: Some(self.account_backup_done()),
+                autostart: Some(self.autostart_enabled()),
             },
             &self.settings_path,
         )?;
@@ -4873,11 +4997,28 @@ impl LocalControl {
             replica_consent: self.replica_consent(),
             replica_limit_bytes: self.replica_limit(),
             account_backup_done: Some(self.account_backup_done()),
+            autostart: Some(self.autostart_enabled()),
         }
     }
 
     fn account_backup_done(&self) -> bool {
         self.account_backup_done.load(Ordering::Relaxed)
+    }
+
+    fn autostart_enabled(&self) -> bool {
+        self.autostart.load(Ordering::Relaxed)
+    }
+
+    /// Liga/desliga "abrir quando o PC liga": grava o ajuste e aplica
+    /// no sistema na hora. Se o sistema recusar, o ajuste volta atrás
+    /// e a tela mostra o erro — nunca finge que ligou.
+    fn set_autostart(&self, enabled: bool) -> Result<()> {
+        apply_autostart(enabled)?;
+        self.autostart.store(enabled, Ordering::Relaxed);
+        if let Some(parent) = self.settings_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        write_json_atomic(&self.current_settings(), &self.settings_path)
     }
 
     /// Marca que a cópia da conta foi gerada e guarda nos ajustes:
@@ -5016,6 +5157,7 @@ impl LocalControl {
             original_items: self.original_stats().0,
             original_saved_bytes: self.original_stats().1,
             original_unavailable: self.original_stats().2,
+            autostart: self.autostart_enabled(),
         }
     }
 
@@ -13170,6 +13312,7 @@ impl LocalControl {
                 replica_consent: self.replica_consent(),
                 replica_limit_bytes: self.replica_limit(),
                 account_backup_done: Some(self.account_backup_done()),
+                autostart: Some(self.autostart_enabled()),
             },
             &self.settings_path,
         )?;
@@ -19880,6 +20023,37 @@ fn serve_connection(
                     }
                 }
             }
+            ("POST", "/local/v1/autostart") => {
+                let length = content_length.unwrap_or(0) as usize;
+                let body = read_exact_body(&mut stream, &initial_body, length, 16 * 1024)?;
+                let request: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                let enabled = request
+                    .get("enabled")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(true);
+                match control.set_autostart(enabled) {
+                    Ok(()) => {
+                        let body = serde_json::to_vec(&control.status())?;
+                        local_http_response(
+                            &mut stream,
+                            "200 OK",
+                            "application/json",
+                            &body,
+                            origin,
+                        )
+                    }
+                    Err(error) => {
+                        let body = serde_json::json!({"error": error.to_string()});
+                        local_http_response(
+                            &mut stream,
+                            "400 Bad Request",
+                            "application/json",
+                            &serde_json::to_vec(&body)?,
+                            origin,
+                        )
+                    }
+                }
+            }
             ("POST", "/local/v1/upload") => handle_local_upload(
                 &mut stream,
                 control,
@@ -24688,6 +24862,20 @@ mod gui {
 
     static GUI: Mutex<Option<GuiState>> = Mutex::new(None);
     static TRAY_URL: Mutex<Option<String>> = Mutex::new(None);
+    // Aberto sozinho ao ligar o PC: bandeja esperando a pessoa abrir
+    // a loja; só aí pede a senha (presença na rede só depois de entrar).
+    static TRAY_WAITING: Mutex<Option<std::sync::mpsc::Sender<()>>> = Mutex::new(None);
+    static TRAY_STARTED: AtomicBool = AtomicBool::new(false);
+
+    fn tray_open_clicked() {
+        if let Some(sender) = TRAY_WAITING.lock().unwrap().take() {
+            let _ = sender.send(());
+            return;
+        }
+        if let Some(url) = TRAY_URL.lock().unwrap().clone() {
+            open_url(&url);
+        }
+    }
     static OLD_BUTTON_PROC: Mutex<isize> = Mutex::new(0);
     static HOVER_BUTTON: Mutex<isize> = Mutex::new(0);
 
@@ -25982,12 +26170,20 @@ mod gui {
                 TRAY_CALLBACK => {
                     let event = (l_param & 0xFFFF) as u32;
                     if event == WM_LBUTTONDBLCLK {
-                        if let Some(url) = TRAY_URL.lock().unwrap().clone() {
-                            open_url(&url);
-                        }
+                        tray_open_clicked();
                     } else if event == WM_RBUTTONUP {
                         let menu = CreatePopupMenu();
-                        AppendMenuW(menu, 0, ID_TRAY_OPEN, wide("Abrir a loja").as_ptr());
+                        AppendMenuW(
+                            menu,
+                            0,
+                            ID_TRAY_OPEN,
+                            wide(if TRAY_WAITING.lock().unwrap().is_some() {
+                                "Entrar e abrir a loja"
+                            } else {
+                                "Abrir a loja"
+                            })
+                            .as_ptr(),
+                        );
                         AppendMenuW(menu, 0, ID_TRAY_EXIT, wide("Sair do DB Universal").as_ptr());
                         let mut point = Point { x: 0, y: 0 };
                         GetCursorPos(&mut point);
@@ -25999,11 +26195,7 @@ mod gui {
                 }
                 WM_COMMAND => {
                     match w_param & 0xFFFF {
-                        ID_TRAY_OPEN => {
-                            if let Some(url) = TRAY_URL.lock().unwrap().clone() {
-                                open_url(&url);
-                            }
-                        }
+                        ID_TRAY_OPEN => tray_open_clicked(),
                         ID_TRAY_EXIT => {
                             let mut data: NotifyIconDataW = std::mem::zeroed();
                             data.cb_size = std::mem::size_of::<NotifyIconDataW>() as u32;
@@ -26029,6 +26221,22 @@ mod gui {
     /// preta, o leigo fecha pelo botão direito no ícone.
     pub fn start_tray(url: String) {
         *TRAY_URL.lock().unwrap() = Some(url);
+        spawn_tray(false);
+    }
+
+    /// Bandeja de quem abriu sozinho ao ligar o PC: espera o clique
+    /// em "Entrar e abrir a loja" sem pedir senha nem travar nada.
+    pub fn wait_in_tray() {
+        let (sender, receiver) = std::sync::mpsc::channel::<()>();
+        *TRAY_WAITING.lock().unwrap() = Some(sender);
+        spawn_tray(true);
+        let _ = receiver.recv();
+    }
+
+    fn spawn_tray(waiting: bool) {
+        if TRAY_STARTED.swap(true, Ordering::Relaxed) {
+            return;
+        }
         thread::spawn(|| unsafe {
             SetProcessDPIAware();
             let instance = GetModuleHandleW(std::ptr::null());
@@ -26073,9 +26281,17 @@ mod gui {
             data.h_icon = app_icon();
             let tip = wide("DB Universal — botão direito pra abrir a loja ou sair");
             data.sz_tip[..tip.len().min(127)].copy_from_slice(&tip[..tip.len().min(127)]);
-            let info = wide("Sua loja está aberta no navegador. Pra fechar o programa, botão direito neste ícone e Sair.");
+            let info = wide(if waiting {
+                "Pronto quando você quiser: clique neste ícone pra entrar. A senha só é pedida aí, e a rede só te vê depois de entrar."
+            } else {
+                "Sua loja está aberta no navegador. Pra fechar o programa, botão direito neste ícone e Sair."
+            });
             data.sz_info[..info.len().min(255)].copy_from_slice(&info[..info.len().min(255)]);
-            let title = wide("DB Universal aberto");
+            let title = wide(if waiting {
+                "DB Universal esperando você"
+            } else {
+                "DB Universal aberto"
+            });
             data.sz_info_title[..title.len().min(63)]
                 .copy_from_slice(&title[..title.len().min(63)]);
             data.dw_info_flags = 1; // NIIF_INFO
@@ -26100,7 +26316,7 @@ mod gui {
 
 /// Abertura de leigo: duplo clique no executável, sem argumentos.
 /// Sobe o servidor local, cria o que falta e abre a loja no navegador.
-fn open_app() -> Result<()> {
+fn open_app(autostart: bool) -> Result<()> {
     // No Windows, nada de janela preta: a entrada é a janela gráfica.
     // O banner abaixo só aparece no console (Linux/suporte).
     #[cfg(not(windows))]
@@ -26139,11 +26355,35 @@ fn open_app() -> Result<()> {
         .unwrap_or(7000);
     for port in first_port..first_port.saturating_add(10) {
         if db_universal_already_open(port) {
+            if autostart {
+                // Já está aberto: a cópia da inicialização sai quieta.
+                return Ok(());
+            }
             let url = format!("http://127.0.0.1:{port}/");
             println!("O DB Universal já estava aberto. Abrindo a loja: {url}");
             open_in_browser(&url);
             return Ok(());
         }
+    }
+
+    // Inicialização automática: mantém a entrada do sistema apontando
+    // pro exe atual (ligada por padrão; tela Meu PC desliga). Falha
+    // aqui nunca impede abrir o programa.
+    if let Err(error) = apply_autostart(saved_autostart(&root)) {
+        println!(
+            "Não consegui ajustar a abertura automática ({error:#}). O programa abre normalmente."
+        );
+    }
+
+    // Aberto sozinho ao ligar o PC, com conta existente: fica na
+    // bandeja esperando, sem janela e sem pedir senha. A presença na
+    // rede só começa depois de entrar (a conta é cifrada).
+    #[cfg(windows)]
+    if autostart
+        && root.join("data/master-identity.vault").exists()
+        && std::env::var_os("DB_UNIVERSAL_CONSOLE").is_none()
+    {
+        gui::wait_in_tray();
     }
 
     // Entrada: conta existente abre com a senha; sem conta no lugar
@@ -26546,7 +26786,10 @@ fn open_in_browser(url: &str) {
 }
 
 fn main() {
-    let no_args = std::env::args_os().len() <= 1;
+    let no_args = std::env::args_os().len() <= 1
+        || std::env::args_os()
+            .nth(1)
+            .is_some_and(|arg| arg == "--autostart");
     // Windows sem console (subsistema windows): uso técnico com
     // argumentos reconecta no terminal de quem chamou; abertura de
     // leigo mostra erro em janela gráfica, nunca só no console.
@@ -26589,8 +26832,9 @@ fn main() {
 }
 
 fn run() -> Result<()> {
-    let Some(command) = Cli::parse().command else {
-        return open_app();
+    let cli = Cli::parse();
+    let Some(command) = cli.command else {
+        return open_app(cli.autostart);
     };
     match command {
         Command::Manifest { input, output } => {
@@ -29608,6 +29852,60 @@ mod tests {
             Some("127.0.0.1:7000"),
             Some("https://evil.example")
         ));
+    }
+
+    #[test]
+    fn autostart_default_on_toggle_and_path_refresh() {
+        // Padrão ligado: sem ajuste salvo, abre quando o PC liga.
+        let root = std::env::temp_dir().join(format!("db-autostart-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("data")).unwrap();
+        assert!(saved_autostart(&root));
+        // Desligado na tela Meu PC fica desligado.
+        write_json_atomic(
+            &LocalSettings {
+                disk_limit_bytes: None,
+                rendezvous_servers: None,
+                rendezvous_consent: None,
+                rendezvous_region: None,
+                chat_nick: None,
+                replica_consent: None,
+                replica_limit_bytes: None,
+                account_backup_done: None,
+                autostart: Some(false),
+            },
+            &root.join("data").join(LOCAL_SETTINGS_FILE),
+        )
+        .unwrap();
+        assert!(!saved_autostart(&root));
+
+        // Windows: caminho com espaço vai entre aspas + --autostart;
+        // exe que mudou de lugar gera comando novo (refresh a cada
+        // abertura), desligar apaga a entrada do HKCU Run.
+        let exe = Path::new(r"C:\Users\Rafael\DB Universal\DB Universal.exe");
+        assert_eq!(
+            autostart_command(exe),
+            r#""C:\Users\Rafael\DB Universal\DB Universal.exe" --autostart"#
+        );
+        let on = autostart_reg_args(true, exe);
+        assert_eq!(on[0], "add");
+        assert!(on.iter().any(|a| a.contains("CurrentVersion\\Run")));
+        assert!(on.contains(&autostart_command(exe)));
+        let moved = Path::new(r"D:\Jogos\DB Universal.exe");
+        assert!(autostart_reg_args(true, moved).contains(&autostart_command(moved)));
+        assert_eq!(autostart_reg_args(false, exe)[0], "delete");
+
+        // Linux: .desktop liga, atualiza o caminho e some ao desligar.
+        let dir = root.join("autostart");
+        std::env::set_var("DB_UNIVERSAL_AUTOSTART_DIR", &dir);
+        apply_autostart(true).unwrap();
+        let entry = fs::read_to_string(dir.join("db-universal.desktop")).unwrap();
+        assert!(entry.contains("--autostart"));
+        assert!(entry.contains("Terminal=false"));
+        apply_autostart(false).unwrap();
+        assert!(!dir.join("db-universal.desktop").exists());
+        std::env::remove_var("DB_UNIVERSAL_AUTOSTART_DIR");
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -32758,7 +33056,7 @@ mod tests {
 
     #[test]
     fn update_version_parse_compare_and_info() {
-        assert_eq!(APP_VERSION, "0.5.7");
+        assert_eq!(APP_VERSION, "0.5.8");
         assert_eq!(parse_version("0.3.0"), Some((0, 3, 0)));
         assert_eq!(parse_version("v0.4.0"), Some((0, 4, 0)));
         assert_eq!(parse_version("lixo"), None);
