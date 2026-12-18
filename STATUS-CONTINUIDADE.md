@@ -1,5 +1,18 @@
 # DB Universal — Status de Continuidade
 
+## 2026-12-18 — v0.5.10 (não publicada) — conserto do build Windows
+- Releases v0.5.8/v0.5.9 saíram só com pacote Linux: job Windows x64
+  falhava na etapa Build (v0.5.7 último sucesso). Causa: em
+  `gui::spawn_tray` (bandeja do autostart, v0.5.8) a closure da thread
+  capturava `waiting` por referência — erro E0373 só no cfg(windows),
+  invisível nos testes Linux. Correção: `thread::spawn(move || ...)`.
+- Prova local: `cargo check --target x86_64-pc-windows-gnu` numa cópia
+  sem o TLS do ureq (ring exige compilador C Windows, ausente aqui;
+  no Actions ele existe) — antes reproduzia o E0373, depois passa.
+  `cargo test` Linux 111/111 (teste de versão cravava "0.5.8", trocado
+  por `env!("CARGO_PKG_VERSION")`). Versão 0.5.10; próxima release
+  precisa ser v0.5.10. NÃO publicado.
+
 ## 2026-12-18 — v0.5.9 (não publicada) — AUDITORIA adversarial
 - Rafael pediu fuçar erros/brechas e se participante malicioso consegue
   acessar o PC de quem está na rede. Três varreduras (HTTP/update,

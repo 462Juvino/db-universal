@@ -26662,7 +26662,7 @@ mod gui {
         if TRAY_STARTED.swap(true, Ordering::Relaxed) {
             return;
         }
-        thread::spawn(|| unsafe {
+        thread::spawn(move || unsafe {
             SetProcessDPIAware();
             let instance = GetModuleHandleW(std::ptr::null());
             let class_name = wide("DBUniversalTray");
@@ -33552,7 +33552,7 @@ mod tests {
 
     #[test]
     fn update_version_parse_compare_and_info() {
-        assert_eq!(APP_VERSION, "0.5.8");
+        assert_eq!(APP_VERSION, env!("CARGO_PKG_VERSION"));
         assert_eq!(parse_version("0.3.0"), Some((0, 3, 0)));
         assert_eq!(parse_version("v0.4.0"), Some((0, 4, 0)));
         assert_eq!(parse_version("lixo"), None);
