@@ -4726,6 +4726,8 @@ struct LocalControl {
     p2p_port: AtomicU64,
     p2p_public_address: Mutex<String>,
     relay_registered: Mutex<Vec<String>>,
+    // Candidates que este PC anuncia agora (pra pedir furo coordenado).
+    own_candidates: Mutex<Vec<String>>,
     network_hint: Mutex<String>,
     reachability_state: Mutex<String>,
     reachability_detail: Mutex<String>,
@@ -5095,6 +5097,7 @@ impl LocalControl {
             p2p_port: AtomicU64::new(7001),
             p2p_public_address: Mutex::new(String::new()),
             relay_registered: Mutex::new(Vec::new()),
+            own_candidates: Mutex::new(Vec::new()),
             reachability_state: Mutex::new("procurando".into()),
             reachability_detail: Mutex::new(
                 "Procurando um caminho pra outros computadores falarem com o seu…".into(),
@@ -9836,10 +9839,24 @@ fn validate_rendezvous_announcement(announcement: &RendezvousAnnouncement, now: 
     {
         bail!("anúncio de encontro fora dos limites");
     }
+    // Candidate de rede de casa só é utilizável pra quem está na
+    // mesma casa — recusar o anúncio INTEIRO por isso fazia dois
+    // PCs em casas diferentes nunca se enxergarem (todo anúncio
+    // leva o endereço de casa junto). Formato é conferido aqui;
+    // utilizável ou não é decisão de quem lê, por candidate.
+    // Só recusa se NENHUM candidate serve pra este leitor.
     for candidate in &announcement.candidates {
-        if !candidate_is_usable(candidate) {
+        let target = candidate.strip_prefix("relay:").unwrap_or(candidate);
+        if parse_peer(target).is_err() {
             bail!("endereço candidato inválido");
         }
+    }
+    if !announcement
+        .candidates
+        .iter()
+        .any(|candidate| candidate_is_usable(candidate))
+    {
+        bail!("nenhum endereço candidato utilizável");
     }
     for content in &announcement.contents {
         decode_hash(content, "content_hash")?;
@@ -10558,8 +10575,14 @@ fn udp_punch(address: &str) {
         })()
         .or_else(|_| UdpSocket::bind("0.0.0.0:0").map_err(anyhow::Error::from));
         if let Ok(socket) = socket {
-            for _ in 0..3 {
-                let _ = socket.send_to(b"DB-RENDEZVOUS PUNCH", (host.as_str(), port));
+            let own = OWN_IDENTITY
+                .lock()
+                .ok()
+                .and_then(|guard| guard.as_ref().map(|id| id.node_id.clone()))
+                .unwrap_or_default();
+            let packet = format!("DB-PUNCH/1 {own}");
+            for _ in 0..5 {
+                let _ = socket.send_to(packet.as_bytes(), (host.as_str(), port));
             }
         }
     }
@@ -10729,6 +10752,71 @@ fn stun_probe(local_port: u16) -> (Option<std::net::SocketAddr>, String) {
     (None, reason.into())
 }
 
+/// IP público via HTTPS (reserva quando o STUN/UDP está barrado).
+/// Serviços gratuitos que só devolvem o IP de quem pergunta; a
+/// resposta é conferida (IP literal público, corpo minúsculo) antes
+/// de virar candidate — serviço comprometido não injeta endereço
+/// interno/privado (candidate_is_usable confere de novo no anúncio).
+/// Cache de 10 min: presença renova a cada minuto sem martelar.
+fn public_ip_via_https() -> Option<std::net::Ipv4Addr> {
+    static CACHE: Mutex<Option<(u64, std::net::Ipv4Addr)>> = Mutex::new(None);
+    if let Ok(guard) = CACHE.lock() {
+        if let Some((at, ip)) = *guard {
+            if now_secs().saturating_sub(at) < 600 {
+                return Some(ip);
+            }
+        }
+    }
+    let urls: Vec<String> = match std::env::var("DB_UNIVERSAL_PUBLIC_IP_URLS") {
+        Ok(value) if value.trim() == "off" || value.trim().is_empty() => return None,
+        Ok(value) => value
+            .split(',')
+            .map(|item| item.trim().to_string())
+            .filter(|item| item.starts_with("https://") || item.starts_with("http://127.0.0.1"))
+            .take(4)
+            .collect(),
+        Err(_) => vec![
+            "https://api.ipify.org".into(),
+            "https://ifconfig.me/ip".into(),
+            "https://icanhazip.com".into(),
+        ],
+    };
+    for url in &urls {
+        let agent = firebase_agent(url);
+        let Ok(response) = agent
+            .get(url)
+            .timeout(std::time::Duration::from_secs(4))
+            .call()
+        else {
+            continue;
+        };
+        if response.status() >= 300 {
+            continue;
+        }
+        let Ok(body) = read_capped_string(response, 128) else {
+            continue;
+        };
+        if let Some(ip) = parse_public_ipv4(&body) {
+            if let Ok(mut guard) = CACHE.lock() {
+                *guard = Some((now_secs(), ip));
+            }
+            return Some(ip);
+        }
+    }
+    None
+}
+
+/// Só aceita IPv4 público de verdade (nada de privado/CGNAT/loopback
+/// disfarçado de público vindo de serviço de descoberta).
+fn parse_public_ipv4(body: &str) -> Option<std::net::Ipv4Addr> {
+    let ip: std::net::Ipv4Addr = body.trim().parse().ok()?;
+    if ipv4_is_public(ip) {
+        Some(ip)
+    } else {
+        None
+    }
+}
+
 /// IP deste PC na rede de casa (pra pares na mesma rede), sem enviar nada.
 fn lan_address(port: u16) -> Option<String> {
     if let Ok(value) = std::env::var("DB_UNIVERSAL_LAN_ADDRESS") {
@@ -10862,10 +10950,12 @@ fn connect_peer_direct(host: &str, port: u16) -> Result<TcpStream> {
         let stream = TcpStream::connect_timeout(&address, std::time::Duration::from_secs(5))?;
         return Ok(stream);
     }
-    // Pacotes UDP primeiro: alguns roteadores abrem o caminho com eles.
-    udp_punch(&format!("{host}:{port}"));
+    // Furo: pacotes UDP + tentativas TCP saindo da porta de pares,
+    // repetidos por alguns segundos — a janela é os dois lados
+    // tentando ao mesmo tempo (coordenado pelo quadro).
     let mut last_error = None;
-    for attempt in 0..3 {
+    for attempt in 0..5 {
+        udp_punch(&format!("{host}:{port}"));
         let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
         socket.set_reuse_address(true)?;
         #[cfg(unix)]
@@ -10893,8 +10983,8 @@ fn connect_peer_direct(host: &str, port: u16) -> Result<TcpStream> {
                     }
                 }
                 last_error = Some(error);
-                if attempt < 2 {
-                    thread::sleep(std::time::Duration::from_millis(600));
+                if attempt < 4 {
+                    thread::sleep(std::time::Duration::from_millis(500));
                 }
             }
         }
@@ -10950,6 +11040,9 @@ fn ipv4_is_public(ip: std::net::Ipv4Addr) -> bool {
         && !ip.is_unspecified()
         && !ip.is_multicast()
         && !ipv4_is_cgnat(ip)
+        // 198.18.0.0/15 é faixa de benchmark/proxy, nunca IP público
+        // de cliente: anunciar isso não alcança ninguém.
+        && !(ip.octets()[0] == 198 && (18..=19).contains(&ip.octets()[1]))
 }
 
 fn portmap_disabled(kind: &str) -> bool {
@@ -11642,9 +11735,11 @@ fn open_port_mappings(
 }
 
 /// Veredito de alcançabilidade em linguagem simples pra tela.
-/// Estados: "internet" (porta aberta confirmada), "internet_provavel"
-/// (endereço público descoberto, sem confirmação do roteador),
+/// Estados: "internet" (porta aberta confirmada), "furo" (endereço
+/// público conhecido; o programa fura caminho sozinho, sem roteador),
 /// "relay" (só pelo ajudante), "casa" (só rede de casa), "procurando".
+/// Nunca manda a pessoa mexer no roteador: usuário comum não tem
+/// acesso a ele — o programa se vira sozinho (furo + ajudante).
 fn reachability_verdict(
     mapped: Option<std::net::SocketAddr>,
     mapped_detail: &str,
@@ -11658,12 +11753,12 @@ fn reachability_verdict(
                 let relay_note = if relay_count > 0 {
                     " O caminho reserva (ajudante) está ligado e é por ele que o mundo fala com você."
                 } else {
-                    " Sem um ajudante online, ninguém de fora alcança este PC por enquanto."
+                    " O programa continua tentando furar caminho sozinho e procura um ajudante online."
                 };
                 return (
                     if relay_count > 0 { "relay" } else { "casa" }.into(),
                     format!(
-                        "Sua operadora coloca vários clientes atrás do mesmo endereço (CGNAT): mesmo com a porta aberta no roteador, o mundo não chega direto.{relay_note}"
+                        "Sua operadora coloca vários clientes atrás do mesmo endereço (CGNAT), então o mundo não chega direto neste PC.{relay_note} Você não precisa mexer em nada."
                     ),
                 );
             }
@@ -11679,13 +11774,13 @@ fn reachability_verdict(
         if let std::net::IpAddr::V4(ip) = observed.ip() {
             if ipv4_is_public(ip) {
                 return (
-                    "internet_provavel".into(),
+                    "furo".into(),
                     format!(
-                        "Endereço público descoberto ({observed}); o roteador não confirmou a abertura ({mapped_detail}), então a conversa direta depende do roteador dos dois lados{}.",
+                        "Seu endereço na internet é {observed}. Você não precisa mexer no roteador: quando outro computador aparecer, o programa fura caminho sozinho dos dois lados ao mesmo tempo{}.",
                         if relay_count > 0 {
-                            " e o caminho reserva está ligado"
+                            ", e se o furo não abrir, usa o ajudante reserva"
                         } else {
-                            ""
+                            " e, se o furo não abrir, procura um ajudante reserva"
                         }
                     ),
                 );
@@ -11695,15 +11790,13 @@ fn reachability_verdict(
     if relay_count > 0 {
         return (
             "relay".into(),
-            format!(
-                "Só rede de casa direto ({mapped_detail}; {stun_detail}), mas o caminho reserva está ligado: o mundo fala com você pelo ajudante."
-            ),
+            "O mundo fala com você pelo ajudante reserva, sem você mexer em nada. O programa também continua tentando o caminho direto sozinho.".into(),
         );
     }
     (
         "casa".into(),
         format!(
-            "Só rede de casa por enquanto: {mapped_detail}; {stun_detail}. Confira se o UPnP está ligado no roteador e permita o DB Universal no firewall do Windows."
+            "Procurando caminho pra internet sozinho ({stun_detail}). Você não precisa mexer no roteador: o programa tenta furar caminho e achar um ajudante por conta própria. Se o Windows perguntar do firewall, permita o DB Universal — isso ajuda o furo a abrir."
         ),
     )
 }
@@ -11722,40 +11815,167 @@ fn windows_firewall_commands(exe: &Path, p2p_port: u16) -> Vec<String> {
         .collect()
 }
 
-fn request_windows_firewall(p2p_port: u16) -> Result<String> {
+/// Resultado do pedido de firewall, pra tela mostrar sem ambiguidade:
+/// "permitido" | "negado" | "erro". Antes a janela piscava e fechava
+/// (PowerShell visível + duas elevações UAC, uma por protocolo; o
+/// cancelamento do UAC não falhava o script e a tela dizia "se você
+/// clicou em Sim" sem conferir nada).
+struct FirewallOutcome {
+    state: &'static str,
+    message: String,
+}
+
+/// Script que roda ELEVADO (uma elevação só pros dois protocolos):
+/// apaga regra antiga, cria TCP+UDP, confere e grava o resultado num
+/// arquivo que o programa lê. Sem janela: tudo oculto.
+fn windows_firewall_inner_script(exe: &Path, p2p_port: u16, result_path: &Path) -> String {
+    let result = result_path.display().to_string().replace('\'', "''");
+    let commands = windows_firewall_commands(exe, p2p_port)
+        .iter()
+        .map(|command| format!("& {command} | Out-Null; if ($LASTEXITCODE -ne 0) {{ throw 'netsh recusou a regra' }}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    format!(
+        "$ErrorActionPreference = 'Stop'; \
+         try {{ \
+           & netsh advfirewall firewall delete rule name=\"DB Universal\" | Out-Null; \
+           {commands}; \
+           Set-Content -LiteralPath '{result}' -Value 'permitido' -Encoding ascii \
+         }} catch {{ \
+           Set-Content -LiteralPath '{result}' -Value ('erro: ' + $_.Exception.Message) -Encoding ascii \
+         }}"
+    )
+}
+
+/// Script externo (sem elevação, oculto): pede UMA elevação UAC pro
+/// script interno e espera. Cancelar o UAC vira "negado" gravado —
+/// nunca sucesso fingido.
+fn windows_firewall_outer_script(inner_encoded: &str, result_path: &Path) -> String {
+    let result = result_path.display().to_string().replace('\'', "''");
+    format!(
+        "$ErrorActionPreference = 'Stop'; \
+         try {{ \
+           $p = Start-Process powershell -Verb RunAs -Wait -PassThru -WindowStyle Hidden \
+             -ArgumentList '-NoProfile','-WindowStyle','Hidden','-ExecutionPolicy','Bypass','-EncodedCommand','{inner_encoded}'; \
+           if (-not (Test-Path -LiteralPath '{result}')) {{ \
+             Set-Content -LiteralPath '{result}' -Value 'erro: o Windows não respondeu ao pedido' -Encoding ascii \
+           }} \
+         }} catch {{ \
+           Set-Content -LiteralPath '{result}' -Value 'negado' -Encoding ascii \
+         }}"
+    )
+}
+
+/// A regra já existe? (leitura não precisa de elevação)
+fn windows_firewall_rule_exists() -> bool {
     #[cfg(windows)]
     {
-        let exe = std::env::current_exe().context("não achei o executável do DB Universal")?;
-        // UAC: o Windows pede a permissão na tela, em linguagem dele;
-        // sem o "Sim" da pessoa, nenhuma regra é criada.
-        let script = windows_firewall_commands(&exe, p2p_port)
-            .iter()
-            .map(|command| {
-                let parts: Vec<&str> = command.splitn(2, ' ').collect();
-                format!(
-                    "Start-Process {} -ArgumentList '{}' -Verb RunAs -Wait",
-                    parts[0],
-                    parts[1].replace('\'', "''")
-                )
+        let output = hidden_command("netsh")
+            .args([
+                "advfirewall",
+                "firewall",
+                "show",
+                "rule",
+                "name=DB Universal",
+            ])
+            .output();
+        return output
+            .map(|out| {
+                out.status.success()
+                    && String::from_utf8_lossy(&out.stdout).contains("DB Universal")
             })
-            .collect::<Vec<_>>()
-            .join("; ");
-        let status = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-Command", &script])
-            .status()
-            .context("não consegui pedir a permissão do firewall")?;
-        if status.success() {
-            return Ok(
-                "Permissão pedida ao Windows. Se você clicou em Sim, o firewall já deixa outros computadores falarem com o DB Universal."
-                    .into(),
-            );
+            .unwrap_or(false);
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn firewall_outcome_from_result(result: &str, rule_exists: bool) -> FirewallOutcome {
+    let result = result.trim();
+    if result == "permitido" && rule_exists {
+        FirewallOutcome {
+            state: "permitido",
+            message: "Permitido ✓ O firewall do Windows já deixa outros computadores falarem com o DB Universal.".into(),
         }
-        bail!("o Windows não criou a regra (permissão negada?)");
+    } else if result == "negado" {
+        FirewallOutcome {
+            state: "negado",
+            message: "Você clicou em Não (ou fechou) na janelinha do Windows, então nada mudou. Sem problema: o programa continua tentando furar caminho sozinho. Se quiser, clique no botão de novo e escolha Sim.".into(),
+        }
+    } else if result == "permitido" {
+        FirewallOutcome {
+            state: "erro",
+            message: "O Windows disse que criou a permissão, mas não achei a regra depois. Tente de novo; se repetir, o antivírus pode estar segurando.".into(),
+        }
+    } else {
+        FirewallOutcome {
+            state: "erro",
+            message: format!(
+                "Não consegui criar a permissão no firewall ({}). Nada quebrou: o programa continua tentando furar caminho sozinho.",
+                result.strip_prefix("erro: ").unwrap_or("sem resposta do Windows")
+            ),
+        }
+    }
+}
+
+fn request_windows_firewall(p2p_port: u16) -> FirewallOutcome {
+    #[cfg(windows)]
+    {
+        if windows_firewall_rule_exists() {
+            return FirewallOutcome {
+                state: "permitido",
+                message: "Permitido ✓ O firewall do Windows já deixa outros computadores falarem com o DB Universal.".into(),
+            };
+        }
+        let exe = match std::env::current_exe() {
+            Ok(exe) => exe,
+            Err(_) => {
+                return FirewallOutcome {
+                    state: "erro",
+                    message: "Não achei o executável do DB Universal pra pedir a permissão.".into(),
+                }
+            }
+        };
+        let result_path =
+            std::env::temp_dir().join(format!("db-universal-firewall-{}.txt", std::process::id()));
+        let _ = fs::remove_file(&result_path);
+        let inner = windows_firewall_inner_script(&exe, p2p_port, &result_path);
+        let outer =
+            windows_firewall_outer_script(&powershell_encoded_command(&inner), &result_path);
+        // Oculto de verdade (CREATE_NO_WINDOW): nada pisca na tela;
+        // só a janelinha do Windows pedindo Sim/Não aparece.
+        let run = hidden_command("powershell")
+            .args([
+                "-NoProfile",
+                "-WindowStyle",
+                "Hidden",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-EncodedCommand",
+                &powershell_encoded_command(&outer),
+            ])
+            .status();
+        if run.is_err() {
+            return FirewallOutcome {
+                state: "erro",
+                message: "Não consegui pedir a permissão ao Windows. Nada quebrou: o programa continua tentando furar caminho sozinho.".into(),
+            };
+        }
+        let result = fs::read_to_string(&result_path).unwrap_or_default();
+        let _ = fs::remove_file(&result_path);
+        firewall_outcome_from_result(&result, windows_firewall_rule_exists())
     }
     #[cfg(not(windows))]
     {
         let _ = p2p_port;
-        bail!("botão de firewall é só no Windows; neste sistema a porta de pares já escuta normalmente")
+        FirewallOutcome {
+            state: "erro",
+            message:
+                "Este botão é só no Windows; neste sistema a porta de pares já escuta normalmente."
+                    .into(),
+        }
     }
 }
 
@@ -12438,6 +12658,187 @@ fn firebase_ping(base: &str) -> Result<RendezvousResponse> {
         server_time: now_secs(),
         error: String::new(),
     })
+}
+
+// --- Furo coordenado pelo quadro (caminho principal sem roteador) ---
+// Usuário comum não tem acesso ao roteador: UPnP é bônus, não o
+// caminho. O caminho é o furo (hole punching): os dois PCs tentam
+// falar um com o outro AO MESMO TEMPO, cada um saindo da própria
+// porta de pares — o NAT de cada casa abre pra resposta do outro.
+// Pra combinar o "ao mesmo tempo", o quadro vira caixa de recado:
+// quem quer conectar deixa um pedido assinado em
+// /punch/<destino>/<remetente> com os próprios candidates; o destino
+// lê a caixa a cada poucos segundos e fura de volta na hora.
+// Defesas: pedido assinado (node_id = hash da chave), validade de
+// 2 min, candidates passam pelo mesmo filtro anti-SSRF do anúncio
+// (IP literal, nada de loopback/link-local/CGNAT, privado só na
+// mesma rede de casa), ritmo por remetente e banidos/quarentena
+// ignorados. Pedido forjado não faz este PC conectar em lugar
+// nenhum que um anúncio comum já não pudesse indicar.
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PunchRequest {
+    version: String,
+    from_node_id: String,
+    public_key: String,
+    candidates: Vec<String>,
+    issued_at: u64,
+    expires_at: u64,
+    nonce: String,
+    signature: String,
+}
+
+fn punch_payload(request: &PunchRequest) -> Vec<u8> {
+    format!(
+        "DB-PUNCH/1\n{}\n{}\n{}\n{}\n{}\n{}",
+        request.from_node_id,
+        request.public_key,
+        request.candidates.join(","),
+        request.issued_at,
+        request.expires_at,
+        request.nonce
+    )
+    .into_bytes()
+}
+
+fn make_punch_request(identity: &NodeIdentity, candidates: Vec<String>) -> Result<PunchRequest> {
+    let now = now_secs();
+    let mut request = PunchRequest {
+        version: "db-punch/1".into(),
+        from_node_id: identity.node_id.clone(),
+        public_key: identity.public_key.clone(),
+        candidates: candidates
+            .into_iter()
+            .filter(|candidate| !candidate.starts_with("relay:"))
+            .take(RENDEZVOUS_MAX_CANDIDATES)
+            .collect(),
+        issued_at: now,
+        expires_at: now + 120,
+        nonce: hex_hash(hash(
+            format!("punch:{}:{}", identity.node_id, now).as_bytes(),
+        ))[..32]
+            .to_string(),
+        signature: String::new(),
+    };
+    request.signature = sign_with(&identity.secret, &punch_payload(&request))?;
+    Ok(request)
+}
+
+fn validate_punch_request(request: &PunchRequest, now: u64) -> Result<Vec<String>> {
+    if request.version != "db-punch/1" {
+        bail!("pedido de furo fora do formato");
+    }
+    if request.expires_at <= now
+        || request.expires_at > now.saturating_add(180)
+        || request.issued_at > now.saturating_add(60)
+        || request.issued_at + 180 < now
+    {
+        bail!("pedido de furo fora da validade");
+    }
+    if request.candidates.is_empty() || request.candidates.len() > RENDEZVOUS_MAX_CANDIDATES {
+        bail!("pedido de furo sem candidates válidos");
+    }
+    let key = decode_hash(&request.public_key, "public_key")?;
+    if hex_hash(hash(&key)) != request.from_node_id {
+        bail!("node_id do furo não corresponde à chave");
+    }
+    verify_signed(
+        &request.public_key,
+        &punch_payload(request),
+        &request.signature,
+    )?;
+    // Anti-SSRF: só candidates que um anúncio comum poderia indicar.
+    let usable: Vec<String> = request
+        .candidates
+        .iter()
+        .filter(|candidate| {
+            !candidate.starts_with("relay:")
+                && parse_peer(candidate).is_ok()
+                && candidate_is_usable(candidate)
+        })
+        .cloned()
+        .collect();
+    if usable.is_empty() {
+        bail!("pedido de furo só com endereço recusado");
+    }
+    Ok(usable)
+}
+
+/// Deixa o recado de furo na caixa do destino em todos os quadros
+/// Firebase da lista. Quadro com regras antigas recusa (sem a caixa)
+/// e isso é ignorado: o furo mútuo periódico continua tentando.
+fn punch_request_send(servers: &[String], target_node_id: &str, request: &PunchRequest) {
+    for server in servers.iter().filter(|server| is_firebase_server(server)) {
+        let url = format!(
+            "{}/punch/{}/{}.json",
+            firebase_base(server),
+            target_node_id,
+            request.from_node_id
+        );
+        let _ = firebase_agent(server)
+            .put(&url)
+            .timeout(std::time::Duration::from_secs(6))
+            .send_json(serde_json::to_value(request).unwrap_or_default());
+    }
+}
+
+/// Lê a própria caixa de recados e devolve pedidos válidos
+/// (assinatura, validade, anti-SSRF, banidos/quarentena).
+fn punch_mailbox_poll(servers: &[String], own_node_id: &str) -> Vec<(String, Vec<String>)> {
+    let now = now_secs();
+    let banned = load_banlist_node_ids();
+    let mut found: Vec<(String, Vec<String>)> = Vec::new();
+    for server in servers.iter().filter(|server| is_firebase_server(server)) {
+        let url = format!("{}/punch/{}.json", firebase_base(server), own_node_id);
+        let Ok(response) = firebase_agent(server)
+            .get(&url)
+            .timeout(std::time::Duration::from_secs(8))
+            .call()
+        else {
+            continue;
+        };
+        if response.status() >= 300 {
+            continue;
+        }
+        let Ok(body) = read_capped_string(response, 512 * 1024) else {
+            continue;
+        };
+        let Ok(mailbox) =
+            serde_json::from_str::<std::collections::HashMap<String, serde_json::Value>>(&body)
+        else {
+            continue;
+        };
+        for (path_from, value) in mailbox.into_iter().take(256) {
+            let Ok(request) = serde_json::from_value::<PunchRequest>(value) else {
+                continue;
+            };
+            if request.from_node_id != path_from
+                || request.from_node_id == own_node_id
+                || banned.contains(&request.from_node_id)
+                || node_is_quarantined(&request.from_node_id, now)
+                || found.iter().any(|(from, _)| from == &request.from_node_id)
+            {
+                continue;
+            }
+            if let Ok(candidates) = validate_punch_request(&request, now) {
+                found.push((request.from_node_id.clone(), candidates));
+            }
+        }
+    }
+    found
+}
+
+/// Fura de volta: pacotes UDP + tentativas TCP saindo da porta de
+/// pares pros candidates de quem pediu. Não precisa completar a
+/// conversa — abrir o caminho no NAT dos dois lados é o objetivo;
+/// a sincronização de quem pediu entra logo em seguida.
+fn punch_back(candidates: &[String]) {
+    for candidate in candidates.iter().take(4) {
+        udp_punch(candidate);
+        if let Ok((host, port)) = parse_peer(candidate) {
+            let _ = connect_peer_direct(&host, port);
+        }
+    }
 }
 
 // Quarentena local de node_id abusivo (anúncio forjado/adulterado
@@ -19315,12 +19716,65 @@ impl LocalControl {
             }
         }
         let banned = self.banned_node_ids();
-        for peer in peers.iter().take(16) {
-            if banned.contains(&peer.node_id) || node_is_quarantined(&peer.node_id, now_secs()) {
+        // Agrupa por computador: tenta os endereços dele em ordem
+        // (direto/furo primeiro, ajudante por último) e para no
+        // primeiro que responder — sem repetir a sincronização por
+        // endereço nem deixar o relay esperando atrás de tentativas
+        // diretas de outros computadores.
+        let mut node_ids: Vec<String> = Vec::new();
+        for peer in &peers {
+            if !node_ids.contains(&peer.node_id) {
+                node_ids.push(peer.node_id.clone());
+            }
+        }
+        for node_id in node_ids.iter().take(16) {
+            if banned.contains(node_id) || node_is_quarantined(node_id, now_secs()) {
                 continue;
             }
-            if let Ok(report) = self.sync_from_peer(&peer.address, secret, false) {
-                total.add(&report);
+            let mut addresses: Vec<String> = peers
+                .iter()
+                .filter(|peer| &peer.node_id == node_id)
+                .map(|peer| peer.address.clone())
+                .collect();
+            addresses.sort_by_key(|address| address.starts_with("relay://"));
+            addresses.dedup();
+            // Furo coordenado pelo quadro: avisa o outro PC pra
+            // furar de volta ao mesmo tempo (sem roteador). Só vale
+            // a pena quando há endereço direto pra tentar.
+            if addresses.iter().any(|a| !a.starts_with("relay://")) {
+                if let Ok(guard) = OWN_IDENTITY.lock() {
+                    if let Some(identity) = guard.as_ref() {
+                        let own = self
+                            .own_candidates
+                            .lock()
+                            .map(|c| c.clone())
+                            .unwrap_or_default();
+                        if !own.is_empty() {
+                            if let Ok(request) = make_punch_request(identity, own) {
+                                punch_request_send(
+                                    &self.rendezvous_servers_list(),
+                                    node_id,
+                                    &request,
+                                );
+                            }
+                        }
+                    }
+                }
+                // Tempo do outro lado ler a caixa e furar de volta
+                // (só quando há quadro com caixa pra avisar).
+                if self
+                    .rendezvous_servers_list()
+                    .iter()
+                    .any(|server| is_firebase_server(server))
+                {
+                    thread::sleep(std::time::Duration::from_millis(1200));
+                }
+            }
+            for address in &addresses {
+                if let Ok(report) = self.sync_from_peer(address, secret, false) {
+                    total.add(&report);
+                    break;
+                }
             }
         }
         total
@@ -23740,15 +24194,16 @@ fn serve_connection(
                 let length = content_length.unwrap_or(0) as usize;
                 let _ = read_exact_body(&mut stream, &initial_body, length, 16 * 1024)?;
                 let port = control.p2p_port.load(Ordering::Relaxed) as u16;
-                match request_windows_firewall(port) {
-                    Ok(message) => local_json(
+                let outcome = request_windows_firewall(port);
+                match outcome.state {
+                    "permitido" => local_json(
                         &mut stream,
-                        serde_json::json!({"ok": true, "message": message, "status": control.status()}),
+                        serde_json::json!({"ok": true, "state": outcome.state, "message": outcome.message, "status": control.status()}),
                         origin,
                     ),
-                    Err(error) => local_json(
+                    _ => local_json(
                         &mut stream,
-                        serde_json::json!({"ok": false, "message": format!("{error:#}"), "status": control.status()}),
+                        serde_json::json!({"ok": false, "state": outcome.state, "message": outcome.message, "status": control.status()}),
                         origin,
                     ),
                 }
@@ -26039,6 +26494,69 @@ fn serve_with_listener(
             .unwrap_or(7000),
         Ordering::Relaxed,
     );
+    // Ouvinte UDP do furo na porta de pares: quando um pacote de
+    // furo chega (o caminho já abriu um pouco), responde e tenta
+    // conectar de volta no endereço de origem — é o outro lado do
+    // furo. Formato conferido, ritmo por IP, endereço de origem
+    // passa pelo filtro anti-SSRF antes de qualquer conexão.
+    {
+        let control = Arc::clone(&control);
+        thread::spawn(move || {
+            let port = control.p2p_port.load(Ordering::Relaxed) as u16;
+            if port == 0 {
+                return;
+            }
+            let socket = (|| -> Result<UdpSocket> {
+                let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+                socket.set_reuse_address(true)?;
+                #[cfg(unix)]
+                socket.set_reuse_port(true)?;
+                socket.bind(&std::net::SocketAddr::from(([0, 0, 0, 0], port)).into())?;
+                Ok(socket.into())
+            })();
+            let Ok(socket) = socket else { return };
+            let mut rate: std::collections::HashMap<std::net::IpAddr, (u64, usize)> =
+                std::collections::HashMap::new();
+            let mut buffer = [0_u8; 256];
+            while let Ok((size, source)) = socket.recv_from(&mut buffer) {
+                if control.paused.load(Ordering::Relaxed) {
+                    continue;
+                }
+                let minute = now_secs() / 60;
+                let entry = rate.entry(source.ip()).or_insert((minute, 0));
+                if entry.0 != minute {
+                    *entry = (minute, 0);
+                }
+                entry.1 += 1;
+                if entry.1 > 60 {
+                    continue;
+                }
+                if rate.len() > 4096 {
+                    rate.clear();
+                }
+                let text = String::from_utf8_lossy(&buffer[..size]);
+                let Some(from) = text.trim().strip_prefix("DB-PUNCH/1 ") else {
+                    continue;
+                };
+                if decode_hash(from.trim(), "node_id").is_err()
+                    || !candidate_is_usable(&source.to_string())
+                {
+                    continue;
+                }
+                let own = OWN_IDENTITY
+                    .lock()
+                    .ok()
+                    .and_then(|guard| guard.as_ref().map(|id| id.node_id.clone()))
+                    .unwrap_or_default();
+                let _ = socket.send_to(format!("DB-PUNCH/1 {own}").as_bytes(), source);
+                // Conecta de volta (em thread: tentativa demora e o
+                // ouvinte não pode travar). Só abrir o caminho importa.
+                thread::spawn(move || {
+                    let _ = connect_peer_direct(&source.ip().to_string(), source.port());
+                });
+            }
+        });
+    }
     if control.rendezvous_consent() == Some(true) {
         let _ = control.start_super_peer();
     }
@@ -26171,7 +26689,21 @@ fn serve_with_listener(
                         .map(|mapping| mapping.external);
                     // 2) Endereço público observado via STUN (com motivo
                     // quando não descobre); candidates nunca 127.0.0.1.
-                    let (observed, stun_detail) = stun_probe(port);
+                    let (stun_observed, stun_detail) = stun_probe(port);
+                    // Sem roteador e com UDP barrado, o STUN não
+                    // responde — mas HTTPS funciona (o quadro prova).
+                    // Descobrir o IP público por HTTPS e anunciar
+                    // IP:porta-de-pares como candidate de FURO: na
+                    // maioria dos NATs domésticos a porta externa é a
+                    // mesma, e os dois lados furando ao mesmo tempo
+                    // (coordenado pelo quadro) abre caminho sem tocar
+                    // no roteador. É o caminho principal do leigo.
+                    let observed = match stun_observed {
+                        Some(addr) => Some(addr),
+                        None => {
+                            public_ip_via_https().map(|ip| std::net::SocketAddr::from((ip, port)))
+                        }
+                    };
                     if let Ok(mut slot) = control.p2p_public_address.lock() {
                         *slot = mapped_peer
                             .or(observed)
@@ -26202,6 +26734,9 @@ fn serve_with_listener(
                     }
                     let mut candidates =
                         build_candidates(mapped_peer, observed, port, &relay_addresses);
+                    if let Ok(mut own) = control.own_candidates.lock() {
+                        *own = candidates.clone();
+                    }
                     if candidates.is_empty()
                         && std::env::var("DB_UNIVERSAL_ALLOW_LOOPBACK_CANDIDATES").as_deref()
                             == Ok("1")
@@ -26387,6 +26922,41 @@ fn serve_with_listener(
                 let _ = control.sync_known_peers(&secret);
             }));
             thread::sleep(std::time::Duration::from_secs(45));
+        });
+    }
+    // Caixa de recados do furo: a cada poucos segundos vê se algum
+    // computador pediu pra furar caminho ao mesmo tempo e fura de
+    // volta na hora. É isso que conecta duas casas sem roteador.
+    {
+        let control = Arc::clone(&control);
+        let identity = identity.clone();
+        thread::spawn(move || {
+            let mut last_punch: std::collections::HashMap<String, u64> =
+                std::collections::HashMap::new();
+            loop {
+                thread::sleep(std::time::Duration::from_secs(5));
+                if control.paused.load(Ordering::Relaxed) {
+                    continue;
+                }
+                let requests =
+                    punch_mailbox_poll(&control.rendezvous_servers_list(), &identity.node_id);
+                for (from, candidates) in requests {
+                    // Ritmo por remetente: recado repetido não vira
+                    // metralhadora de tentativas.
+                    let now = now_secs();
+                    if last_punch
+                        .get(&from)
+                        .is_some_and(|at| now.saturating_sub(*at) < 20)
+                    {
+                        continue;
+                    }
+                    last_punch.insert(from, now);
+                    if last_punch.len() > 1024 {
+                        last_punch.clear();
+                    }
+                    thread::spawn(move || punch_back(&candidates));
+                }
+            }
         });
     }
     // Distribuição automática de cópias: rodada periódica separada da
@@ -31356,15 +31926,18 @@ mod tests {
         assert!(detail.contains("CGNAT"));
         let (state, _) = reachability_verdict(Some(cgnat), "UPnP", None, "sem STUN", 0);
         assert_eq!(state, "casa");
-        // Só STUN: provável, sem prometer.
+        // Endereço público conhecido: furo sozinho, sem roteador.
         let observed: std::net::SocketAddr = "203.0.113.9:54321".parse().unwrap();
-        let (state, _) = reachability_verdict(None, "roteador sem UPnP", Some(observed), "ok", 0);
-        assert_eq!(state, "internet_provavel");
-        // Nada: só casa, com motivo.
+        let (state, detail) =
+            reachability_verdict(None, "roteador sem UPnP", Some(observed), "ok", 0);
+        assert_eq!(state, "furo");
+        assert!(detail.contains("não precisa mexer no roteador"));
+        // Nada ainda: procurando sozinho, sem mandar mexer em roteador.
         let (state, detail) =
             reachability_verdict(None, "roteador sem UPnP", None, "UDP barrado", 0);
         assert_eq!(state, "casa");
-        assert!(detail.contains("Só rede de casa"));
+        assert!(detail.contains("não precisa mexer no roteador"));
+        assert!(!detail.contains("Confira se o UPnP"));
         // Candidate CGNAT nunca é anunciado nem aceito de outro nó.
         assert!(!candidate_is_usable("100.64.1.2:7001"));
         let candidates = build_candidates(Some(cgnat), Some(observed), 7001, &[]);
@@ -31391,6 +31964,115 @@ mod tests {
         }
         assert!(commands[0].contains("protocol=TCP"));
         assert!(commands[1].contains("protocol=UDP"));
+    }
+
+    #[test]
+    fn firewall_single_elevation_hidden_and_outcome_clear() {
+        let exe = Path::new(r"C:\Users\rafael\DB Universal\DB Universal.exe");
+        let result = Path::new(r"C:\Users\rafael\AppData\Local\Temp\db-firewall.txt");
+        let inner = windows_firewall_inner_script(exe, 7001, result);
+        // Uma elevação só pros dois protocolos, resultado gravado.
+        assert!(inner.contains("protocol=TCP") && inner.contains("protocol=UDP"));
+        assert!(inner.contains("delete rule"));
+        assert!(inner.contains("permitido"));
+        let outer = windows_firewall_outer_script("ENCODED", result);
+        assert_eq!(outer.matches("-Verb RunAs").count(), 1);
+        assert!(outer.contains("-WindowStyle Hidden"));
+        assert!(outer.contains("negado"));
+        // Resultado da tela: permitido só com regra conferida;
+        // cancelamento do UAC nunca vira sucesso fingido.
+        assert_eq!(
+            firewall_outcome_from_result("permitido", true).state,
+            "permitido"
+        );
+        assert_eq!(
+            firewall_outcome_from_result("permitido", false).state,
+            "erro"
+        );
+        assert_eq!(
+            firewall_outcome_from_result("negado", false).state,
+            "negado"
+        );
+        assert_eq!(
+            firewall_outcome_from_result("erro: netsh recusou", false).state,
+            "erro"
+        );
+        assert_eq!(firewall_outcome_from_result("", false).state, "erro");
+    }
+
+    #[test]
+    fn public_ip_discovery_only_accepts_real_public_ipv4() {
+        assert_eq!(
+            parse_public_ipv4("203.0.113.9\n"),
+            Some("203.0.113.9".parse().unwrap())
+        );
+        // Serviço comprometido não injeta endereço interno/CGNAT.
+        for bad in [
+            "192.168.1.12",
+            "100.64.1.2",
+            "127.0.0.1",
+            "169.254.1.1",
+            "lixo",
+            "",
+        ] {
+            assert_eq!(parse_public_ipv4(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn announcement_with_foreign_lan_candidate_still_validates() {
+        // Regressão: todo anúncio leva o endereço de casa junto;
+        // recusar o anúncio inteiro por ele ser de outra rede fazia
+        // casas diferentes nunca se enxergarem no quadro.
+        let identity = rendezvous_test_identity(0x62);
+        let announcement = make_rendezvous_announcement(
+            &identity,
+            vec!["203.0.113.9:7001".into(), "192.168.99.5:7001".into()],
+            vec![],
+        )
+        .unwrap();
+        validate_rendezvous_announcement(&announcement, now_secs()).unwrap();
+        // Só endereço inutilizável continua recusado.
+        let only_bad =
+            make_rendezvous_announcement(&identity, vec!["169.254.169.254:80".into()], vec![])
+                .unwrap();
+        assert!(validate_rendezvous_announcement(&only_bad, now_secs()).is_err());
+    }
+
+    #[test]
+    fn punch_request_signed_and_forged_candidate_rejected() {
+        let identity = rendezvous_test_identity(0x61);
+        let request = make_punch_request(
+            &identity,
+            vec!["203.0.113.9:7001".into(), "relay:203.0.113.10:7002".into()],
+        )
+        .unwrap();
+        let usable = validate_punch_request(&request, now_secs()).unwrap();
+        assert_eq!(usable, vec!["203.0.113.9:7001".to_string()]);
+        // Assinatura adulterada não passa.
+        let mut forged = request.clone();
+        forged.candidates = vec!["203.0.113.99:7001".into()];
+        assert!(validate_punch_request(&forged, now_secs()).is_err());
+        // Candidate SSRF assinado pelo próprio dono também não:
+        // link-local, CGNAT, hostname e privado de outra rede fora.
+        for bad in [
+            "169.254.169.254:80",
+            "100.64.1.2:7001",
+            "localhost:7001",
+            "10.9.8.7:7001",
+        ] {
+            let request = make_punch_request(&identity, vec![bad.into()]).unwrap();
+            assert!(
+                validate_punch_request(&request, now_secs()).is_err(),
+                "{bad}"
+            );
+        }
+        // Expirado não fura nada.
+        let mut old = make_punch_request(&identity, vec!["203.0.113.9:7001".into()]).unwrap();
+        old.issued_at -= 1000;
+        old.expires_at -= 1000;
+        old.signature = sign_with(&identity.secret, &punch_payload(&old)).unwrap();
+        assert!(validate_punch_request(&old, now_secs()).is_err());
     }
 
     #[test]

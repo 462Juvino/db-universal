@@ -858,7 +858,8 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0d1015;border:1px so
       <span id="reachValue">procurando um caminho…</span>
       <button id="firewallButton" type="button" class="ghost">Permitir no firewall do Windows</button>
     </div>
-    <p id="reachHint" style="margin:6px 0 0">O DB pede ao seu roteador pra abrir a porta de conversa (igual jogo online) e mostra aqui se o mundo consegue falar direto com o seu PC. Se o Windows perguntar sobre o firewall, permita o DB Universal — ou use o botão acima, que pede a permissão do jeito certo.</p>
+    <p id="reachHint" style="margin:6px 0 0">Você não precisa mexer no roteador: o programa fura caminho sozinho quando outro computador aparece e, se não der, usa um ajudante reserva. Se o Windows perguntar sobre o firewall, permita o DB Universal — ou use o botão acima.</p>
+    <p id="firewallResult" style="margin:6px 0 0"></p>
     <p id="storageHint" style="margin:6px 0 0">A mudança copia e confere tudo antes de trocar; se algo falhar, continua no lugar antigo. Sua conta vai junto.</p>
   </div></div></div></section>
  </main>
@@ -1364,7 +1365,7 @@ function drawStatus(){
  const s=localStatus;if(!s)return;
  $("#sbDot").className="dot on";
  const presenceLabels={visivel:"Você está visível na rede",procurando:"Procurando a rede…",erro:"Não consegui anunciar na rede",pausado:"Pausado por você"};
- const reachLabels={internet:"Alcançável da internet ✓",internet_provavel:"Endereço público descoberto",relay:"Mundo fala com você pelo ajudante",casa:"Só rede de casa por enquanto",procurando:"Procurando um caminho…"};
+ const reachLabels={internet:"Alcançável da internet ✓",furo:"Furando caminho sozinho…",internet_provavel:"Furando caminho sozinho…",relay:"Mundo fala com você pelo ajudante",casa:"Procurando caminho sozinho…",procurando:"Procurando um caminho…"};
  $("#sbSync").textContent=s.paused?"Pausado por você":(reachLabels[s.reachability_state]||presenceLabels[s.presence_state]||({sincronizado:"Rede sincronizada",sincronizando:"Sincronizando…",aguardando:"Procurando a rede…",pausado:"Pausado por você"}[s.sync_state]||"Funcionando"));
  setTimeout(()=>{$("#sbRates").textContent="enviando "+$("#uploadValue").textContent+" · baixando "+$("#downloadValue").textContent},0);
  $("#sbPause").textContent=s.paused?"Continuar tudo":"Pausar tudo";
@@ -1669,8 +1670,14 @@ $("#clearLimit").onclick=async()=>{
  catch(e){notice("Não consegui remover o limite: "+e.message,"bad")}
 };
 $("#firewallButton").onclick=async()=>{
- try{const r=await localPost("/local/v1/firewall",{});if(r.status)localStatus=r.status;drawStatus();toast(r.message||"Pedido enviado ao Windows.")}
- catch(err){toast("Não consegui pedir a permissão do firewall: "+err.message)}
+ const btn=$("#firewallButton"),out=$("#firewallResult");
+ btn.disabled=true;btn.textContent="Pedindo permissão ao Windows…";
+ if(out)out.textContent="Vai aparecer uma janelinha do Windows perguntando se permite — clique em Sim. Esta tela mostra o resultado aqui embaixo.";
+ try{const r=await localPost("/local/v1/firewall",{});if(r.status)localStatus=r.status;drawStatus();
+  if(out){out.textContent=r.message||"Pedido enviado ao Windows.";out.style.color=r.state==="permitido"?"var(--accent)":""}
+  toast(r.message||"Pedido enviado ao Windows.")}
+ catch(err){if(out)out.textContent="Não consegui pedir a permissão do firewall: "+err.message;toast("Não consegui pedir a permissão do firewall: "+err.message)}
+ btn.disabled=false;btn.textContent="Permitir no firewall do Windows";
 };
 $("#autostartToggle").onchange=async e=>{
  const enabled=e.target.checked;e.target.disabled=true;
