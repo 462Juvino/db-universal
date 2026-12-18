@@ -523,6 +523,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0d1015;border:1px so
    <div class="screen-head">
       <div><h2>Loja</h2><p id="catalogSummary">Arquivos disponíveis neste computador e na rede local.</p></div>
       <div class="toolbar">
+        <select id="categoryFilter" aria-label="Filtrar por categoria"><option value="">Todas as categorias</option></select>
         <select id="sort" aria-label="Ordenar arquivos"><option value="name">Nome</option><option value="size">Maior primeiro</option><option value="ready">Pronto para baixar</option><option value="rating">Melhor avaliados</option><option value="downloads">Mais baixados</option></select>
         <button id="refresh" type="button">Atualizar</button>
       </div>
@@ -549,12 +550,15 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0d1015;border:1px so
       <div class="cover-panel">
         <div class="cover-preview" id="coverPreview">Sem capa</div>
         <div>
-          <b>Capa e descrição (opcional)</b>
+          <b>Capa, descrição e categoria (opcional)</b>
           <p style="margin:6px 0">Escolha uma imagem JPG, PNG ou WebP pra aparecer no cartão da loja, igual Steam/Epic. A gente reduz pra ~800px aqui no navegador. Vale pro próximo arquivo/pasta que você adicionar; sem capa, fica o fundo colorido.</p>
           <input id="coverInput" type="file" accept="image/jpeg,image/png,image/webp" hidden>
           <button id="chooseCover" type="button">Escolher capa</button>
           <button id="clearCover" class="ghost" type="button" hidden>Remover capa</button>
           <textarea id="itemDescription" rows="2" maxlength="500" placeholder="Descrição curta (opcional) — ex.: jogo de corrida pra jogar com amigos" aria-label="Descrição curta do item"></textarea>
+          <label style="display:block;margin-top:10px;text-align:left"><b>Categoria</b> — cataloga na loja e entra sozinho na coleção da categoria (ex.: jogo de Super Nintendo cai na coleção “Super Nintendo”)
+           <select id="itemCategory" aria-label="Categoria do item" style="display:block;width:100%;margin-top:6px"><option value="">Sem categoria</option></select></label>
+          <p class="meta" id="categoryHint" style="margin:6px 0 0"></p>
         </div>
       </div>
       <div class="progress" id="uploadProgress" style="max-width:520px;margin:18px auto 0;text-align:left">
@@ -619,12 +623,14 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0d1015;border:1px so
    </div>
   </div></section>
   <section class="screen" id="colecoes" data-screen="colecoes"><div class="screen-inner">
-   <div class="screen-head"><div><h2>Coleções</h2><p>Listas de arquivos montadas pela comunidade: monte a sua e compartilhe com todo mundo.</p></div></div>
+   <div class="screen-head"><div><h2>Coleções</h2><p>Listas de arquivos montadas pela comunidade — e as automáticas por categoria: tudo que for catalogado como Super Nintendo, por exemplo, cai sozinho na coleção “Super Nintendo”. Monte a sua e compartilhe com todo mundo.</p></div></div>
    <div class="panel" style="margin-bottom:18px">
     <h3 id="collectionFormTitle">Criar uma coleção</h3>
     <form class="admin-form" id="collectionForm">
      <label>Nome da coleção<input id="collectionTitle" maxlength="160" required placeholder="Ex.: Jogos pra jogar com amigos"></label>
      <label>Descrição (opcional)<textarea id="collectionDescription" rows="2" maxlength="1000" placeholder="Pra quem é essa lista? O que tem nela?"></textarea></label>
+     <label>Juntar automaticamente tudo de uma categoria (opcional)
+      <select id="collectionCategory" aria-label="Categoria que a coleção junta sozinha"><option value="">Não juntar automaticamente</option></select></label>
      <label>Itens da coleção<input id="collectionSearch" type="search" placeholder="Buscar item pelo nome…" aria-label="Buscar item pra coleção"></label>
      <div class="check-list" id="collectionItems"><p class="meta">Carregando itens…</p></div>
      <div style="display:flex;gap:8px;flex-wrap:wrap">
@@ -814,7 +820,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0d1015;border:1px so
 <div class="modal" id="editMetaModal" role="dialog" aria-modal="true" aria-labelledby="editMetaTitle">
   <div class="dialog">
     <div class="icon" aria-hidden="true">Capa</div>
-    <h2 id="editMetaTitle">Editar capa e descrição</h2>
+    <h2 id="editMetaTitle">Editar capa, descrição e categoria</h2>
     <p id="editMetaName"></p>
     <div class="cover-preview" id="editCoverPreview" style="height:170px;margin-bottom:14px">Sem capa</div>
     <input id="editCoverInput" type="file" accept="image/jpeg,image/png,image/webp" hidden>
@@ -823,9 +829,11 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0d1015;border:1px so
       <button id="editRemoveCover" class="ghost" type="button">Remover capa</button>
     </div>
     <textarea id="editDescription" rows="3" maxlength="500" placeholder="Descrição curta (opcional)" aria-label="Descrição curta" style="width:100%;background:#0d1422;color:var(--text);border:1px solid var(--line);border-radius:12px;padding:11px 14px;font:inherit;margin-top:14px"></textarea>
+    <label style="display:block;margin-top:14px;text-align:left"><b>Categoria</b> — só você, que publicou, pode trocar
+     <select id="editCategory" aria-label="Categoria do item" style="display:block;width:100%;margin-top:6px"><option value="">Sem categoria</option></select></label>
     <div class="dialog-actions" style="margin-top:18px">
       <button class="ghost" id="editMetaCancel" type="button">Cancelar</button>
-      <button class="primary" id="editMetaSave" type="button">Salvar capa e descrição</button>
+      <button class="primary" id="editMetaSave" type="button">Salvar</button>
     </div>
   </div>
 </div>
@@ -888,6 +896,25 @@ function coverHtml(item,cls=""){
  return `<div class="ph" style="background:${k.bg}">${kindIcon(k.icon)}<span class="ph-title">${esc(prettyName(item.title))}</span></div>`;
 }
 function prettyName(name){return name.replace(/\.[^.]+$/,"").replace(/[-_]+/g," ").trim()||name}
+// Categorias da loja (mesma lista fechada do programa; ele valida e assina).
+const CATEGORIES=[["snes","Jogo de Super Nintendo"],["mega-drive","Jogo de Mega Drive"],["n64","Jogo de Nintendo 64"],["playstation","Jogo de PlayStation"],["ps2","Jogo de PS2"],["ps4","Jogo de PS4"],["pc-game","Jogo de PC"],["program","Programa de computador"],["movie","Filme"],["series","Série"],["music","Música"],["book","Livro"],["other","Outro"]];
+function fillCategorySelect(el){if(!el)return;for(const[id,label]of CATEGORIES){const o=document.createElement("option");o.value=id;o.textContent=label;el.appendChild(o)}}
+["#categoryFilter","#itemCategory","#collectionCategory","#editCategory"].forEach(sel=>fillCategorySelect($(sel)));
+function categoryLabel(id){const found=CATEGORIES.find(([known])=>known===id);return found?found[1]:""}
+// Sugestão pelo nome/extensão: a pessoa confirma ou troca antes de valer.
+function suggestCategory(name){
+ const lower=String(name||"").toLowerCase(),ext=lower.split(".").pop();
+ const byExt={sfc:"snes",smc:"snes",gen:"mega-drive",smd:"mega-drive",z64:"n64",n64:"n64",v64:"n64",pkg:"ps4",mp4:"movie",mkv:"movie",avi:"movie",mov:"movie",webm:"movie",mp3:"music",flac:"music",ogg:"music",m4a:"music",wav:"music",epub:"book",mobi:"book",pdf:"book",msi:"program",deb:"program",appimage:"program"};
+ if(byExt[ext])return byExt[ext];
+ for(const[needle,id]of[["super nintendo","snes"],["snes","snes"],["mega drive","mega-drive"],["nintendo 64","n64"],["playstation 4","ps4"],["ps4","ps4"],["playstation 2","ps2"],["ps2","ps2"],["playstation","playstation"],["psx","playstation"]])
+  if(lower.includes(needle))return id;
+ return "";
+}
+function suggestCategoryFor(name){
+ const id=suggestCategory(name),sel=$("#itemCategory"),hint=$("#categoryHint");
+ if(id&&sel){sel.value=id;if(hint)hint.textContent="Sugerimos “"+categoryLabel(id)+"” pelo nome do arquivo — se não for isso, troque aqui enquanto envia."}
+ else if(hint)hint.textContent="";
+}
 
 function starsHtml(item){
  if(!item.rating_count)return `<span class="stars"><span class="off">☆☆☆☆☆</span></span>`;
@@ -912,7 +939,7 @@ function rateHtml(item){
 function cardHtml(item){
  const k=itemKind(item),ready=item.availability_percent>=100;
  return `<article class="card" data-open-item="${item.content_hash}" tabindex="0" role="button" aria-label="Abrir ${esc(item.title)}">
-  <div class="cover">${coverHtml(item)}<span class="kind">${k.label}</span>${item.remote?`<span class="net">Na rede</span>`:""}</div>
+  <div class="cover">${coverHtml(item)}<span class="kind">${esc(item.category_label||k.label)}</span>${item.remote?`<span class="net">Na rede</span>`:""}</div>
   <div class="card-body">
    <h3>${esc(prettyName(item.title))}</h3>
    ${item.description?`<div class="desc">${esc(item.description)}</div>`:""}
@@ -955,7 +982,7 @@ function drawDetail(){
  area.innerHTML=`
   <div class="detail-hero">${item.cover_url?`<img class="bg" src="${esc(endpoint+item.cover_url)}" alt="Capa de ${esc(item.title)}" onerror="this.remove()">`:`<div class="ph" style="position:absolute;inset:0;background:${k.bg};display:grid;place-items:center;color:#8fa0b8">${kindIcon(k.icon,72)}</div>`}
    <div class="shade"></div>
-   <div class="detail-hero-body"><span class="featured-tag">${k.label}${item.remote?" · na rede":" · neste computador"}</span>
+   <div class="detail-hero-body"><span class="featured-tag">${esc(item.category_label||k.label)}${item.remote?" · na rede":" · neste computador"}</span>
    <h2>${esc(prettyName(item.title))}</h2>
    <div>${starsHtml(item)} <span class="meta">${item.rating_count?item.rating_average.toFixed(1).replace(".",",")+" · "+item.rating_count+" avaliação(ões)":"Sem avaliações ainda"}</span></div></div>
   </div>
@@ -967,10 +994,11 @@ function drawDetail(){
     ${progressHtml(item)}
    </div>
    <div>
-    <div class="detail-actions">${downloadAction(item)}${item.can_edit_meta?`<button data-edit-meta="${item.content_hash}" type="button">Editar capa e descrição</button>`:""}</div>
+    <div class="detail-actions">${downloadAction(item)}${item.can_edit_meta?`<button data-edit-meta="${item.content_hash}" type="button">Editar capa, descrição e categoria</button>`:""}</div>
     <div class="panel"><h3>Detalhes</h3><dl class="kv">
      <dt>Arquivo</dt><dd>${esc(item.title)}</dd>
      <dt>Tamanho</dt><dd>${bytes(item.size)}</dd>
+     ${item.category_label?`<dt>Categoria</dt><dd>${esc(item.category_label)}</dd>`:""}
      <dt>Downloads</dt><dd>${item.downloads||0} neste computador</dd>
      <dt>Cópias na rede</dt><dd>${item.copies_on_network||0} computador(es) · meta ${item.replica_target||3}</dd>
      ${item.auto_replica?`<dt>Cópia automática</dt><dd>neste PC</dd>`:""}
@@ -1029,7 +1057,7 @@ function drawLibrary(){
    ${rateHtml(item)}
    <p class="meta">${item.downloads||0} download(s) neste computador · ${item.copies_on_network||0} cópia(s) na rede (meta ${item.replica_target||3})${item.auto_replica?" · cópia automática neste PC":""}</p>
    ${progressHtml(item)}
-   <div class="card-actions" style="max-width:420px">${downloadAction(item)}${item.can_edit_meta?`<button data-edit-meta="${item.content_hash}" type="button">Editar capa e descrição</button>`:""}</div>
+   <div class="card-actions" style="max-width:420px">${downloadAction(item)}${item.can_edit_meta?`<button data-edit-meta="${item.content_hash}" type="button">Editar capa, descrição e categoria</button>`:""}</div>
   </div></div>`;
 }
 function drawStoreExtras(list,searching){
@@ -1058,10 +1086,11 @@ function drawStoreExtras(list,searching){
  allHead.innerHTML=`<h3>Todos os itens</h3><span>${list.length} item(ns)</span>`;
 }
 function draw(){
- const q=$("#search").value.trim().toLowerCase();let list=items.filter(x=>x.title.toLowerCase().includes(q)||(x.description||"").toLowerCase().includes(q));
+ const q=$("#search").value.trim().toLowerCase(),cat=$("#categoryFilter")?$("#categoryFilter").value:"";
+ let list=items.filter(x=>(!cat||x.category===cat)&&(x.title.toLowerCase().includes(q)||(x.description||"").toLowerCase().includes(q)||(x.category_label||"").toLowerCase().includes(q)));
  const sort=$("#sort").value;list.sort((a,b)=>sort==="size"?b.size-a.size:sort==="ready"?b.availability_percent-a.availability_percent:sort==="rating"?((b.rating_average||0)-(a.rating_average||0)||(b.rating_count||0)-(a.rating_count||0)):sort==="downloads"?(b.downloads||0)-(a.downloads||0):a.title.localeCompare(b.title,"pt-BR"));
  $("#catalog").innerHTML=list.length?list.map(x=>cardHtml(x)).join(""):`<div class="empty"><strong>${items.length?"Nada com esse nome":"Nenhum arquivo ainda"}</strong>${items.length?"Tente outra busca.":"Adicione o primeiro arquivo na área Adicionar — leva menos de um minuto."}</div>`;
- drawStoreExtras(list,!!q);
+ drawStoreExtras(list,!!q||!!cat);
  drawLibrary();
  if(detailHash&&document.querySelector('[data-screen="detalhe"]').classList.contains("active"))drawDetail();
  $("#catalogSummary").textContent=items.length===1?"1 arquivo disponível.":items.length+" arquivos disponíveis.";
@@ -1202,15 +1231,16 @@ function updateStatusBar(){
 function drawStatus(){
  const s=localStatus;if(!s)return;
  $("#sbDot").className="dot on";
- $("#sbSync").textContent=s.paused?"Pausado por você":({sincronizado:"Rede sincronizada",sincronizando:"Sincronizando…",aguardando:"Procurando a rede…",pausado:"Pausado por você"}[s.sync_state]||"Funcionando");
+ const presenceLabels={visivel:"Você está visível na rede",procurando:"Procurando a rede…",erro:"Não consegui anunciar na rede",pausado:"Pausado por você"};
+ $("#sbSync").textContent=s.paused?"Pausado por você":(presenceLabels[s.presence_state]||({sincronizado:"Rede sincronizada",sincronizando:"Sincronizando…",aguardando:"Procurando a rede…",pausado:"Pausado por você"}[s.sync_state]||"Funcionando"));
  setTimeout(()=>{$("#sbRates").textContent="enviando "+$("#uploadValue").textContent+" · baixando "+$("#downloadValue").textContent},0);
  $("#sbPause").textContent=s.paused?"Continuar tudo":"Pausar tudo";
  updateStatusBar();
  $("#statusDot").className="dot on";
  $("#statusText").textContent=s.paused?"Pausado por você":"Funcionando";
  const syncLabels={sincronizado:"✓ Rede sincronizada",sincronizando:"↻ Sincronizando…",aguardando:"Procurando a rede…",pausado:"Pausado por você"};
- $("#syncValue").textContent=syncLabels[s.sync_state]||"—";
- $("#syncHint").textContent=s.last_sync_at?"última sincronização às "+new Date(s.last_sync_at*1000).toLocaleTimeString("pt-BR"):"loja, votos e chat se espalham sozinhos";
+ $("#syncValue").textContent=presenceLabels[s.presence_state]||syncLabels[s.sync_state]||"—";
+ $("#syncHint").textContent=s.presence_state==="erro"?(s.presence_error||"Confira a internet; o programa tenta de novo sozinho."):s.presence_state==="visivel"?"outros computadores já conseguem encontrar você":s.last_sync_at?"última sincronização às "+new Date(s.last_sync_at*1000).toLocaleTimeString("pt-BR"):"loja, votos e chat se espalham sozinhos";
  const pause=$("#pauseButton");pause.disabled=false;
  pause.textContent=s.paused?"Continuar tudo":"Pausar tudo";
  pause.className=s.paused?"primary":"danger";
@@ -1472,7 +1502,7 @@ async function refresh(showError=false){
  }
 }
 $("#refresh").onclick=()=>refresh(true);
-$("#search").oninput=draw;$("#sort").onchange=draw;
+$("#search").oninput=draw;$("#sort").onchange=draw;if($("#categoryFilter"))$("#categoryFilter").onchange=draw;
 $("#pauseButton").onclick=async()=>{
  try{
   const pausing=!localStatus?.paused;
@@ -1541,12 +1571,16 @@ $("#clearCover").onclick=()=>{
 };
 async function applyPendingMeta(contentHash){
  const description=$("#itemDescription").value.trim();
- if(!pendingCoverBlob&&!description)return;
+ const category=$("#itemCategory")?$("#itemCategory").value:"";
+ if(!pendingCoverBlob&&!description&&!category)return;
  const body={content_hash:contentHash,description};
+ if(category)body.category=category;
  if(pendingCoverBlob)body.cover_base64=await blobToBase64(pendingCoverBlob);
  await localPost("/local/v1/item-meta",body);
  $("#clearCover").click();$("#itemDescription").value="";
- toast("Capa e descrição publicadas na loja.");
+ if($("#itemCategory"))$("#itemCategory").value="";
+ if($("#categoryHint"))$("#categoryHint").textContent="";
+ toast(category?"Catalogado como “"+categoryLabel(category)+"” ✓":"Capa e descrição publicadas na loja.");
 }
 
 // Editar capa/descrição de item já publicado (só quem publicou).
@@ -1557,6 +1591,7 @@ function openEditMeta(hash){
  if(editingPreviewUrl)URL.revokeObjectURL(editingPreviewUrl);editingPreviewUrl=null;
  $("#editMetaName").textContent=item.title;
  $("#editDescription").value=item.description||"";
+ if($("#editCategory"))$("#editCategory").value=item.category||"";
  showCoverPreview($("#editCoverPreview"),item.cover_url?endpoint+item.cover_url:null,"Sem capa");
  $("#editMetaModal").classList.add("show");
 }
@@ -1579,24 +1614,24 @@ $("#editMetaModal").addEventListener("click",e=>{if(e.target.id==="editMetaModal
 $("#editMetaSave").onclick=async()=>{
  if(!editingHash)return;
  try{
-  const body={content_hash:editingHash,description:$("#editDescription").value.trim(),remove_cover:editingRemoveCover};
+  const body={content_hash:editingHash,description:$("#editDescription").value.trim(),remove_cover:editingRemoveCover,category:$("#editCategory")?$("#editCategory").value:""};
   if(editingCoverBlob)body.cover_base64=await blobToBase64(editingCoverBlob);
   await localPost("/local/v1/item-meta",body);
   $("#editMetaModal").classList.remove("show");
-  toast("Capa e descrição atualizadas.");refresh();
+  toast("Capa, descrição e categoria atualizadas.");refresh();
  }catch(e){notice("Não consegui salvar: "+e.message,"bad")}
 };
 
 // Adicionar arquivo (arrastar ou escolher), um de cada vez, com progresso real.
 const drop=$("#dropZone"),input=$("#fileInput");
 $("#chooseFile").onclick=()=>input.click();
-input.onchange=()=>{if(input.files.length)uploadFiles([...input.files]);input.value=""};
+input.onchange=()=>{if(input.files.length){suggestCategoryFor(input.files[0].name);uploadFiles([...input.files])}input.value=""};
 ["dragenter","dragover"].forEach(ev=>drop.addEventListener(ev,e=>{e.preventDefault();drop.classList.add("over")}));
 ["dragleave","drop"].forEach(ev=>drop.addEventListener(ev,e=>{e.preventDefault();drop.classList.remove("over")}));
 drop.addEventListener("drop",async e=>{
  const folder=await entriesFromDrop(e.dataTransfer).catch(()=>null);
- if(folder&&folder.entries.length){uploadFolder(folder.name,folder.entries);return}
- const files=[...e.dataTransfer.files];if(files.length)uploadFiles(files);
+ if(folder&&folder.entries.length){suggestCategoryFor(folder.name);uploadFolder(folder.name,folder.entries);return}
+ const files=[...e.dataTransfer.files];if(files.length){suggestCategoryFor(files[0].name);uploadFiles(files)}
 });
 let currentUpload=null; // {file,uploadId,offset,partSize,paused,cancelled}
 $("#uploadPause").onclick=()=>{
@@ -1754,7 +1789,7 @@ $("#chooseFolder").onclick=()=>folderInput.click();
 folderInput.onchange=()=>{
  const folder=entriesFromFileList(folderInput.files);
  folderInput.value="";
- if(folder&&folder.entries.length)uploadFolder(folder.name,folder.entries);
+ if(folder&&folder.entries.length){suggestCategoryFor(folder.name);uploadFolder(folder.name,folder.entries)}
 };
 
 
@@ -2322,7 +2357,7 @@ function collectionsRowHtml(){
  if(!list.length)return"";
  return `<div class="row-block"><div class="row-head"><h3>Coleções da comunidade</h3><span>${list.length} coleção(ões)</span></div>
   <div class="row-scroll">${list.slice(0,12).map(c=>`<article class="card" data-open-collection="${esc(c.id)}" tabindex="0" role="button" aria-label="Abrir a coleção ${esc(c.title)}">
-   <div class="cover"><div class="ph" style="background:#22332e"><svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 3 8l9 5 9-5-9-5Z"/><path d="m3 13 9 5 9-5"/></svg><span class="ph-title">${esc(c.title)}</span></div><span class="kind">Coleção</span></div>
+   <div class="cover"><div class="ph" style="background:#22332e"><svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 3 8l9 5 9-5-9-5Z"/><path d="m3 13 9 5 9-5"/></svg><span class="ph-title">${esc(c.title)}</span></div><span class="kind">${c.automatic?"Coleção automática":"Coleção"}</span></div>
    <div class="card-body"><h3>${esc(c.title)}</h3>
    ${c.description?`<div class="desc">${esc(c.description)}</div>`:""}
    <div class="meta">por ${esc(c.author_nick||"alguém")} · ${collectionCount(c)} item(ns)</div>
@@ -2370,6 +2405,7 @@ $("#collectionSearch").addEventListener("input",()=>drawCollectionPicker(true));
 function resetCollectionForm(){
  editingCollectionId=null;collectionChecked=new Set();
  $("#collectionTitle").value="";$("#collectionDescription").value="";$("#collectionSearch").value="";
+ if($("#collectionCategory"))$("#collectionCategory").value="";
  $("#collectionFormTitle").textContent="Criar uma coleção";
  $("#collectionSaveBtn").textContent="Salvar coleção";
  $("#collectionCancelEdit").hidden=true;
@@ -2381,6 +2417,7 @@ function startEditCollection(id){
  editingCollectionId=id;collectionChecked=new Set(c.items||[]);
  $("#collectionTitle").value=c.title||"";
  $("#collectionDescription").value=c.description||"";
+ if($("#collectionCategory"))$("#collectionCategory").value=c.category_filter||"";
  $("#collectionFormTitle").textContent="Editar coleção";
  $("#collectionSaveBtn").textContent="Salvar alterações";
  $("#collectionCancelEdit").hidden=false;
@@ -2395,7 +2432,7 @@ $("#collectionForm").onsubmit=async e=>{
  e.preventDefault();
  const title=$("#collectionTitle").value.trim();
  if(!title){toast("Dê um nome pra coleção primeiro.");return}
- const body={title,description:$("#collectionDescription").value.trim(),items:[...collectionChecked]};
+ const body={title,description:$("#collectionDescription").value.trim(),items:[...collectionChecked],category_filter:$("#collectionCategory")?$("#collectionCategory").value:""};
  if(editingCollectionId)body.id=editingCollectionId;
  try{await localPost("/local/v1/collections",body);
   toast(editingCollectionId?"Coleção atualizada ✓":"Coleção criada ✓ Ela já aparece pra comunidade.");
@@ -2436,7 +2473,7 @@ function drawCollections(){
   }).join("");
   box.innerHTML=`<button type="button" class="back-link" id="collectionBack">← Voltar pras coleções</button>
    <div class="panel"><h3 style="font-size:19px">${esc(open.title)}</h3>
-    <p class="meta">Coleção de ${nickLinkHtml(open.author,open.author_nick)}${mine?" (você)":""} · ${collectionCount(open)} item(ns) · ${commDate(open.created_at)}</p>
+    <p class="meta">${open.automatic?"Coleção automática do DB Universal — junta sozinha tudo dessa categoria":("Coleção de "+nickLinkHtml(open.author,open.author_nick)+(mine?" (você)":""))} · ${collectionCount(open)} item(ns)${open.created_at?" · "+commDate(open.created_at):""}${open.category_filter_label?" · junta tudo de “"+esc(open.category_filter_label)+"”":""}</p>
     ${open.description?`<p>${esc(open.description)}</p>`:""}
     ${mine?`<div class="req-actions"><button type="button" data-edit-collection="${esc(open.id)}">Editar</button><button type="button" class="danger" data-delete-collection="${esc(open.id)}">Apagar coleção</button></div>`:""}
     <div style="margin-top:10px">${rows||`<p class="meta">Esta coleção ainda não tem itens.</p>`}</div>
@@ -2447,7 +2484,7 @@ function drawCollections(){
    return `<article class="card coll-card" data-open-collection="${esc(c.id)}" tabindex="0" role="button" aria-label="Abrir a coleção ${esc(c.title)}">
     <div class="card-body"><h3>${esc(c.title)}</h3>
     ${c.description?`<div class="desc">${esc(c.description)}</div>`:""}
-    <div class="meta">por ${nickLinkHtml(c.author,c.author_nick)}${mine?" (você)":""} · ${collectionCount(c)} item(ns)</div>
+    <div class="meta">${c.automatic?"automática · junta sozinha":("por "+nickLinkHtml(c.author,c.author_nick)+(mine?" (você)":""))} · ${collectionCount(c)} item(ns)${c.category_filter_label?" · "+esc(c.category_filter_label):""}</div>
     <div class="grow"></div>
     ${mine?`<div class="card-actions"><button type="button" data-edit-collection="${esc(c.id)}">Editar</button><button type="button" class="danger" data-delete-collection="${esc(c.id)}">Apagar</button></div>`:""}
     </div></article>`;

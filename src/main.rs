@@ -548,6 +548,12 @@ struct CatalogItem {
     cover_url: Option<String>,
     #[serde(default)]
     can_edit_meta: bool,
+    // Categoria catalogada por quem publicou (assinada junto da capa):
+    // id estável + rótulo em português pra tela filtrar e selar.
+    #[serde(default)]
+    category: String,
+    #[serde(default)]
+    category_label: String,
     #[serde(default)]
     meta_revision: u64,
     // Item conhecido pela sincronização com outro computador: aparece na
@@ -722,10 +728,40 @@ fn configured_rendezvous_servers() -> Vec<String> {
             }
         }
     }
+    default_rendezvous_servers()
+}
+
+/// Quadro de encontro padrao (bootstrap). A variavel de ambiente existe
+/// pra teste com quadro falso local; no uso normal vale a constante.
+fn default_rendezvous_servers() -> Vec<String> {
+    if let Ok(value) = std::env::var("DB_UNIVERSAL_BOOTSTRAP_SERVERS") {
+        let servers: Vec<String> = value
+            .split(',')
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .map(str::to_string)
+            .collect();
+        if !servers.is_empty() {
+            return servers;
+        }
+    }
     DEFAULT_RENDEZVOUS_SERVERS
         .iter()
         .map(|s| s.to_string())
         .collect()
+}
+
+/// Garante o quadro padrao na lista: conta antiga migrada pode trazer
+/// lista de servidores de versao anterior (sem o quadro atual) e o no
+/// nunca se anunciava onde os outros procuram. Presenca basica nao e
+/// virar servidor de encontro: super peer continua so com consentimento.
+fn ensure_default_bootstrap(mut servers: Vec<String>, defaults: &[String]) -> Vec<String> {
+    for server in defaults {
+        if !servers.contains(server) {
+            servers.push(server.clone());
+        }
+    }
+    servers
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
@@ -745,6 +781,14 @@ struct LocalStatus {
     last_sync_at: Option<u64>,
     // False = nunca gerou cópia da conta: tela mostra o aviso grande.
     account_backup_done: bool,
+    // Presença no quadro de encontro, em linguagem simples pra tela:
+    // "visivel" | "procurando" | "erro" | "pausado".
+    #[serde(default)]
+    presence_state: String,
+    #[serde(default)]
+    presence_error: String,
+    #[serde(default)]
+    presence_last_announce_at: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -789,6 +833,78 @@ fn verify_rating(record: &RatingRecord) -> Result<()> {
     Ok(())
 }
 
+/// Categorias da loja: id estável (o que viaja assinado) + rótulo em
+/// português simples + nome curto da coleção automática. Lista fechada:
+/// categoria fora dela é recusada na verificação, então ninguém inventa
+/// categoria nem bagunça o filtro dos outros.
+const ITEM_CATEGORIES: &[(&str, &str, &str)] = &[
+    ("snes", "Jogo de Super Nintendo", "Super Nintendo"),
+    ("mega-drive", "Jogo de Mega Drive", "Mega Drive"),
+    ("n64", "Jogo de Nintendo 64", "Nintendo 64"),
+    ("playstation", "Jogo de PlayStation", "PlayStation"),
+    ("ps2", "Jogo de PS2", "PS2"),
+    ("ps4", "Jogo de PS4", "PS4"),
+    ("pc-game", "Jogo de PC", "Jogos de PC"),
+    ("program", "Programa de computador", "Programas"),
+    ("movie", "Filme", "Filmes"),
+    ("series", "Série", "Séries"),
+    ("music", "Música", "Músicas"),
+    ("book", "Livro", "Livros"),
+    ("other", "Outro", "Outros"),
+];
+
+fn category_label(id: &str) -> Option<&'static str> {
+    ITEM_CATEGORIES
+        .iter()
+        .find(|(known, _, _)| *known == id)
+        .map(|(_, label, _)| *label)
+}
+
+fn category_short_name(id: &str) -> Option<&'static str> {
+    ITEM_CATEGORIES
+        .iter()
+        .find(|(known, _, _)| *known == id)
+        .map(|(_, _, short)| *short)
+}
+
+/// Sugestão de categoria pelo nome/extensão ao subir: a tela mostra e a
+/// pessoa confirma ou troca — nunca cataloga sozinho sem ela ver.
+fn suggest_category(name: &str) -> Option<&'static str> {
+    let lower = name.to_ascii_lowercase();
+    let ext = lower.rsplit('.').next().unwrap_or_default();
+    let by_ext = match ext {
+        "sfc" | "smc" => Some("snes"),
+        "gen" | "smd" => Some("mega-drive"),
+        "z64" | "n64" | "v64" => Some("n64"),
+        "pkg" => Some("ps4"),
+        "mp4" | "mkv" | "avi" | "mov" | "webm" => Some("movie"),
+        "mp3" | "flac" | "ogg" | "m4a" | "wav" => Some("music"),
+        "epub" | "mobi" | "pdf" => Some("book"),
+        "msi" | "deb" | "appimage" => Some("program"),
+        _ => None,
+    };
+    if by_ext.is_some() {
+        return by_ext;
+    }
+    for (needle, id) in [
+        ("super nintendo", "snes"),
+        ("snes", "snes"),
+        ("mega drive", "mega-drive"),
+        ("nintendo 64", "n64"),
+        ("playstation 4", "ps4"),
+        ("ps4", "ps4"),
+        ("playstation 2", "ps2"),
+        ("ps2", "ps2"),
+        ("playstation", "playstation"),
+        ("psx", "playstation"),
+    ] {
+        if lower.contains(needle) {
+            return Some(id);
+        }
+    }
+    None
+}
+
 /// Capa + descrição de um item da loja, assinadas por quem publicou.
 /// A capa em si é conteúdo endereçado por hash (pacote próprio na
 /// biblioteca, fora da vitrine): o registro só aponta o hash, e quem
@@ -800,6 +916,10 @@ struct ItemMeta {
     publisher: String,
     node_id: String,
     description: String,
+    // Categoria catalogada pelo publicador original, assinada junto.
+    // Ausente = sem categoria (e assinatura antiga continua conferindo).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    category: Option<String>,
     cover_hash: Option<String>,
     cover_media_type: Option<String>,
     cover_size: Option<u64>,
@@ -832,6 +952,11 @@ fn verify_item_meta(record: &ItemMeta) -> Result<()> {
     }
     decode_hash(&record.content_hash, "content_hash")?;
     let public_key = decode_hash(&record.publisher, "publisher")?;
+    if let Some(category) = &record.category {
+        if category_label(category).is_none() {
+            bail!("categoria fora da lista");
+        }
+    }
     if record.description.chars().count() > DESCRIPTION_MAX_CHARS
         || record
             .description
@@ -2068,6 +2193,10 @@ struct Collection {
     title: String,
     description: String,
     items: Vec<String>,
+    // Filtro de categoria: a coleção junta sozinha tudo dessa
+    // categoria que o nó conhece, além dos itens escolhidos à mão.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    category_filter: Option<String>,
     created_at: u64,
     updated_at: u64,
     revision: u64,
@@ -2299,6 +2428,11 @@ fn validate_collection(record: &Collection, now: u64) -> Result<()> {
         bail!("coleção com id fora do formato");
     }
     community_identity_ok(&record.author, &record.node_id)?;
+    if let Some(filter) = &record.category_filter {
+        if category_label(filter).is_none() {
+            bail!("coleção com categoria fora da lista");
+        }
+    }
     let mut seen = std::collections::HashSet::new();
     for item in &record.items {
         decode_hash(item, "items")?;
@@ -3223,6 +3357,12 @@ struct LocalControl {
     follows_path: PathBuf,
     follows: Mutex<FollowStore>,
     account_backup_done: AtomicBool,
+    // Presença anunciada no quadro de encontro (nunca silenciosa:
+    // sucesso e falha viram estado visível na tela).
+    presence_visible: AtomicBool,
+    presence_attempted: AtomicBool,
+    presence_last_ok: AtomicU64,
+    presence_error: Mutex<String>,
 }
 
 /// Meta de cópias na rede: item raro mira 3 computadores guardando;
@@ -3295,15 +3435,16 @@ impl LocalControl {
             .as_ref()
             .and_then(|settings| settings.account_backup_done)
             .unwrap_or(false);
-        let rendezvous_servers = saved_settings
+        let mut rendezvous_servers = saved_settings
             .and_then(|settings| settings.rendezvous_servers)
             .filter(|servers| !servers.is_empty())
-            .unwrap_or_else(|| {
-                DEFAULT_RENDEZVOUS_SERVERS
-                    .iter()
-                    .map(|server| server.to_string())
-                    .collect()
-            });
+            .unwrap_or_else(default_rendezvous_servers);
+        // Aberto pelo programa (leigo): presença no quadro padrão é
+        // garantida mesmo se os ajustes migrados trazem lista antiga.
+        if std::env::var_os("DB_UNIVERSAL_ENSURE_BOOTSTRAP").is_some() {
+            rendezvous_servers =
+                ensure_default_bootstrap(rendezvous_servers, &default_rendezvous_servers());
+        }
         let mut packages = vec![SharedPackage {
             directory: package.to_path_buf(),
             manifest,
@@ -3566,6 +3707,10 @@ impl LocalControl {
             follows_path,
             follows: Mutex::new(follows),
             account_backup_done: AtomicBool::new(account_backup_done),
+            presence_visible: AtomicBool::new(false),
+            presence_attempted: AtomicBool::new(false),
+            presence_last_ok: AtomicU64::new(0),
+            presence_error: Mutex::new(String::new()),
         })
     }
 
@@ -4347,6 +4492,24 @@ impl LocalControl {
                 value => Some(value),
             },
             account_backup_done: self.account_backup_done(),
+            presence_state: if self.paused.load(Ordering::Relaxed) {
+                "pausado".into()
+            } else if self.presence_visible.load(Ordering::Relaxed) {
+                "visivel".into()
+            } else if self.presence_attempted.load(Ordering::Relaxed) {
+                "erro".into()
+            } else {
+                "procurando".into()
+            },
+            presence_error: self
+                .presence_error
+                .lock()
+                .map(|error| error.clone())
+                .unwrap_or_default(),
+            presence_last_announce_at: match self.presence_last_ok.load(Ordering::Relaxed) {
+                0 => None,
+                value => Some(value),
+            },
         }
     }
 
@@ -5974,11 +6137,30 @@ impl LocalControl {
         cover: Option<Option<Vec<u8>>>,
         secret: &str,
     ) -> Result<ItemMeta> {
+        self.set_item_meta_with_category(content_hash, description, cover, None, secret)
+    }
+
+    /// Igual ao set_item_meta, com categoria: None mantém a atual,
+    /// Some(None) tira a categoria, Some(Some(id)) cataloga. Mesma
+    /// trava da capa: só o publicador original muda a categoria.
+    fn set_item_meta_with_category(
+        &self,
+        content_hash: &str,
+        description: &str,
+        cover: Option<Option<Vec<u8>>>,
+        category: Option<Option<String>>,
+        secret: &str,
+    ) -> Result<ItemMeta> {
         let package = self
             .package_for_hash(Some(content_hash))
             .context("arquivo não encontrado neste computador")?;
         if package.manifest.kind == "cover" {
             bail!("capa não tem capa");
+        }
+        if let Some(Some(id)) = &category {
+            if category_label(id).is_none() {
+                bail!("escolha uma categoria da lista");
+            }
         }
         let existing = self
             .metas
@@ -5987,7 +6169,7 @@ impl LocalControl {
             .and_then(|metas| metas.get(content_hash).cloned());
         let originals = self.original_publishers(content_hash);
         if !originals.is_empty() && !originals.contains(&self.public_key) {
-            bail!("só quem publicou este item originalmente pode trocar a capa e a descrição");
+            bail!("só quem publicou este item originalmente pode trocar a capa, a descrição e a categoria");
         }
         if let Some(existing) = &existing {
             // Capa antiga de quem não é o publicador original não trava o
@@ -5995,7 +6177,7 @@ impl LocalControl {
             let existing_is_original =
                 originals.is_empty() || originals.contains(&existing.publisher);
             if existing.publisher != self.public_key && existing_is_original {
-                bail!("só quem publicou este item pode trocar a capa e a descrição");
+                bail!("só quem publicou este item pode trocar a capa, a descrição e a categoria");
             }
         }
         let (cover_hash, cover_media_type, cover_size) = match cover {
@@ -6018,6 +6200,10 @@ impl LocalControl {
             publisher: self.public_key.clone(),
             node_id: self.node_id.clone(),
             description: sanitize_description(description)?,
+            category: match category {
+                None => existing.as_ref().and_then(|m| m.category.clone()),
+                Some(value) => value,
+            },
             cover_hash,
             cover_media_type,
             cover_size,
@@ -6049,7 +6235,7 @@ impl LocalControl {
         // trocar a capa que os outros veem é recusado aqui.
         let originals = self.original_publishers(&record.content_hash);
         if !originals.is_empty() && !originals.contains(&record.publisher) {
-            bail!("capa/descrição recusada: quem assinou não é o publicador original deste item");
+            bail!("capa/descrição/categoria recusada: quem assinou não é o publicador original deste item");
         }
         if let Some(existing) = self
             .metas
@@ -6201,6 +6387,12 @@ fn catalog_item(
             })
         }),
         can_edit_meta: meta.is_none_or(|m| m.publisher == my_public_key),
+        category: meta.and_then(|m| m.category.clone()).unwrap_or_default(),
+        category_label: meta
+            .and_then(|m| m.category.as_deref())
+            .and_then(category_label)
+            .unwrap_or_default()
+            .to_string(),
         meta_revision: meta.map(|m| m.revision).unwrap_or(0),
         remote: false,
         copies_on_network: 0,
@@ -6277,6 +6469,12 @@ fn remote_catalog_item(
                 .map(|_| format!("/api/v1/cover?content_hash={}", record.content_hash))
         }),
         can_edit_meta: meta.is_some_and(|m| m.publisher == my_public_key),
+        category: meta.and_then(|m| m.category.clone()).unwrap_or_default(),
+        category_label: meta
+            .and_then(|m| m.category.as_deref())
+            .and_then(category_label)
+            .unwrap_or_default()
+            .to_string(),
         meta_revision: meta.map(|m| m.revision).unwrap_or(0),
         remote: true,
         copies_on_network: 0,
@@ -6971,6 +7169,10 @@ const RENDEZVOUS_MAX_PEERS: usize = 10_000;
 const RENDEZVOUS_MAX_CANDIDATES: usize = 8;
 const RENDEZVOUS_MAX_CONTENTS: usize = 128;
 const RENDEZVOUS_MAX_TTL_SECS: u64 = 600;
+// Validade do anúncio com margem: as regras do quadro recusam validade
+// >= 600s contada no relógio do servidor; relógio do PC adiantado não
+// pode derrubar a presença.
+const RENDEZVOUS_TTL_SECS: u64 = 540;
 const RENDEZVOUS_RATE_PER_MIN: usize = 120;
 // Lista reserva padrão. PLACEHOLDERS claros: ainda NÃO existe servidor
 // público do DB Universal — estes nomes não resolvem de propósito. Quando
@@ -7647,7 +7849,8 @@ fn rendezvous_discover_super_peers(servers: &[String]) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
     for server in servers {
         if is_firebase_server(server) {
-            if let Ok(body) = ureq::get(&format!("{}/rendezvous.json", firebase_base(server)))
+            if let Ok(body) = firebase_agent(server)
+                .get(&format!("{}/rendezvous.json", firebase_base(server)))
                 .timeout(std::time::Duration::from_secs(15))
                 .call()
                 .and_then(|response| response.into_string().map_err(ureq::Error::from))
@@ -7708,7 +7911,8 @@ fn rendezvous_super_peer_announcements(servers: &[String]) -> Vec<RendezvousAnno
     let mut found: Vec<RendezvousAnnouncement> = Vec::new();
     for server in servers {
         if is_firebase_server(server) {
-            if let Ok(body) = ureq::get(&format!("{}/rendezvous.json", firebase_base(server)))
+            if let Ok(body) = firebase_agent(server)
+                .get(&format!("{}/rendezvous.json", firebase_base(server)))
                 .timeout(std::time::Duration::from_secs(15))
                 .call()
                 .and_then(|response| response.into_string().map_err(ureq::Error::from))
@@ -7790,6 +7994,21 @@ fn valid_rendezvous_server_address(address: &str) -> bool {
     parse_peer(address).is_ok()
 }
 
+fn firebase_agent(base: &str) -> ureq::Agent {
+    let mut builder = ureq::AgentBuilder::new();
+    if base.starts_with("https://") {
+        for name in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"] {
+            if let Ok(value) = std::env::var(name) {
+                if let Ok(proxy) = ureq::Proxy::new(value) {
+                    builder = builder.proxy(proxy);
+                    break;
+                }
+            }
+        }
+    }
+    builder.build()
+}
+
 fn firebase_base(address: &str) -> String {
     address.trim_end_matches('/').to_string()
 }
@@ -7800,7 +8019,8 @@ fn firebase_announce(base: &str, announcement: &RendezvousAnnouncement) -> Resul
         firebase_base(base),
         announcement.node_id
     );
-    let response = ureq::put(&url)
+    let response = firebase_agent(base)
+        .put(&url)
         .timeout(std::time::Duration::from_secs(10))
         .send_json(serde_json::to_value(announcement)?)
         .map_err(|error| anyhow::anyhow!("Firebase recusou o anúncio: {error}"))?;
@@ -7820,7 +8040,8 @@ fn firebase_query(
     own_node_id: &str,
 ) -> Result<Vec<KnownPeer>> {
     let url = format!("{}/rendezvous.json", firebase_base(base));
-    let response = ureq::get(&url)
+    let response = firebase_agent(base)
+        .get(&url)
         .timeout(std::time::Duration::from_secs(15))
         .call()
         .map_err(|error| anyhow::anyhow!("Firebase não respondeu: {error}"))?;
@@ -7887,7 +8108,8 @@ fn parse_firebase_board(
 
 fn firebase_ping(base: &str) -> Result<RendezvousResponse> {
     let url = format!("{}/rendezvous.json?shallow=true", firebase_base(base));
-    let response = ureq::get(&url)
+    let response = firebase_agent(base)
+        .get(&url)
         .timeout(std::time::Duration::from_secs(10))
         .call()
         .map_err(|error| anyhow::anyhow!("Firebase não respondeu: {error}"))?;
@@ -8046,7 +8268,7 @@ fn make_rendezvous_announcement_full(
             rendezvous_address,
             region,
             issued_at: now,
-            expires_at: now + RENDEZVOUS_MAX_TTL_SECS,
+            expires_at: now + RENDEZVOUS_TTL_SECS,
             nonce: String::new(),
             signature: String::new(),
         },
@@ -12311,8 +12533,17 @@ impl LocalControl {
         title: &str,
         description: &str,
         items: Vec<String>,
+        category_filter: Option<&str>,
         secret: &str,
     ) -> Result<Collection> {
+        let category_filter = category_filter
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        if let Some(filter) = category_filter {
+            if category_label(filter).is_none() {
+                bail!("escolha uma categoria da lista pra coleção");
+            }
+        }
         // Item repetido na tela vira um só; hash inválido é erro claro.
         let mut clean_items: Vec<String> = Vec::new();
         for item in items {
@@ -12335,6 +12566,7 @@ impl LocalControl {
                 title: title.trim().to_string(),
                 description: description.trim().to_string(),
                 items: clean_items,
+                category_filter: category_filter.map(str::to_string),
                 created_at: now,
                 updated_at: now,
                 revision: 1,
@@ -12358,6 +12590,7 @@ impl LocalControl {
                     title: title.trim().to_string(),
                     description: description.trim().to_string(),
                     items: clean_items,
+                    category_filter: category_filter.map(str::to_string),
                     updated_at: now.max(existing.updated_at),
                     revision: existing.revision + 1,
                     ..existing
@@ -12736,6 +12969,50 @@ impl LocalControl {
         })
     }
 
+    /// Itens conhecidos por categoria (metadados assinados do
+    /// publicador): base das coleções automáticas e do filtro de
+    /// categoria das coleções manuais. Despublicado não entra.
+    fn category_items(&self) -> std::collections::HashMap<String, Vec<String>> {
+        let hidden = self.tombstoned_hashes();
+        let metas = self
+            .metas
+            .lock()
+            .map(|metas| metas.clone())
+            .unwrap_or_default();
+        let mut known: std::collections::HashSet<String> = std::collections::HashSet::new();
+        if let Ok(packages) = self.packages.lock() {
+            for package in packages.iter() {
+                if package.manifest.kind != "cover" {
+                    known.insert(package.manifest.content_hash.clone());
+                }
+            }
+        }
+        if let Ok(records) = self.catalog_records.lock() {
+            for item in records.iter() {
+                known.insert(item.record.content_hash.clone());
+            }
+        }
+        let mut by_category: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
+        for (content_hash, meta) in metas.iter() {
+            if hidden.contains(content_hash) || !known.contains(content_hash) {
+                continue;
+            }
+            if let Some(category) = &meta.category {
+                if category_label(category).is_some() {
+                    by_category
+                        .entry(category.clone())
+                        .or_default()
+                        .push(content_hash.clone());
+                }
+            }
+        }
+        for hashes in by_category.values_mut() {
+            hashes.sort();
+        }
+        by_category
+    }
+
     fn community_view(&self) -> serde_json::Value {
         let store = self
             .community
@@ -12778,15 +13055,57 @@ impl LocalControl {
             .cloned()
             .collect();
         collections.sort_by(|a, b| (b.updated_at, &b.id).cmp(&(a.updated_at, &a.id)));
-        let collections: Vec<serde_json::Value> = collections
+        let by_category = self.category_items();
+        let mut collections: Vec<serde_json::Value> = collections
             .iter()
             .map(|record| {
+                // Coleção com filtro junta sozinha tudo da categoria,
+                // além dos itens escolhidos à mão (sem repetir).
+                let mut effective = record.items.clone();
+                if let Some(filter) = &record.category_filter {
+                    if let Some(hashes) = by_category.get(filter) {
+                        for hash in hashes {
+                            if !effective.contains(hash) {
+                                effective.push(hash.clone());
+                            }
+                        }
+                    }
+                }
                 let mut value = serde_json::to_value(record).unwrap_or(serde_json::Value::Null);
                 value["author_nick"] = serde_json::json!(self.community_nick(&record.author));
-                value["item_count"] = serde_json::json!(record.items.len());
+                value["items"] = serde_json::json!(effective);
+                value["item_count"] = serde_json::json!(effective.len());
+                value["automatic"] = serde_json::json!(false);
+                if let Some(filter) = &record.category_filter {
+                    value["category_filter_label"] =
+                        serde_json::json!(category_label(filter).unwrap_or_default());
+                }
                 value
             })
             .collect();
+        // Coleções automáticas do sistema: uma por categoria com item
+        // conhecido ("Super Nintendo" junta tudo que é SNES sozinha).
+        for (id, label, short) in ITEM_CATEGORIES {
+            if let Some(hashes) = by_category.get(*id) {
+                if hashes.is_empty() {
+                    continue;
+                }
+                collections.push(serde_json::json!({
+                    "id": format!("auto:{id}"),
+                    "title": short,
+                    "description": format!("Tudo que a rede catalogou como {label}, junto sozinho."),
+                    "author": "",
+                    "author_nick": "DB Universal",
+                    "items": hashes,
+                    "item_count": hashes.len(),
+                    "automatic": true,
+                    "category_filter": id,
+                    "category_filter_label": label,
+                    "created_at": 0,
+                    "updated_at": 0,
+                }));
+            }
+        }
         let follows = self.follows_view();
         serde_json::json!({
             "ok": true,
@@ -17485,6 +17804,9 @@ fn serve_connection(
                     cover_base64: Option<String>,
                     #[serde(default)]
                     remove_cover: bool,
+                    // Categoria: ausente mantém, "" tira, id cataloga.
+                    #[serde(default)]
+                    category: Option<String>,
                 }
                 match serde_json::from_slice::<ItemMetaRequest>(&body) {
                     Ok(request) => {
@@ -17495,17 +17817,26 @@ fn serve_connection(
                         } else {
                             Ok(None)
                         };
+                        let category = request.category.as_ref().map(|value| {
+                            let value = value.trim();
+                            if value.is_empty() {
+                                None
+                            } else {
+                                Some(value.to_string())
+                            }
+                        });
                         match cover.and_then(|cover| {
-                            control.set_item_meta(
+                            control.set_item_meta_with_category(
                                 &request.content_hash,
                                 &request.description,
                                 cover,
+                                category,
                                 secret,
                             )
                         }) {
                             Ok(record) => local_json(
                                 &mut stream,
-                                serde_json::json!({"ok": true, "revision": record.revision, "cover_hash": record.cover_hash, "description": record.description}),
+                                serde_json::json!({"ok": true, "revision": record.revision, "cover_hash": record.cover_hash, "description": record.description, "category": record.category}),
                                 origin,
                             ),
                             Err(error) => local_error(
@@ -18317,6 +18648,8 @@ fn serve_connection(
                     description: String,
                     #[serde(default)]
                     items: Vec<String>,
+                    #[serde(default)]
+                    category_filter: Option<String>,
                 }
                 match serde_json::from_slice::<CollectionSave>(&body) {
                     Ok(request) => match control.save_collection(
@@ -18324,6 +18657,7 @@ fn serve_connection(
                         &request.title,
                         &request.description,
                         request.items,
+                        request.category_filter.as_deref(),
                         secret,
                     ) {
                         Ok(record) => local_json(
@@ -19117,6 +19451,7 @@ fn serve_with_listener(
         let bind = bind.to_string();
         thread::spawn(move || {
             let mut credited_served = 0_u64;
+            let mut next_sleep_secs = 60_u64;
             loop {
                 if control.paused.load(Ordering::Relaxed) {
                     // Pausa do "Meu PC" vale também pro papel de servidor.
@@ -19154,18 +19489,61 @@ fn serve_with_listener(
                         .iter()
                         .map(|item| item.content_hash.clone())
                         .collect();
-                    if let Ok(announcement) = make_rendezvous_announcement_full(
+                    // Presença básica: anuncia sozinho ao abrir e renova
+                    // enquanto aberto. Não é virar servidor de encontro
+                    // (super peer segue só com consentimento). Sucesso e
+                    // falha viram estado na tela — nunca silencioso.
+                    match make_rendezvous_announcement_full(
                         &identity,
                         candidates,
                         contents,
                         rendezvous_address,
                         control.rendezvous_region.clone(),
                     ) {
-                        let _ = rendezvous_announce_all_from(
-                            &control.rendezvous_servers_list(),
-                            &announcement,
-                            Some(port),
-                        );
+                        Ok(announcement) => {
+                            let results = rendezvous_announce_all_from(
+                                &control.rendezvous_servers_list(),
+                                &announcement,
+                                Some(port),
+                            );
+                            control.presence_attempted.store(true, Ordering::Relaxed);
+                            if results.iter().any(|(_, result)| result.is_ok()) {
+                                control.presence_visible.store(true, Ordering::Relaxed);
+                                control
+                                    .presence_last_ok
+                                    .store(now_secs(), Ordering::Relaxed);
+                                if let Ok(mut error) = control.presence_error.lock() {
+                                    error.clear();
+                                }
+                                next_sleep_secs = 60;
+                            } else {
+                                control.presence_visible.store(false, Ordering::Relaxed);
+                                let detail = results
+                                    .iter()
+                                    .filter_map(|(server, result)| {
+                                        result
+                                            .as_ref()
+                                            .err()
+                                            .map(|error| format!("{server}: {error:#}"))
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join("; ");
+                                eprintln!("WARN announce_failed {detail}");
+                                if let Ok(mut error) = control.presence_error.lock() {
+                                    *error = "Não consegui anunciar seu computador na rede. Confira a internet; vou tentar de novo sozinho.".into();
+                                }
+                                next_sleep_secs = 20;
+                            }
+                        }
+                        Err(error) => {
+                            control.presence_attempted.store(true, Ordering::Relaxed);
+                            control.presence_visible.store(false, Ordering::Relaxed);
+                            eprintln!("WARN announce_build_failed {error:#}");
+                            if let Ok(mut slot) = control.presence_error.lock() {
+                                *slot = "Não consegui preparar o anúncio na rede. Vou tentar de novo sozinho.".into();
+                            }
+                            next_sleep_secs = 20;
+                        }
                     }
                     // PC apresenta PC: super peers descobertos entram na
                     // lista (bootstrap continua como reserva inicial).
@@ -19210,7 +19588,7 @@ fn serve_with_listener(
                         }
                     }
                 }
-                thread::sleep(std::time::Duration::from_secs(60));
+                thread::sleep(std::time::Duration::from_secs(next_sleep_secs));
             }
         });
     }
@@ -21056,10 +21434,20 @@ enum LoginAction {
     Cancel,
 }
 
+/// Tipo do aviso na tela de entrada: sucesso NUNCA em vermelho
+/// (Rafael, foto v0.5.1: "conta antiga trazida" parecia erro).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoginMessageKind {
+    Success,
+    Info,
+    Error,
+}
+
 struct LoginScreen {
     mode: LoginMode,
     found: Vec<FoundAccount>,
     message: Option<String>,
+    message_kind: LoginMessageKind,
 }
 
 /// Mostra a tela de entrada: janela gráfica no Windows, console nos
@@ -21154,6 +21542,7 @@ fn show_login_console(screen: &LoginScreen) -> Result<LoginAction> {
                     mode: LoginMode::Create,
                     found: Vec::new(),
                     message: Some(message),
+                    message_kind: LoginMessageKind::Error,
                 };
                 return show_login_console(&retry);
             }
@@ -21163,9 +21552,12 @@ fn show_login_console(screen: &LoginScreen) -> Result<LoginAction> {
 }
 
 /// Janela gráfica própria do Windows (sem CMD, sem dependência nova):
-/// Win32 direto, exe continua único e grátis. Login com logo, campo
-/// de senha com olhinho e botões em português simples; depois da
-/// entrada, ícone na bandeja (abrir a loja / sair) enquanto serve.
+/// Win32 direto, exe continua único e grátis. Visual na MESMA
+/// identidade da loja (ui/index.html): fundo grafite, painel, acento
+/// verde-azulado, Segoe UI — pedido do Rafael na v0.5.1 ("deve ter a
+/// mesma qualidade do dash"; a janela cinza genérica com sucesso em
+/// vermelho ficou feia). Depois da entrada, ícone na bandeja
+/// (abrir a loja / sair) enquanto serve.
 #[cfg(windows)]
 mod gui {
     use super::*;
@@ -21181,20 +21573,23 @@ mod gui {
     const WS_CHILD: u32 = 0x4000_0000;
     const WS_VISIBLE: u32 = 0x1000_0000;
     const WS_TABSTOP: u32 = 0x0001_0000;
-    const WS_BORDER: u32 = 0x0080_0000;
     const WS_CAPTION: u32 = 0x00C0_0000;
     const WS_SYSMENU: u32 = 0x0008_0000;
     const WS_MINIMIZEBOX: u32 = 0x0002_0000;
     const WS_VSCROLL: u32 = 0x0020_0000;
+    const WS_CLIPCHILDREN: u32 = 0x0200_0000;
     const SS_CENTER: u32 = 0x0001;
     const SS_ICON: u32 = 0x0003;
-    const SS_REALSIZEIMAGE: u32 = 0x0800;
+    const SS_CENTERIMAGE: u32 = 0x0200;
     const ES_PASSWORD: u32 = 0x0020;
     const ES_AUTOHSCROLL: u32 = 0x0080;
-    const BS_DEFPUSHBUTTON: u32 = 0x0001;
+    const BS_OWNERDRAW: u32 = 0x000B;
     const LBS_NOTIFY: u32 = 0x0001;
+    const LBS_OWNERDRAWFIXED: u32 = 0x0010;
+    const LBS_HASSTRINGS: u32 = 0x0040;
     const LBS_NOINTEGRALHEIGHT: u32 = 0x0100;
     const WM_DESTROY: u32 = 0x0002;
+    const WM_PAINT: u32 = 0x000F;
     const WM_CLOSE: u32 = 0x0010;
     const WM_KEYDOWN: u32 = 0x0100;
     const WM_COMMAND: u32 = 0x0111;
@@ -21204,15 +21599,22 @@ mod gui {
     const WM_ERASEBKGND: u32 = 0x0014;
     const WM_SETICON: u32 = 0x0080;
     const WM_SETFONT: u32 = 0x0030;
+    const WM_MOUSEMOVE: u32 = 0x0200;
+    const WM_MOUSELEAVE: u32 = 0x02A3;
+    const WM_DRAWITEM: u32 = 0x002B;
+    const WM_MEASUREITEM: u32 = 0x002C;
     const WM_APP: u32 = 0x8000;
     const WM_RBUTTONUP: u32 = 0x0205;
     const WM_LBUTTONDBLCLK: u32 = 0x0203;
     const STM_SETICON: u32 = 0x0170;
     const EM_SETPASSWORDCHAR: u32 = 0x00CC;
+    const EM_SETMARGINS: u32 = 0x00D3;
     const LB_ADDSTRING: u32 = 0x0180;
     const LB_SETCURSEL: u32 = 0x0186;
     const LB_GETCURSEL: u32 = 0x0188;
     const LBN_DBLCLK: u32 = 2;
+    const EN_SETFOCUS: u32 = 0x0100;
+    const EN_KILLFOCUS: u32 = 0x0200;
     const VK_RETURN: usize = 0x0D;
     const SW_SHOW: i32 = 5;
     const SW_SHOWNORMAL: i32 = 1;
@@ -21225,6 +21627,36 @@ mod gui {
     const TRAY_CALLBACK: u32 = WM_APP + 7;
     const ID_TRAY_OPEN: usize = 201;
     const ID_TRAY_EXIT: usize = 202;
+    const GWLP_WNDPROC: i32 = -4;
+    const ODS_SELECTED: u32 = 0x0001;
+    const ODS_FOCUS: u32 = 0x0010;
+    const DT_CENTER: u32 = 0x0001;
+    const DT_VCENTER: u32 = 0x0004;
+    const DT_SINGLELINE: u32 = 0x0020;
+    const DT_END_ELLIPSIS: u32 = 0x8000;
+    const DT_LEFT: u32 = 0x0000;
+
+    // Paleta da loja (ui/index.html :root), em BGR pro GDI.
+    const COLOR_BG: u32 = 0x0018_1310; // --bg #101318
+    const COLOR_BG2: u32 = 0x0021_1A15; // --bg2 #151a21
+    const COLOR_PANEL: u32 = 0x0029_201A; // --panel #1a2029
+    const COLOR_PANEL2: u32 = 0x0036_2921; // --panel2 #212936
+    const COLOR_PANEL3: u32 = 0x003F_3128; // --panel3 #28313f
+    const COLOR_LINE: u32 = 0x0042_342B; // --line #2b3442
+    const COLOR_LINE2: u32 = 0x005A_4439; // --line2 #39445a
+    const COLOR_TEXT: u32 = 0x00F1_ECE8; // --text #e8ecf1
+    const COLOR_MUTED: u32 = 0x00B5_A498; // --muted #98a4b5
+    const COLOR_FAINT: u32 = 0x0089_776B; // --faint #6b7789
+    const COLOR_ACCENT: u32 = 0x007E_9E2F; // --accent #2f9e7e
+    const COLOR_ACCENT_HI: u32 = 0x0091_B837; // --accent-hi #37b891
+    const COLOR_ACCENT_DOWN: u32 = 0x006A_8727; // #27876a
+    const COLOR_INPUT: u32 = 0x0015_100D; // input #0d1015
+    const COLOR_SUCCESS: u32 = 0x009A_D77F; // #7fd79a
+    const COLOR_SUCCESS_BG: u32 = 0x001F_3017; // #17301f
+    const COLOR_ERROR: u32 = 0x00BD_B7F0; // #f0b7bd
+    const COLOR_ERROR_BG: u32 = 0x0028_233A; // #3a2328
+    const COLOR_BAD: u32 = 0x006A_6AD9; // --bad #d96a6a
+    const COLOR_WHITE: u32 = 0x00FF_FFFF;
 
     #[repr(C)]
     struct WndClassW {
@@ -21240,6 +21672,7 @@ mod gui {
         lpsz_class_name: *const u16,
     }
 
+    #[derive(Clone, Copy)]
     #[repr(C)]
     struct Point {
         x: i32,
@@ -21257,12 +21690,71 @@ mod gui {
         l_private: u32,
     }
 
+    #[derive(Clone, Copy, Default)]
     #[repr(C)]
     struct Rect {
         left: i32,
         top: i32,
         right: i32,
         bottom: i32,
+    }
+
+    impl Rect {
+        fn new(x: i32, y: i32, width: i32, height: i32) -> Self {
+            Rect {
+                left: x,
+                top: y,
+                right: x + width,
+                bottom: y + height,
+            }
+        }
+        fn width(&self) -> i32 {
+            self.right - self.left
+        }
+        fn height(&self) -> i32 {
+            self.bottom - self.top
+        }
+    }
+
+    #[repr(C)]
+    struct PaintStruct {
+        hdc: *mut c_void,
+        erase: i32,
+        paint: Rect,
+        restore: i32,
+        inc_update: i32,
+        reserved: [u8; 32],
+    }
+
+    #[repr(C)]
+    struct DrawItemStruct {
+        ctl_type: u32,
+        ctl_id: u32,
+        item_id: u32,
+        item_action: u32,
+        item_state: u32,
+        hwnd_item: Hwnd,
+        hdc: *mut c_void,
+        rc_item: Rect,
+        item_data: usize,
+    }
+
+    #[repr(C)]
+    struct MeasureItemStruct {
+        ctl_type: u32,
+        ctl_id: u32,
+        item_id: u32,
+        item_width: u32,
+        item_height: u32,
+        item_data: usize,
+    }
+
+    #[repr(C)]
+    struct TrackMouseEvent {
+        cb_size: u32,
+        flags: u32,
+        hwnd_track: Hwnd,
+        hover_time: u32,
     }
 
     #[repr(C)]
@@ -21327,6 +21819,14 @@ mod gui {
         fn SetFocus(hwnd: Hwnd) -> Hwnd;
         fn GetFocus() -> Hwnd;
         fn LoadIconW(instance: Hinstance, name: *const u16) -> *mut c_void;
+        fn LoadImageW(
+            instance: Hinstance,
+            name: *const u16,
+            kind: u32,
+            width: i32,
+            height: i32,
+            flags: u32,
+        ) -> *mut c_void;
         fn LoadCursorW(instance: Hinstance, name: *const u16) -> *mut c_void;
         fn MessageBoxW(hwnd: Hwnd, text: *const u16, caption: *const u16, kind: u32) -> i32;
         fn GetSystemMetrics(index: i32) -> i32;
@@ -21344,15 +21844,52 @@ mod gui {
         ) -> i32;
         fn DestroyMenu(menu: *mut c_void) -> i32;
         fn GetCursorPos(point: *mut Point) -> i32;
+        fn ScreenToClient(hwnd: Hwnd, point: *mut Point) -> i32;
         fn SetForegroundWindow(hwnd: Hwnd) -> i32;
         fn FillRect(hdc: *mut c_void, rect: *const Rect, brush: *mut c_void) -> i32;
         fn GetClientRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
         fn SetProcessDPIAware() -> i32;
+        fn BeginPaint(hwnd: Hwnd, paint: *mut PaintStruct) -> *mut c_void;
+        fn EndPaint(hwnd: Hwnd, paint: *const PaintStruct) -> i32;
+        fn DrawTextW(
+            hdc: *mut c_void,
+            text: *const u16,
+            count: i32,
+            rect: *mut Rect,
+            format: u32,
+        ) -> i32;
+        fn AdjustWindowRectEx(rect: *mut Rect, style: u32, menu: i32, ex_style: u32) -> i32;
+        fn SetWindowPos(
+            hwnd: Hwnd,
+            after: Hwnd,
+            x: i32,
+            y: i32,
+            width: i32,
+            height: i32,
+            flags: u32,
+        ) -> i32;
+        fn SetWindowLongPtrW(hwnd: Hwnd, index: i32, value: isize) -> isize;
+        fn CallWindowProcW(proc: WndProc, hwnd: Hwnd, msg: u32, w: Wparam, l: Lparam) -> Lresult;
+        fn TrackMouseEvent(event: *mut TrackMouseEvent) -> i32;
+        fn GetDC(hwnd: Hwnd) -> *mut c_void;
+        fn ReleaseDC(hwnd: Hwnd, hdc: *mut c_void) -> i32;
     }
 
     #[link(name = "gdi32")]
     extern "system" {
         fn CreateSolidBrush(color: u32) -> *mut c_void;
+        fn CreatePen(style: i32, width: i32, color: u32) -> *mut c_void;
+        fn SelectObject(hdc: *mut c_void, object: *mut c_void) -> *mut c_void;
+        fn DeleteObject(object: *mut c_void) -> i32;
+        fn RoundRect(
+            hdc: *mut c_void,
+            left: i32,
+            top: i32,
+            right: i32,
+            bottom: i32,
+            width: i32,
+            height: i32,
+        ) -> i32;
         fn CreateFontW(
             height: i32,
             width: i32,
@@ -21372,6 +21909,7 @@ mod gui {
         fn SetTextColor(hdc: *mut c_void, color: u32) -> u32;
         fn SetBkColor(hdc: *mut c_void, color: u32) -> u32;
         fn SetBkMode(hdc: *mut c_void, mode: i32) -> i32;
+        fn GetDeviceCaps(hdc: *mut c_void, index: i32) -> i32;
     }
 
     #[link(name = "kernel32")]
@@ -21396,6 +21934,16 @@ mod gui {
         fn Shell_NotifyIconW(message: u32, data: *mut NotifyIconDataW) -> i32;
     }
 
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: Hwnd,
+            attribute: u32,
+            value: *const c_void,
+            size: u32,
+        ) -> i32;
+    }
+
     #[link(name = "ole32")]
     extern "system" {
         fn CoInitializeEx(reserved: *mut c_void, coinit: u32) -> i32;
@@ -21406,11 +21954,6 @@ mod gui {
         text.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    const COLOR_BG: u32 = 0x0024_1C18; // grafite azulado (BGR)
-    const COLOR_PANEL: u32 = 0x0032_2A24;
-    const COLOR_TEXT: u32 = 0x00F2_F0EC;
-    const COLOR_ERROR: u32 = 0x0078_78FF;
-
     struct GuiState {
         mode: LoginMode,
         result: Option<LoginAction>,
@@ -21418,15 +21961,37 @@ mod gui {
         edit_password: isize,
         edit_confirm: isize,
         list: isize,
-        error_label: isize,
+        list_items: Vec<String>,
+        message_label: isize,
+        message_kind: LoginMessageKind,
         eye_button: isize,
         show_password: bool,
+        // (hwnd, cor do texto, pincel de fundo) dos textos fixos.
+        statics: Vec<(isize, u32, isize)>,
         bg_brush: isize,
+        header_brush: isize,
         panel_brush: isize,
+        input_brush: isize,
+        success_brush: isize,
+        error_brush: isize,
+        info_brush: isize,
+        font_button: isize,
+        font_primary: isize,
+        font_list: isize,
+        scale: f32,
+        header_height: i32,
+        card: Rect,
+        banner: Rect,
+        field_password: Rect,
+        field_confirm: Rect,
+        list_rect: Rect,
+        item_height: i32,
     }
 
     static GUI: Mutex<Option<GuiState>> = Mutex::new(None);
     static TRAY_URL: Mutex<Option<String>> = Mutex::new(None);
+    static OLD_BUTTON_PROC: Mutex<isize> = Mutex::new(0);
+    static HOVER_BUTTON: Mutex<isize> = Mutex::new(0);
 
     pub fn attach_parent_console() {
         unsafe {
@@ -21473,21 +22038,33 @@ mod gui {
         }
     }
 
-    fn make_font(size: i32, bold: bool) -> *mut c_void {
+    /// Logo autoral grande pro cabeçalho, no tamanho pedido.
+    fn app_logo(size: i32) -> *mut c_void {
+        unsafe {
+            let instance = GetModuleHandleW(std::ptr::null());
+            let icon = LoadImageW(instance, 1usize as *const u16, 1, size, size, 0);
+            if !icon.is_null() {
+                return icon;
+            }
+            app_icon()
+        }
+    }
+
+    fn make_font(size: i32, weight: i32) -> *mut c_void {
         unsafe {
             CreateFontW(
                 -size,
                 0,
                 0,
                 0,
-                if bold { 700 } else { 400 },
+                weight,
                 0,
                 0,
                 0,
                 1,
                 0,
                 0,
-                5,
+                5, // CLEARTYPE_QUALITY
                 0,
                 wide("Segoe UI").as_ptr(),
             )
@@ -21529,6 +22106,65 @@ mod gui {
         }
     }
 
+    /// Registra a cor/fundo de um texto fixo pro WM_CTLCOLORSTATIC.
+    fn register_static(hwnd: Hwnd, color: u32, brush: isize) {
+        if hwnd.is_null() {
+            return;
+        }
+        let mut guard = GUI.lock().unwrap();
+        if let Some(state) = guard.as_mut() {
+            state.statics.push((hwnd as isize, color, brush));
+        }
+    }
+
+    /// Botão desenhado por nós: repinta ao passar o mouse (hover).
+    extern "system" fn button_wnd_proc(
+        hwnd: Hwnd,
+        msg: u32,
+        w_param: Wparam,
+        l_param: Lparam,
+    ) -> Lresult {
+        unsafe {
+            if msg == WM_MOUSEMOVE {
+                let mut event = TrackMouseEvent {
+                    cb_size: std::mem::size_of::<TrackMouseEvent>() as u32,
+                    flags: 0x0000_0002, // TME_LEAVE
+                    hwnd_track: hwnd,
+                    hover_time: 0,
+                };
+                TrackMouseEvent(&mut event);
+                let mut hover = HOVER_BUTTON.lock().unwrap();
+                if *hover != hwnd as isize {
+                    *hover = hwnd as isize;
+                    drop(hover);
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+            } else if msg == WM_MOUSELEAVE {
+                *HOVER_BUTTON.lock().unwrap() = 0;
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+            }
+            let old = *OLD_BUTTON_PROC.lock().unwrap();
+            if old == 0 {
+                return DefWindowProcW(hwnd, msg, w_param, l_param);
+            }
+            let proc: WndProc = std::mem::transmute(old);
+            CallWindowProcW(proc, hwnd, msg, w_param, l_param)
+        }
+    }
+
+    fn subclass_button(hwnd: Hwnd) {
+        if hwnd.is_null() {
+            return;
+        }
+        unsafe {
+            let old = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, button_wnd_proc as isize);
+            let mut guard = OLD_BUTTON_PROC.lock().unwrap();
+            if *guard == 0 {
+                *guard = old;
+            }
+        }
+    }
+
     fn edit_text(hwnd: isize) -> String {
         if hwnd == 0 {
             return String::new();
@@ -21544,14 +22180,23 @@ mod gui {
     }
 
     fn set_error(message: &str) {
-        let label = {
-            let guard = GUI.lock().unwrap();
-            guard.as_ref().map(|state| state.error_label).unwrap_or(0)
+        let (label, parent, banner) = {
+            let mut guard = GUI.lock().unwrap();
+            match guard.as_mut() {
+                Some(state) => {
+                    state.message_kind = LoginMessageKind::Error;
+                    (state.message_label, state.hwnd, state.banner)
+                }
+                None => (0, 0, Rect::default()),
+            }
         };
         if label != 0 {
             unsafe {
                 SetWindowTextW(label as Hwnd, wide(message).as_ptr());
                 InvalidateRect(label as Hwnd, std::ptr::null(), 1);
+                if parent != 0 {
+                    InvalidateRect(parent as Hwnd, &banner, 0);
+                }
             }
         }
     }
@@ -21650,6 +22295,309 @@ mod gui {
         }
     }
 
+    /// Retângulo arredondado preenchido com borda (botões, campos,
+    /// cartão, banner) — o raio da loja é 6–8px.
+    unsafe fn rounded(hdc: *mut c_void, rect: Rect, radius: i32, fill: u32, border: Option<u32>) {
+        let brush = CreateSolidBrush(fill);
+        let pen = match border {
+            Some(color) => CreatePen(0, 1, color),
+            None => CreatePen(5, 1, fill), // PS_NULL
+        };
+        let old_brush = SelectObject(hdc, brush);
+        let old_pen = SelectObject(hdc, pen);
+        RoundRect(
+            hdc,
+            rect.left,
+            rect.top,
+            rect.right,
+            rect.bottom,
+            radius * 2,
+            radius * 2,
+        );
+        SelectObject(hdc, old_brush);
+        SelectObject(hdc, old_pen);
+        DeleteObject(brush);
+        DeleteObject(pen);
+    }
+
+    unsafe fn fill(hdc: *mut c_void, rect: Rect, color: u32) {
+        let brush = CreateSolidBrush(color);
+        FillRect(hdc, &rect, brush);
+        DeleteObject(brush);
+    }
+
+    fn mouse_over(hwnd: Hwnd, rect: Rect) -> bool {
+        unsafe {
+            let mut point = Point { x: 0, y: 0 };
+            if GetCursorPos(&mut point) == 0 {
+                return false;
+            }
+            ScreenToClient(hwnd, &mut point);
+            point.x >= 0 && point.y >= 0 && point.x < rect.width() && point.y < rect.height()
+        }
+    }
+
+    /// Desenha botão no padrão da loja: primário no acento,
+    /// secundário em painel, olhinho discreto dentro do campo.
+    unsafe fn draw_button(item: &DrawItemStruct) {
+        let (font_button, font_primary, scale) = {
+            let guard = GUI.lock().unwrap();
+            match guard.as_ref() {
+                Some(s) => (s.font_button, s.font_primary, s.scale),
+                None => (0, 0, 1.0),
+            }
+        };
+        let s = |v: i32| (v as f32 * scale).round() as i32;
+        let rect = item.rc_item;
+        let pressed = item.item_state & ODS_SELECTED != 0;
+        let focused = item.item_state & ODS_FOCUS != 0;
+        let hover = mouse_over(item.hwnd_item, rect);
+        let (fill_color, border, text_color, font) = match item.ctl_id as usize {
+            ID_PRIMARY => {
+                let color = if pressed {
+                    COLOR_ACCENT_DOWN
+                } else if hover {
+                    COLOR_ACCENT_HI
+                } else {
+                    COLOR_ACCENT
+                };
+                (color, None, COLOR_WHITE, font_primary)
+            }
+            ID_EYE => {
+                let color = if hover || pressed {
+                    COLOR_PANEL2
+                } else {
+                    COLOR_INPUT
+                };
+                let text = if hover { COLOR_TEXT } else { COLOR_MUTED };
+                (color, None, text, font_button)
+            }
+            _ => {
+                let color = if pressed {
+                    COLOR_PANEL
+                } else if hover {
+                    COLOR_PANEL3
+                } else {
+                    COLOR_PANEL2
+                };
+                let line = if hover { COLOR_LINE2 } else { COLOR_LINE };
+                (color, Some(line), COLOR_TEXT, font_button)
+            }
+        };
+        // Fundo atrás do botão (cartão ou campo) antes do arredondado.
+        let behind = if item.ctl_id as usize == ID_EYE {
+            COLOR_INPUT
+        } else {
+            COLOR_PANEL
+        };
+        fill(item.hdc, rect, behind);
+        rounded(item.hdc, rect, s(7), fill_color, border);
+        if focused {
+            let inset = Rect::new(
+                rect.left + s(3),
+                rect.top + s(3),
+                rect.width() - s(6),
+                rect.height() - s(6),
+            );
+            let ring = if item.ctl_id as usize == ID_PRIMARY {
+                0x00D8_E6BF // #bfe6d8
+            } else {
+                COLOR_ACCENT_HI
+            };
+            let pen = CreatePen(0, 1, ring);
+            let brush = CreateSolidBrush(fill_color);
+            let old_pen = SelectObject(item.hdc, pen);
+            let old_brush = SelectObject(item.hdc, brush);
+            // Só a borda: pincel da mesma cor do fundo do botão.
+            RoundRect(
+                item.hdc,
+                inset.left,
+                inset.top,
+                inset.right,
+                inset.bottom,
+                s(10),
+                s(10),
+            );
+            SelectObject(item.hdc, old_pen);
+            SelectObject(item.hdc, old_brush);
+            DeleteObject(pen);
+            DeleteObject(brush);
+        }
+        let mut buffer = vec![0u16; 256];
+        let length = GetWindowTextW(item.hwnd_item, buffer.as_mut_ptr(), buffer.len() as i32);
+        if length > 0 {
+            SetBkMode(item.hdc, 1); // TRANSPARENT
+            SetTextColor(item.hdc, text_color);
+            if font != 0 {
+                SelectObject(item.hdc, font as *mut c_void);
+            }
+            let mut text_rect = rect;
+            if pressed {
+                text_rect.top += 1;
+                text_rect.bottom += 1;
+            }
+            DrawTextW(
+                item.hdc,
+                buffer.as_ptr(),
+                length,
+                &mut text_rect,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+        }
+    }
+
+    /// Item da lista de contas antigas: selecionado com tint do
+    /// acento e barrinha, igual item ativo da barra lateral da loja.
+    unsafe fn draw_list_item(item: &DrawItemStruct) {
+        let (text, font, scale) = {
+            let guard = GUI.lock().unwrap();
+            match guard.as_ref() {
+                Some(s) => (
+                    s.list_items
+                        .get(item.item_id as usize)
+                        .cloned()
+                        .unwrap_or_default(),
+                    s.font_list,
+                    s.scale,
+                ),
+                None => (String::new(), 0, 1.0),
+            }
+        };
+        let s = |v: i32| (v as f32 * scale).round() as i32;
+        let rect = item.rc_item;
+        let selected = item.item_state & ODS_SELECTED != 0;
+        fill(
+            item.hdc,
+            rect,
+            if selected {
+                COLOR_SUCCESS_BG
+            } else {
+                COLOR_INPUT
+            },
+        );
+        if selected {
+            fill(
+                item.hdc,
+                Rect::new(rect.left, rect.top, s(4), rect.height()),
+                COLOR_ACCENT,
+            );
+        }
+        if !text.is_empty() {
+            SetBkMode(item.hdc, 1);
+            SetTextColor(item.hdc, if selected { COLOR_TEXT } else { COLOR_MUTED });
+            if font != 0 {
+                SelectObject(item.hdc, font as *mut c_void);
+            }
+            let mut text_rect = Rect::new(
+                rect.left + s(16),
+                rect.top,
+                rect.width() - s(28),
+                rect.height(),
+            );
+            DrawTextW(
+                item.hdc,
+                wide(&text).as_ptr(),
+                -1,
+                &mut text_rect,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+        }
+    }
+
+    /// Fundo da janela: grafite, faixa do cabeçalho, cartão do
+    /// conteúdo, banner do aviso e moldura dos campos (foco no acento).
+    unsafe fn paint_window(hwnd: Hwnd) {
+        let snapshot = {
+            let guard = GUI.lock().unwrap();
+            guard.as_ref().map(|s| {
+                (
+                    s.scale,
+                    s.header_height,
+                    s.card,
+                    s.banner,
+                    s.message_kind,
+                    s.field_password,
+                    s.field_confirm,
+                    s.list_rect,
+                    s.edit_password,
+                    s.edit_confirm,
+                )
+            })
+        };
+        let mut paint: PaintStruct = std::mem::zeroed();
+        let hdc = BeginPaint(hwnd, &mut paint);
+        let mut client = Rect::default();
+        GetClientRect(hwnd, &mut client);
+        fill(hdc, client, COLOR_BG);
+        if let Some((
+            scale,
+            header_height,
+            card,
+            banner,
+            kind,
+            field_password,
+            field_confirm,
+            list_rect,
+            edit_password,
+            edit_confirm,
+        )) = snapshot
+        {
+            let s = |v: i32| (v as f32 * scale).round() as i32;
+            // Cabeçalho em --bg2 com fio e trecho do acento.
+            fill(
+                hdc,
+                Rect::new(0, 0, client.width(), header_height),
+                COLOR_BG2,
+            );
+            fill(
+                hdc,
+                Rect::new(0, header_height - 1, client.width(), 1),
+                COLOR_LINE,
+            );
+            fill(
+                hdc,
+                Rect::new(0, header_height - s(3), s(148), s(3)),
+                COLOR_ACCENT,
+            );
+            // Cartão do conteúdo.
+            rounded(hdc, card, s(10), COLOR_PANEL, Some(COLOR_LINE));
+            // Banner do aviso: sucesso verde, erro vermelho, info neutro.
+            let (banner_bg, banner_bar) = match kind {
+                LoginMessageKind::Success => (COLOR_SUCCESS_BG, COLOR_ACCENT),
+                LoginMessageKind::Error => (COLOR_ERROR_BG, COLOR_BAD),
+                LoginMessageKind::Info => (COLOR_PANEL2, COLOR_LINE2),
+            };
+            rounded(hdc, banner, s(7), banner_bg, None);
+            fill(
+                hdc,
+                Rect::new(
+                    banner.left,
+                    banner.top + s(6),
+                    s(4),
+                    banner.height() - s(12),
+                ),
+                banner_bar,
+            );
+            // Moldura dos campos/lista: borda sutil, foco no acento.
+            let focus = GetFocus() as isize;
+            for (rect, edit) in [
+                (field_password, edit_password),
+                (field_confirm, edit_confirm),
+                (list_rect, 0),
+            ] {
+                if rect.width() > 0 {
+                    let border = if edit != 0 && edit == focus {
+                        COLOR_ACCENT
+                    } else {
+                        COLOR_LINE
+                    };
+                    rounded(hdc, rect, s(7), COLOR_INPUT, Some(border));
+                }
+            }
+        }
+        EndPaint(hwnd, &paint);
+    }
+
     extern "system" fn login_wnd_proc(
         hwnd: Hwnd,
         msg: u32,
@@ -21658,42 +22606,72 @@ mod gui {
     ) -> Lresult {
         unsafe {
             match msg {
-                WM_ERASEBKGND => {
-                    let brush = {
+                WM_ERASEBKGND => 1,
+                WM_PAINT => {
+                    paint_window(hwnd);
+                    0
+                }
+                WM_MEASUREITEM => {
+                    let item = &mut *(l_param as *mut MeasureItemStruct);
+                    let height = {
                         let guard = GUI.lock().unwrap();
-                        guard.as_ref().map(|s| s.bg_brush).unwrap_or(0)
+                        guard.as_ref().map(|s| s.item_height).unwrap_or(46)
                     };
-                    let mut rect = Rect {
-                        left: 0,
-                        top: 0,
-                        right: 0,
-                        bottom: 0,
-                    };
-                    GetClientRect(hwnd, &mut rect);
-                    FillRect(w_param as *mut c_void, &rect, brush as *mut c_void);
+                    item.item_height = height as u32;
+                    1
+                }
+                WM_DRAWITEM => {
+                    let item = &*(l_param as *const DrawItemStruct);
+                    if item.ctl_type == 2 {
+                        // ODT_LISTBOX
+                        if item.item_id != u32::MAX {
+                            draw_list_item(item);
+                        }
+                    } else {
+                        draw_button(item);
+                    }
                     1
                 }
                 WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
-                    let (bg, panel, error_label) = {
-                        let guard = GUI.lock().unwrap();
-                        match guard.as_ref() {
-                            Some(s) => (s.bg_brush, s.panel_brush, s.error_label),
-                            None => (0, 0, 0),
-                        }
-                    };
                     let hdc = w_param as *mut c_void;
                     SetBkMode(hdc, 1); // TRANSPARENT
-                    if l_param == error_label {
-                        SetTextColor(hdc, COLOR_ERROR);
-                    } else {
-                        SetTextColor(hdc, COLOR_TEXT);
-                    }
-                    if msg == WM_CTLCOLORSTATIC {
-                        SetBkColor(hdc, COLOR_BG);
-                        bg as Lresult
-                    } else {
-                        SetBkColor(hdc, COLOR_PANEL);
-                        panel as Lresult
+                    let guard = GUI.lock().unwrap();
+                    match guard.as_ref() {
+                        Some(state) => {
+                            if msg != WM_CTLCOLORSTATIC {
+                                SetTextColor(hdc, COLOR_TEXT);
+                                SetBkColor(hdc, COLOR_INPUT);
+                                return state.input_brush as Lresult;
+                            }
+                            if l_param == state.message_label {
+                                let (color, brush, bg) = match state.message_kind {
+                                    LoginMessageKind::Success => {
+                                        (COLOR_SUCCESS, state.success_brush, COLOR_SUCCESS_BG)
+                                    }
+                                    LoginMessageKind::Error => {
+                                        (COLOR_ERROR, state.error_brush, COLOR_ERROR_BG)
+                                    }
+                                    LoginMessageKind::Info => {
+                                        (COLOR_MUTED, state.info_brush, COLOR_PANEL2)
+                                    }
+                                };
+                                SetTextColor(hdc, color);
+                                SetBkColor(hdc, bg);
+                                return brush as Lresult;
+                            }
+                            for (label, color, brush) in &state.statics {
+                                if *label == l_param {
+                                    SetTextColor(hdc, *color);
+                                    return *brush as Lresult;
+                                }
+                            }
+                            SetTextColor(hdc, COLOR_TEXT);
+                            state.panel_brush as Lresult
+                        }
+                        None => {
+                            SetTextColor(hdc, COLOR_TEXT);
+                            DefWindowProcW(hwnd, msg, w_param, l_param)
+                        }
                     }
                 }
                 WM_COMMAND => {
@@ -21729,6 +22707,7 @@ mod gui {
                                     eye as Hwnd,
                                     wide(if show { "Esconder" } else { "Mostrar" }).as_ptr(),
                                 );
+                                InvalidateRect(eye as Hwnd, std::ptr::null(), 0);
                             }
                         }
                         ID_SEARCH => finish(LoginAction::SearchAgain),
@@ -21739,6 +22718,10 @@ mod gui {
                             }
                         }
                         ID_LIST if notify == LBN_DBLCLK => primary_clicked(),
+                        _ if notify == EN_SETFOCUS || notify == EN_KILLFOCUS => {
+                            // Moldura do campo acende/apaga com o foco.
+                            InvalidateRect(hwnd, std::ptr::null(), 0);
+                        }
                         _ => {}
                     }
                     0
@@ -21775,19 +22758,33 @@ mod gui {
             };
             RegisterClassW(&class); // já registrada em reabertura: ok
 
-            let width = 560;
-            let height = 620;
-            let x = (GetSystemMetrics(0) - width) / 2;
-            let y = (GetSystemMetrics(1) - height) / 2;
+            // Escala pelo DPI da tela (janela e fontes juntas).
+            let dc = GetDC(std::ptr::null_mut());
+            let dpi = if dc.is_null() {
+                96
+            } else {
+                let value = GetDeviceCaps(dc, 88); // LOGPIXELSX
+                ReleaseDC(std::ptr::null_mut(), dc);
+                if value > 0 {
+                    value
+                } else {
+                    96
+                }
+            };
+            let scale = dpi as f32 / 96.0;
+            let s = |v: i32| (v as f32 * scale).round() as i32;
+
+            let client_width = s(520);
+            let style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
             let hwnd = CreateWindowExW(
                 0,
                 class_name.as_ptr(),
                 wide("DB Universal").as_ptr(),
-                WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-                x.max(0),
-                y.max(0),
-                width,
-                height,
+                style,
+                0,
+                0,
+                client_width,
+                s(640),
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 instance,
@@ -21799,61 +22796,124 @@ mod gui {
             let icon = app_icon();
             SendMessageW(hwnd, WM_SETICON, 0, icon as Lparam);
             SendMessageW(hwnd, WM_SETICON, 1, icon as Lparam);
+            // Barra de título escura, combinando com a loja.
+            let dark: i32 = 1;
+            DwmSetWindowAttribute(hwnd, 20, &dark as *const i32 as *const c_void, 4);
+            let rounded_corners: i32 = 2; // DWMWCP_ROUND (Windows 11)
+            DwmSetWindowAttribute(hwnd, 33, &rounded_corners as *const i32 as *const c_void, 4);
 
-            let font_title = make_font(30, true);
-            let font_heading = make_font(19, true);
-            let font_body = make_font(16, false);
-            let font_small = make_font(14, false);
-            let margin = 36;
-            let content = width - margin * 2;
-            let mut top = 28;
+            let font_title = make_font(s(27), 600);
+            let font_heading = make_font(s(19), 600);
+            let font_body = make_font(s(15), 400);
+            let font_label = make_font(s(14), 600);
+            let font_small = make_font(s(13), 400);
+            let font_footer = make_font(s(12), 400);
+            let font_button = make_font(s(15), 600);
+            let font_primary = make_font(s(16), 600);
 
-            // Logo + nome.
+            let bg_brush = CreateSolidBrush(COLOR_BG) as isize;
+            let header_brush = CreateSolidBrush(COLOR_BG2) as isize;
+            let panel_brush = CreateSolidBrush(COLOR_PANEL) as isize;
+            let input_brush = CreateSolidBrush(COLOR_INPUT) as isize;
+
+            // Estado antes dos controles: cores já valem na criação.
+            {
+                let mut guard = GUI.lock().unwrap();
+                *guard = Some(GuiState {
+                    mode: screen.mode,
+                    result: None,
+                    hwnd: hwnd as isize,
+                    edit_password: 0,
+                    edit_confirm: 0,
+                    list: 0,
+                    list_items: screen.found.iter().map(|a| a.describe()).collect(),
+                    message_label: 0,
+                    message_kind: if screen.message.is_some() {
+                        screen.message_kind
+                    } else {
+                        LoginMessageKind::Info
+                    },
+                    eye_button: 0,
+                    show_password: false,
+                    statics: Vec::new(),
+                    bg_brush,
+                    header_brush,
+                    panel_brush,
+                    input_brush,
+                    success_brush: CreateSolidBrush(COLOR_SUCCESS_BG) as isize,
+                    error_brush: CreateSolidBrush(COLOR_ERROR_BG) as isize,
+                    info_brush: CreateSolidBrush(COLOR_PANEL2) as isize,
+                    font_button: font_button as isize,
+                    font_primary: font_primary as isize,
+                    font_list: font_body as isize,
+                    scale,
+                    header_height: s(108),
+                    card: Rect::default(),
+                    banner: Rect::default(),
+                    field_password: Rect::default(),
+                    field_confirm: Rect::default(),
+                    list_rect: Rect::default(),
+                    item_height: s(46),
+                });
+            }
+
+            let margin = s(40);
+            let content = client_width - margin * 2;
+            let header_height = s(108);
+
+            // Cabeçalho: logo autoral grande + nome + chamada.
+            let logo_size = s(72);
             let logo = control(
                 hwnd,
                 "STATIC",
                 "",
-                SS_ICON | SS_REALSIZEIMAGE,
+                SS_ICON,
                 margin,
-                top,
-                56,
-                56,
+                (header_height - logo_size) / 2,
+                logo_size,
+                logo_size,
                 0,
                 font_body,
             );
-            SendMessageW(logo, STM_SETICON, icon as Wparam, 0);
-            control(
+            SendMessageW(logo, STM_SETICON, app_logo(logo_size) as Wparam, 0);
+            register_static(logo, COLOR_TEXT, header_brush);
+            let title = control(
                 hwnd,
                 "STATIC",
                 "DB Universal",
                 0,
-                margin + 70,
-                top + 2,
-                content - 70,
-                38,
+                margin + logo_size + s(18),
+                s(24),
+                content - logo_size - s(18),
+                s(36),
                 0,
                 font_title,
             );
-            control(
+            register_static(title, COLOR_TEXT, header_brush);
+            let subtitle = control(
                 hwnd,
                 "STATIC",
                 "Seus arquivos guardados, sem complicação.",
                 0,
-                margin + 70,
-                top + 42,
-                content - 70,
-                22,
+                margin + logo_size + s(18),
+                s(64),
+                content - logo_size - s(18),
+                s(22),
                 0,
                 font_small,
             );
-            top += 86;
+            register_static(subtitle, COLOR_MUTED, header_brush);
+
+            // Cartão do conteúdo, janela no tamanho do que tem dentro.
+            let card_top = header_height + s(20);
+            let mut top = card_top + s(26);
 
             let heading = match screen.mode {
                 LoginMode::Unlock => "Bem-vindo de volta!",
                 LoginMode::Create => "Criar sua conta",
                 LoginMode::FoundOffer => "Achamos sua conta antiga!",
             };
-            control(
+            let heading_label = control(
                 hwnd,
                 "STATIC",
                 heading,
@@ -21861,11 +22921,12 @@ mod gui {
                 margin,
                 top,
                 content,
-                28,
+                s(28),
                 0,
                 font_heading,
             );
-            top += 38;
+            register_static(heading_label, COLOR_TEXT, panel_brush);
+            top += s(34);
 
             let intro = match screen.mode {
                 LoginMode::Unlock => "Digite sua senha master pra abrir sua loja.".to_string(),
@@ -21876,106 +22937,150 @@ mod gui {
                      seus arquivos, créditos e conquistas — nada se perde."
                     .to_string(),
             };
-            control(
-                hwnd, "STATIC", &intro, 0, margin, top, content, 44, 0, font_body,
-            );
-            top += 52;
-
-            let error_label = control(
+            let intro_height = if screen.mode == LoginMode::Unlock {
+                s(22)
+            } else {
+                s(44)
+            };
+            let intro_label = control(
                 hwnd,
                 "STATIC",
-                screen.message.as_deref().unwrap_or(""),
+                &intro,
                 0,
                 margin,
                 top,
                 content,
-                44,
+                intro_height,
                 0,
                 font_body,
             );
-            top += 50;
+            register_static(intro_label, COLOR_MUTED, panel_brush);
+            top += intro_height + s(14);
+
+            // Banner do aviso. Sem aviso, uma dica discreta no lugar
+            // (nada de buraco vazio; erro troca o texto e a cor).
+            let banner = Rect::new(margin, top, content, s(62));
+            let banner_text = screen.message.clone().unwrap_or_else(|| match screen.mode {
+                LoginMode::Unlock => {
+                    "Sua conta mora neste PC, protegida pela senha master.".to_string()
+                }
+                LoginMode::Create => "Sua conta vai morar neste PC, num arquivo-cofre. \
+                         Depois de criar, guarde uma cópia dele."
+                    .to_string(),
+                LoginMode::FoundOffer => {
+                    "Nada é apagado: a pasta antiga fica guardada como reserva.".to_string()
+                }
+            });
+            let message_label = control(
+                hwnd,
+                "STATIC",
+                &banner_text,
+                SS_CENTERIMAGE,
+                banner.left + s(18),
+                banner.top + s(4),
+                banner.width() - s(32),
+                banner.height() - s(8),
+                0,
+                font_small,
+            );
+            top += banner.height() + s(18);
 
             let mut edit_password = 0isize;
             let mut edit_confirm = 0isize;
             let mut list = 0isize;
             let mut eye_button = 0isize;
+            let mut field_password = Rect::default();
+            let mut field_confirm = Rect::default();
+            let mut list_rect = Rect::default();
 
-            match screen.mode {
-                LoginMode::Unlock | LoginMode::Create => {
-                    let label = if screen.mode == LoginMode::Unlock {
-                        "Sua senha master:"
-                    } else {
-                        "Crie sua senha master (mínimo 12 caracteres):"
-                    };
-                    control(
-                        hwnd, "STATIC", label, 0, margin, top, content, 22, 0, font_body,
-                    );
-                    top += 26;
-                    let field = control(
-                        hwnd,
-                        "EDIT",
-                        "",
-                        WS_BORDER | WS_TABSTOP | ES_PASSWORD | ES_AUTOHSCROLL,
-                        margin,
-                        top,
-                        content - 116,
-                        36,
-                        0,
-                        font_body,
-                    );
-                    edit_password = field as isize;
-                    eye_button = control(
+            // Campo de senha escuro com olhinho dentro da moldura.
+            let mut password_field = |top: i32, label_text: &str, with_eye: bool| -> isize {
+                let label = control(
+                    hwnd,
+                    "STATIC",
+                    label_text,
+                    0,
+                    margin,
+                    top,
+                    content,
+                    s(20),
+                    0,
+                    font_label,
+                );
+                register_static(label, COLOR_TEXT, panel_brush);
+                let field = Rect::new(margin, top + s(26), content, s(44));
+                let eye_width = if with_eye { s(96) } else { 0 };
+                let edit = control(
+                    hwnd,
+                    "EDIT",
+                    "",
+                    WS_TABSTOP | ES_PASSWORD | ES_AUTOHSCROLL,
+                    field.left + s(14),
+                    field.top + s(9),
+                    field.width() - s(28) - eye_width,
+                    s(26),
+                    0,
+                    font_body,
+                );
+                SendMessageW(edit, EM_SETMARGINS, 0x0001 | 0x0002, 0);
+                if with_eye {
+                    let eye = control(
                         hwnd,
                         "BUTTON",
                         "Mostrar",
-                        WS_TABSTOP,
-                        margin + content - 106,
-                        top,
-                        106,
-                        36,
+                        WS_TABSTOP | BS_OWNERDRAW,
+                        field.right - eye_width - s(6),
+                        field.top + s(6),
+                        eye_width,
+                        s(32),
                         ID_EYE,
-                        font_body,
-                    ) as isize;
-                    top += 50;
-                    if screen.mode == LoginMode::Create {
-                        control(
-                            hwnd,
-                            "STATIC",
-                            "Repita a mesma senha:",
-                            0,
-                            margin,
-                            top,
-                            content,
-                            22,
-                            0,
-                            font_body,
-                        );
-                        top += 26;
-                        edit_confirm = control(
-                            hwnd,
-                            "EDIT",
-                            "",
-                            WS_BORDER | WS_TABSTOP | ES_PASSWORD | ES_AUTOHSCROLL,
-                            margin,
-                            top,
-                            content - 116,
-                            36,
-                            0,
-                            font_body,
-                        ) as isize;
-                        top += 50;
-                    }
+                        font_button,
+                    );
+                    subclass_button(eye);
+                    eye_button = eye as isize;
+                }
+                if field_password.width() == 0 {
+                    field_password = field;
+                } else {
+                    field_confirm = field;
+                }
+                edit as isize
+            };
+
+            match screen.mode {
+                LoginMode::Unlock => {
+                    edit_password = password_field(top, "Sua senha master", true);
+                    top += s(84);
+                }
+                LoginMode::Create => {
+                    edit_password =
+                        password_field(top, "Crie sua senha master (mínimo 12 caracteres)", true);
+                    top += s(84);
+                    edit_confirm = password_field(top, "Repita a mesma senha", false);
+                    top += s(84);
                 }
                 LoginMode::FoundOffer => {
+                    let visible = screen.found.len().clamp(1, 3) as i32;
+                    list_rect = Rect::new(margin, top, content, s(46) * visible + s(8));
+                    let scroll = if screen.found.len() > 3 {
+                        WS_VSCROLL
+                    } else {
+                        0
+                    };
                     let listbox = control(
                         hwnd,
                         "LISTBOX",
                         "",
-                        WS_BORDER | WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
-                        margin,
-                        top,
-                        content,
-                        110,
+                        WS_TABSTOP
+                            | scroll
+                            | LBS_NOTIFY
+                            | LBS_OWNERDRAWFIXED
+                            | LBS_HASSTRINGS
+                            | LBS_NOINTEGRALHEIGHT,
+                        list_rect.left + s(4),
+                        list_rect.top + s(4),
+                        list_rect.width() - s(8),
+                        list_rect.height() - s(8),
                         ID_LIST,
                         font_body,
                     );
@@ -21989,7 +23094,7 @@ mod gui {
                         );
                     }
                     SendMessageW(listbox, LB_SETCURSEL, 0, 0);
-                    top += 126;
+                    top += list_rect.height() + s(18);
                 }
             }
 
@@ -21998,77 +23103,52 @@ mod gui {
                 LoginMode::Create => "Criar conta",
                 LoginMode::FoundOffer => "Usar esta conta",
             };
-            control(
+            let primary = control(
                 hwnd,
                 "BUTTON",
                 primary_text,
-                WS_TABSTOP | BS_DEFPUSHBUTTON,
+                WS_TABSTOP | BS_OWNERDRAW,
                 margin,
                 top,
                 content,
-                46,
+                s(48),
                 ID_PRIMARY,
-                font_heading,
+                font_primary,
             );
-            top += 60;
+            subclass_button(primary);
+            top += s(48) + s(12);
+
+            let secondary = |top: i32, text: &str, id: usize| {
+                let button = control(
+                    hwnd,
+                    "BUTTON",
+                    text,
+                    WS_TABSTOP | BS_OWNERDRAW,
+                    margin,
+                    top,
+                    content,
+                    s(42),
+                    id,
+                    font_button,
+                );
+                subclass_button(button);
+            };
 
             match screen.mode {
                 LoginMode::Create => {
-                    control(
-                        hwnd,
-                        "BUTTON",
-                        "Já tenho conta, procurar no PC",
-                        WS_TABSTOP,
-                        margin,
-                        top,
-                        content,
-                        40,
-                        ID_SEARCH,
-                        font_body,
-                    );
-                    top += 50;
-                    control(
-                        hwnd,
-                        "BUTTON",
-                        "Escolher a pasta da minha conta antiga",
-                        WS_TABSTOP,
-                        margin,
-                        top,
-                        content,
-                        40,
-                        ID_PICK,
-                        font_body,
-                    );
+                    secondary(top, "Já tenho conta, procurar no PC", ID_SEARCH);
+                    top += s(52);
+                    secondary(top, "Escolher a pasta da minha conta antiga", ID_PICK);
+                    top += s(42);
                 }
                 LoginMode::FoundOffer => {
-                    control(
-                        hwnd,
-                        "BUTTON",
-                        "Não é minha, criar conta nova",
-                        WS_TABSTOP,
-                        margin,
-                        top,
-                        content,
-                        40,
-                        ID_CREATE_INSTEAD,
-                        font_body,
-                    );
-                    top += 50;
-                    control(
-                        hwnd,
-                        "BUTTON",
-                        "Procurar de novo",
-                        WS_TABSTOP,
-                        margin,
-                        top,
-                        content,
-                        40,
-                        ID_SEARCH,
-                        font_body,
-                    );
+                    secondary(top, "Não é minha, criar conta nova", ID_CREATE_INSTEAD);
+                    top += s(52);
+                    secondary(top, "Procurar de novo", ID_SEARCH);
+                    top += s(42);
                 }
                 LoginMode::Unlock => {
-                    control(
+                    let note = control(
                         hwnd,
                         "STATIC",
                         "Esqueceu a senha? Sem ela não dá pra abrir a conta — \
@@ -22078,35 +23158,79 @@ mod gui {
                         margin,
                         top,
                         content,
-                        66,
+                        s(44),
                         0,
                         font_small,
                     );
+                    register_static(note, COLOR_FAINT, panel_brush);
+                    top += s(44);
                 }
             }
 
+            top += s(16);
+            let footer = control(
+                hwnd,
+                "STATIC",
+                "DB Universal · grátis pra sempre, sem servidor central",
+                SS_CENTER,
+                margin,
+                top,
+                content,
+                s(18),
+                0,
+                font_footer,
+            );
+            register_static(footer, COLOR_FAINT, panel_brush);
+            top += s(18);
+
+            let card = Rect::new(
+                s(20),
+                card_top,
+                client_width - s(40),
+                top + s(22) - card_top,
+            );
+            let client_height = card.bottom + s(20);
+
             {
                 let mut guard = GUI.lock().unwrap();
-                *guard = Some(GuiState {
-                    mode: screen.mode,
-                    result: None,
-                    hwnd: hwnd as isize,
-                    edit_password,
-                    edit_confirm,
-                    list,
-                    error_label: error_label as isize,
-                    eye_button,
-                    show_password: false,
-                    bg_brush: CreateSolidBrush(COLOR_BG) as isize,
-                    panel_brush: CreateSolidBrush(COLOR_PANEL) as isize,
-                });
+                if let Some(state) = guard.as_mut() {
+                    state.edit_password = edit_password;
+                    state.edit_confirm = edit_confirm;
+                    state.list = list;
+                    state.message_label = message_label as isize;
+                    state.eye_button = eye_button;
+                    state.card = card;
+                    state.banner = banner;
+                    state.field_password = field_password;
+                    state.field_confirm = field_confirm;
+                    state.list_rect = list_rect;
+                }
             }
+
+            // Janela exatamente no tamanho do conteúdo, centrada.
+            let mut outer = Rect::new(0, 0, client_width, client_height);
+            AdjustWindowRectEx(&mut outer, style, 0, 0);
+            let window_width = outer.width();
+            let window_height = outer.height();
+            let x = ((GetSystemMetrics(0) - window_width) / 2).max(0);
+            let y = ((GetSystemMetrics(1) - window_height) / 2).max(0);
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                x,
+                y,
+                window_width,
+                window_height,
+                0x0004,
+            );
 
             ShowWindow(hwnd, SW_SHOW);
             UpdateWindow(hwnd);
             SetForegroundWindow(hwnd);
             if edit_password != 0 {
                 SetFocus(edit_password as Hwnd);
+            } else if list != 0 {
+                SetFocus(list as Hwnd);
             }
 
             let mut msg = Msg {
@@ -22313,6 +23437,7 @@ fn open_app() -> Result<()> {
     // criar qualquer conta nova (bug v0.5.0: conta do Rafael ficou na
     // pasta da versão anterior e o programa pediu criar senha nova).
     let mut message: Option<String> = None;
+    let mut message_kind = LoginMessageKind::Info;
     let mut declined_found = false;
     let mut created_new = false;
     let identity = loop {
@@ -22322,6 +23447,7 @@ fn open_app() -> Result<()> {
                 mode: LoginMode::Unlock,
                 found: Vec::new(),
                 message: message.take(),
+                message_kind,
             };
             match show_login_screen(&screen)? {
                 LoginAction::Unlock(mut password) => {
@@ -22332,6 +23458,7 @@ fn open_app() -> Result<()> {
                         }
                         Err(_) => {
                             password.zeroize();
+                            message_kind = LoginMessageKind::Error;
                             message = Some("Senha incorreta. Confira e tente de novo.".to_string());
                             continue;
                         }
@@ -22353,6 +23480,7 @@ fn open_app() -> Result<()> {
                 mode: LoginMode::FoundOffer,
                 found: found.clone(),
                 message: message.take(),
+                message_kind,
             };
             match show_login_screen(&screen)? {
                 LoginAction::UseFound(index) => {
@@ -22365,6 +23493,7 @@ fn open_app() -> Result<()> {
                                 "Conta antiga trazida de {} e conferida. A cópia antiga ficou como reserva.",
                                 account.root.display()
                             );
+                            message_kind = LoginMessageKind::Success;
                             message = Some(format!(
                                 "Achamos sua conta antiga em {} e trouxemos pra cá. Digite sua senha de sempre.",
                                 account.root.display()
@@ -22377,6 +23506,7 @@ fn open_app() -> Result<()> {
                                 "Não consegui copiar a conta antiga ({error:#}). Vou abrir direto da pasta dela."
                             );
                             root = account.root.clone();
+                            message_kind = LoginMessageKind::Info;
                             message = Some(
                                 "Abrindo direto da pasta da sua conta antiga. Digite sua senha de sempre."
                                     .to_string(),
@@ -22387,6 +23517,7 @@ fn open_app() -> Result<()> {
                 }
                 LoginAction::CreateNewInstead => {
                     declined_found = true;
+                    message_kind = LoginMessageKind::Info;
                     message = Some(
                         "Tudo bem: criando conta nova. A conta antiga continua guardada onde estava."
                             .to_string(),
@@ -22394,6 +23525,7 @@ fn open_app() -> Result<()> {
                     continue;
                 }
                 LoginAction::SearchAgain => {
+                    message_kind = LoginMessageKind::Info;
                     message = Some("Procurando de novo...".to_string());
                     continue;
                 }
@@ -22401,6 +23533,7 @@ fn open_app() -> Result<()> {
                     match account_in_picked_folder(&folder) {
                         Some(account) => match adopt_found_account(&account, &root) {
                             Ok(()) => {
+                                message_kind = LoginMessageKind::Success;
                                 message = Some(
                                     "Conta antiga trazida e conferida. Digite sua senha de sempre."
                                         .to_string(),
@@ -22408,6 +23541,7 @@ fn open_app() -> Result<()> {
                             }
                             Err(_) => {
                                 root = account.root.clone();
+                                message_kind = LoginMessageKind::Info;
                                 message = Some(
                                     "Abrindo direto da pasta da sua conta antiga. Digite sua senha de sempre."
                                         .to_string(),
@@ -22415,6 +23549,7 @@ fn open_app() -> Result<()> {
                             }
                         },
                         None => {
+                            message_kind = LoginMessageKind::Error;
                             message = Some(format!(
                                 "Não achei conta do DB Universal em {}. Confira a pasta e tente de novo.",
                                 folder.display()
@@ -22434,6 +23569,7 @@ fn open_app() -> Result<()> {
             mode: LoginMode::Create,
             found: Vec::new(),
             message: message.take(),
+            message_kind,
         };
         match show_login_screen(&screen)? {
             LoginAction::Create(mut password) => {
@@ -22451,6 +23587,7 @@ fn open_app() -> Result<()> {
                         password.zeroize();
                         // Ex.: conta apareceu no meio do caminho.
                         // Nunca sobrescreve: volta pra tela certa.
+                        message_kind = LoginMessageKind::Error;
                         message = Some(format!("{error:#}"));
                         continue;
                     }
@@ -22459,6 +23596,7 @@ fn open_app() -> Result<()> {
             LoginAction::SearchAgain => {
                 declined_found = false;
                 if find_existing_accounts(&root).is_empty() {
+                    message_kind = LoginMessageKind::Error;
                     message = Some(
                         "Procurei de novo e não achei conta antiga neste computador. \
                          Se ela está em outra pasta, use \"Escolher a pasta da minha conta antiga\"."
@@ -22471,6 +23609,7 @@ fn open_app() -> Result<()> {
                 match account_in_picked_folder(&folder) {
                     Some(account) => match adopt_found_account(&account, &root) {
                         Ok(()) => {
+                            message_kind = LoginMessageKind::Success;
                             message = Some(
                                 "Conta antiga trazida e conferida. Digite sua senha de sempre."
                                     .to_string(),
@@ -22478,6 +23617,7 @@ fn open_app() -> Result<()> {
                         }
                         Err(_) => {
                             root = account.root.clone();
+                            message_kind = LoginMessageKind::Info;
                             message = Some(
                                 "Abrindo direto da pasta da sua conta antiga. Digite sua senha de sempre."
                                     .to_string(),
@@ -22485,6 +23625,7 @@ fn open_app() -> Result<()> {
                         }
                     },
                     None => {
+                        message_kind = LoginMessageKind::Error;
                         message = Some(format!(
                             "Não achei conta do DB Universal em {}. Confira a pasta e tente de novo.",
                             folder.display()
@@ -22499,6 +23640,9 @@ fn open_app() -> Result<()> {
     };
 
     std::env::set_var("DB_UNIVERSAL_ROOT", &root);
+    // Aberto pelo programa: presença no quadro de encontro padrão
+    // garantida, mesmo com ajustes antigos migrados.
+    std::env::set_var("DB_UNIVERSAL_ENSURE_BOOTSTRAP", "1");
     std::env::set_current_dir(&root)
         .with_context(|| format!("não consegui usar a pasta {}", root.display()))?;
     let data = root.join("data");
@@ -23014,6 +24158,25 @@ mod tests {
             secret: hex::encode([byte; 32]),
             public_key: hex::encode(signing_key.verifying_key().to_bytes()),
         }
+    }
+
+    #[test]
+    fn presence_default_bootstrap_survives_migrated_settings() {
+        // Ajustes migrados de versão antiga, sem o quadro atual:
+        // a presença no quadro padrão tem que ser garantida.
+        let stale = vec!["127.0.0.1:7002".to_string()];
+        let defaults = vec!["https://quadro.exemplo.firebaseio.com".to_string()];
+        let servers = ensure_default_bootstrap(stale, &defaults);
+        assert!(servers.contains(&defaults[0]));
+        assert!(servers.contains(&"127.0.0.1:7002".to_string()));
+        // Já presente: não duplica.
+        let servers = ensure_default_bootstrap(servers, &defaults);
+        assert_eq!(
+            servers.iter().filter(|item| *item == &defaults[0]).count(),
+            1
+        );
+        // Validade do anúncio com margem sob o teto das regras do quadro.
+        assert!(RENDEZVOUS_TTL_SECS < RENDEZVOUS_MAX_TTL_SECS);
     }
 
     #[test]
@@ -26334,6 +27497,7 @@ mod tests {
             publisher: b.public_key.clone(),
             node_id: b.node_id.clone(),
             description: "capa trocada pelo B".into(),
+            category: None,
             cover_hash: Some(hex_hash(hash(&png))),
             cover_media_type: Some("image/png".into()),
             cover_size: Some(png.len() as u64),
@@ -26377,6 +27541,170 @@ mod tests {
         control_c.import_item_meta(edited, Some(png)).unwrap();
         assert_eq!(control_b.catalog_items()[0].description, "capa oficial v2");
         assert!(!control_b.catalog_items()[0].can_edit_meta);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn item_category_signed_owner_only_and_auto_collection() {
+        // Sugestão pelo nome/extensão (a tela mostra, a pessoa confirma).
+        assert_eq!(suggest_category("3 Ninjas Kick Back.sfc"), Some("snes"));
+        assert_eq!(suggest_category("jogo.smc"), Some("snes"));
+        assert_eq!(suggest_category("Pack Super Nintendo.zip"), Some("snes"));
+        assert_eq!(suggest_category("filme.mkv"), Some("movie"));
+        assert_eq!(suggest_category("arquivo.xyz"), None);
+
+        let root = std::env::temp_dir().join(format!(
+            "db-category-test-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let manifest = manifest_from_bytes("3 Ninjas.sfc".into(), b"rom do jogo");
+        let a = rendezvous_test_identity(0x94);
+        let b = rendezvous_test_identity(0x95);
+        let c = rendezvous_test_identity(0x96);
+        let control_a = chat_test_control(&root, "a", &a, &manifest);
+        let control_b = chat_test_control(&root, "b", &b, &manifest);
+        let control_c = chat_test_control(&root, "c", &c, &manifest);
+        let catalog_record = |identity: &NodeIdentity, updated_at: u64| {
+            let mut record = CatalogRecord {
+                version: "db-catalog/1".into(),
+                title: manifest.name.clone(),
+                kind: manifest.kind.clone(),
+                content_hash: manifest.content_hash.clone(),
+                merkle_root: manifest.merkle_root.clone(),
+                size: manifest.size,
+                chunk_size: manifest.chunk_size,
+                chunks: manifest.chunks,
+                publisher: identity.public_key.clone(),
+                node_id: identity.node_id.clone(),
+                updated_at,
+                signature: String::new(),
+            };
+            record.signature =
+                sign_with(&identity.secret, &catalog_record_payload(&record)).unwrap();
+            KnownCatalogItem {
+                record,
+                source_address: String::new(),
+                source_public_key: identity.public_key.clone(),
+                source_node_id: identity.node_id.clone(),
+                last_seen: now_secs(),
+            }
+        };
+        for control in [&control_a, &control_b, &control_c] {
+            let mut records = control.catalog_records.lock().unwrap();
+            records.push(catalog_record(&a, 1_000));
+            records.push(catalog_record(&b, 2_000));
+        }
+
+        // Categoria fora da lista não entra nem assinada pelo dono.
+        assert!(control_a
+            .set_item_meta_with_category(
+                &manifest.content_hash,
+                "",
+                None,
+                Some(Some("inventada".into())),
+                &a.secret,
+            )
+            .is_err());
+
+        // A cataloga ao publicar: selo na loja e meta assinada.
+        let record = control_a
+            .set_item_meta_with_category(
+                &manifest.content_hash,
+                "jogo de ninja",
+                None,
+                Some(Some("snes".into())),
+                &a.secret,
+            )
+            .unwrap();
+        assert_eq!(record.category.as_deref(), Some("snes"));
+        let item = &control_a.catalog_items()[0];
+        assert_eq!(item.category, "snes");
+        assert_eq!(item.category_label, "Jogo de Super Nintendo");
+
+        // B só guarda cópia: não troca a categoria aqui nem forjando.
+        assert!(control_b
+            .set_item_meta_with_category(
+                &manifest.content_hash,
+                "",
+                None,
+                Some(Some("ps4".into())),
+                &b.secret,
+            )
+            .is_err());
+        let mut forged = record.clone();
+        forged.publisher = b.public_key.clone();
+        forged.node_id = b.node_id.clone();
+        forged.category = Some("ps4".into());
+        forged.revision = 99;
+        sign_item_meta(&mut forged, &b.secret).unwrap();
+        assert!(control_c.import_item_meta(forged, None).is_err());
+        assert!(control_c.item_meta(&manifest.content_hash).is_none());
+
+        // Meta do dono sincroniza: categoria aparece nos outros nós.
+        control_b.import_item_meta(record.clone(), None).unwrap();
+        control_c.import_item_meta(record, None).unwrap();
+        assert_eq!(control_c.catalog_items()[0].category, "snes");
+
+        // Coleção automática "Super Nintendo" junta sozinha; coleção
+        // manual com filtro de categoria também puxa o item.
+        let view = control_c.community_view();
+        let auto = view["collections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|col| col["id"] == "auto:snes")
+            .expect("coleção automática de SNES");
+        assert_eq!(auto["title"], "Super Nintendo");
+        assert_eq!(auto["item_count"], 1);
+        assert_eq!(auto["items"][0], manifest.content_hash);
+        control_c
+            .save_collection(None, "Meus SNES", "", Vec::new(), Some("snes"), &c.secret)
+            .unwrap();
+        let view = control_c.community_view();
+        let manual = view["collections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|col| col["title"] == "Meus SNES")
+            .expect("coleção manual com filtro");
+        assert_eq!(manual["item_count"], 1);
+        assert_eq!(manual["category_filter_label"], "Jogo de Super Nintendo");
+
+        // Só o dono troca a categoria depois; a coleção automática
+        // acompanha quando a revisão nova chega.
+        let edited = control_a
+            .set_item_meta_with_category(
+                &manifest.content_hash,
+                "jogo de ninja",
+                None,
+                Some(Some("pc-game".into())),
+                &a.secret,
+            )
+            .unwrap();
+        assert_eq!(edited.revision, 2);
+        control_c.import_item_meta(edited, None).unwrap();
+        assert_eq!(control_c.catalog_items()[0].category, "pc-game");
+        let view = control_c.community_view();
+        assert!(view["collections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|col| col["id"] == "auto:pc-game" && col["item_count"] == 1));
+        assert!(!view["collections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|col| col["id"] == "auto:snes"));
+
+        // Meta antiga sem categoria continua válida (assinatura antiga).
+        let mut old = control_a.item_meta(&manifest.content_hash).unwrap();
+        old.category = None;
+        sign_item_meta(&mut old, &a.secret).unwrap();
+        let json = serde_json::to_string(&old).unwrap();
+        assert!(!json.contains("category"));
+        let parsed: ItemMeta = serde_json::from_str(&json).unwrap();
+        verify_item_meta(&parsed).unwrap();
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -27709,6 +29037,7 @@ mod tests {
                 "Meus favoritos",
                 "os melhores",
                 vec![manifest.content_hash.clone()],
+                None,
                 &author.secret,
             )
             .unwrap();
@@ -27774,6 +29103,7 @@ mod tests {
                 "Favoritos editados",
                 "os melhores",
                 vec![manifest.content_hash.clone()],
+                None,
                 &author.secret,
             )
             .unwrap();
@@ -28060,7 +29390,7 @@ mod tests {
 
     #[test]
     fn update_version_parse_compare_and_info() {
-        assert_eq!(APP_VERSION, "0.5.1");
+        assert_eq!(APP_VERSION, "0.5.2");
         assert_eq!(parse_version("0.3.0"), Some((0, 3, 0)));
         assert_eq!(parse_version("v0.4.0"), Some((0, 4, 0)));
         assert_eq!(parse_version("lixo"), None);
