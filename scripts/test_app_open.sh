@@ -44,7 +44,7 @@ with open(log, "wb") as out:
             break
         out.write(data); out.flush()
         text = data.decode("utf-8", "ignore")
-        if ("senha master" in text) and sent < 2:
+        if ("não aparece na tela" in text) and sent < 2:
             os.write(fd, b"senha-de-teste-123\n")
             sent += 1
 PY
@@ -61,6 +61,21 @@ grep -qi "DB Universal" "$TMP/ui.html"
 [[ -f "$TMP/casa/data/master-identity.vault" ]]
 [[ -f "$TMP/casa/data/package/manifest.json" ]]
 grep -q "estava ocupada" "$TMP/app.log"
+# Rótulos visíveis ANTES da leitura da senha (bug Windows v0.4.0: janela
+# só com banner e cursor, sem dizer pra digitar a senha).
+grep -q "Crie sua senha master (mínimo 12 caracteres)" "$TMP/app.log"
+grep -q "sem ela não dá pra recuperar" "$TMP/app.log"
+grep -q "Digite sua senha e aperte Enter (não aparece na tela enquanto digita)" "$TMP/app.log"
+grep -q "Digite a mesma senha de novo e aperte Enter" "$TMP/app.log"
+grep -q "Abrindo sua loja no navegador" "$TMP/app.log"
+python3 - "$TMP/app.log" <<'PYEOF'
+import sys
+log = open(sys.argv[1], encoding="utf-8", errors="ignore").read()
+assert log.index("Crie sua senha master") < log.index("Digite sua senha e aperte Enter")
+assert log.index("Digite sua senha e aperte Enter") < log.index("Digite a mesma senha de novo")
+assert log.index("Digite a mesma senha de novo") < log.index("Abrindo sua loja no navegador")
+print("PASSWORD_LABELS_ORDER_OK")
+PYEOF
 kill "$PID" 2>/dev/null || true
 PID=""
 echo "APP_OPEN_OK"

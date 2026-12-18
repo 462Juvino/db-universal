@@ -7,7 +7,7 @@ use chacha20poly1305::{
 use clap::{Parser, Subcommand};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use rand::RngCore;
-use rpassword::prompt_password;
+use rpassword::read_password;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha512};
 use socket2::{Domain, Protocol, Socket, Type};
@@ -7842,9 +7842,30 @@ fn open_account_backup(backup: &AccountBackup, password: &str) -> Result<Account
     Ok(payload)
 }
 
+/// Rótulos da senha na abertura. Impressos por NÓS, com flush, antes da
+/// leitura mascarada: o prompt do rpassword vai pro CONOUT$ separado e
+/// no Windows do Rafael a linha simplesmente não apareceu — janela só
+/// com banner e cursor, leigo sem saber que era pra digitar a senha.
+const PASSWORD_LABEL_NEW: &str =
+    "Digite sua senha e aperte Enter (não aparece na tela enquanto digita): ";
+const PASSWORD_LABEL_CONFIRM: &str =
+    "Digite a mesma senha de novo e aperte Enter (não aparece na tela): ";
+const PASSWORD_LABEL_EXISTING: &str =
+    "Digite sua senha master e aperte Enter (não aparece na tela enquanto digita): ";
+
+fn ask_password(label: &str) -> Result<String> {
+    print!("{label}");
+    std::io::stdout().flush()?;
+    std::io::stderr().flush()?;
+    let password = read_password()?;
+    println!();
+    std::io::stdout().flush()?;
+    Ok(password)
+}
+
 fn read_identity_vault(path: &Path) -> Result<NodeIdentity> {
     let vault: IdentityVault = serde_json::from_slice(&fs::read(path)?)?;
-    let password = prompt_password("Senha master: ")?;
+    let password = ask_password(PASSWORD_LABEL_EXISTING)?;
     decrypt_identity_vault(&vault, &password)
 }
 
@@ -7852,11 +7873,15 @@ fn identity_secure_init(output: &Path) -> Result<NodeIdentity> {
     if output.exists() {
         bail!("o cofre já existe: {}", output.display());
     }
-    let mut password = prompt_password("Crie uma senha master (mínimo 12 caracteres): ")?;
-    let confirmation = prompt_password("Repita a senha master: ")?;
+    let mut password = ask_password(PASSWORD_LABEL_NEW)?;
+    if password.chars().count() < 12 {
+        password.zeroize();
+        bail!("senha muito curta: use pelo menos 12 caracteres");
+    }
+    let confirmation = ask_password(PASSWORD_LABEL_CONFIRM)?;
     if password != confirmation {
         password.zeroize();
-        bail!("as senhas não conferem");
+        bail!("as senhas não conferem: digite a mesma senha nas duas vezes");
     }
     let mut secret = [0u8; 32];
     rand::rngs::OsRng.fill_bytes(&mut secret);
@@ -7870,10 +7895,7 @@ fn identity_secure_init(output: &Path) -> Result<NodeIdentity> {
     let vault = encrypt_identity_vault(&identity, &password)?;
     password.zeroize();
     write_json_atomic(&vault, output)?;
-    println!(
-        "identity_secure_init: OK\ncofre: {}\nA senha não foi salva; faça uma cópia segura do cofre.",
-        output.display()
-    );
+    println!("Conta criada! A senha não fica salva em lugar nenhum — guarde bem.");
     Ok(identity)
 }
 
@@ -20008,6 +20030,8 @@ fn open_app() -> Result<()> {
     println!("  DB Universal — seus arquivos guardados");
     println!("========================================");
     println!();
+    println!("Preparando tudo, um instante...");
+    std::io::stdout().flush()?;
 
     let root = app_root_directory()?;
     std::env::set_current_dir(&root)
@@ -20045,23 +20069,34 @@ fn open_app() -> Result<()> {
     let vault = data.join("master-identity.vault");
     let identity = if !vault.exists() {
         println!();
-        println!("Crie sua senha master (pelo menos 12 caracteres).");
-        println!("Ela protege sua conta e não fica salva em lugar nenhum. Guarde bem!");
+        println!("Crie sua senha master (mínimo 12 caracteres).");
+        println!("É ela que protege sua conta — guarde bem, sem ela não dá pra recuperar.");
+        std::io::stdout().flush()?;
         loop {
             match identity_secure_init(&vault) {
                 Ok(identity) => break identity,
-                Err(error) => println!("{error:#}. Tente de novo."),
+                Err(error) => {
+                    println!("{error:#}. Vamos tentar de novo.");
+                    std::io::stdout().flush()?;
+                }
             }
         }
     } else {
-        println!("Digite sua senha master para abrir o DB Universal.");
+        println!();
+        println!("Bem-vindo de volta!");
+        std::io::stdout().flush()?;
         loop {
             match read_identity_vault(&vault) {
                 Ok(identity) => break identity,
-                Err(error) => println!("{error:#}. Tente de novo."),
+                Err(_) => {
+                    println!("Senha incorreta. Confira e tente de novo.");
+                    std::io::stdout().flush()?;
+                }
             }
         }
     };
+    println!("Senha certa! Abrindo sua loja no navegador...");
+    std::io::stdout().flush()?;
 
     // Porta ocupada por outro programa: escolhe a próxima livre.
     let mut chosen = None;
@@ -20085,8 +20120,8 @@ fn open_app() -> Result<()> {
     }
     let url = format!("http://127.0.0.1:{port}/");
     println!();
-    println!("A loja vai abrir sozinha no seu navegador: {url}");
-    println!("Se não abrir, copie esse endereço e cole no navegador.");
+    println!("Sua loja: {url}");
+    println!("Se não abrir sozinha, copie esse endereço e cole no navegador.");
     println!("Para fechar o programa, feche esta janela.");
     println!();
     if std::env::var_os("DB_UNIVERSAL_NO_BROWSER").is_none() {
