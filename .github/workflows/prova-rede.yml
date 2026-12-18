@@ -1,0 +1,35 @@
+name: Prova de rede real
+
+# PC temporário como terceiro nó: anuncia no quadro, sincroniza com o
+# nó alvo pelo caminho real, baixa só o conteúdo alvo conferindo hash
+# e fica vivo alguns minutos com um item de teste publicado.
+# O log é público: o script nunca imprime endereços IP.
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/prova-rede-trigger'
+
+permissions:
+  contents: read
+
+jobs:
+  prova:
+    name: Nó temporário x rede real
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Cache de compilação
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: prova-rede-${{ hashFiles('Cargo.lock') }}
+      - name: Compilar o DB Universal
+        run: cargo build --release
+      - name: Prova de rede (baixar do nó alvo + item de teste vivo)
+        run: python3 scripts/prova_rede_ci.py

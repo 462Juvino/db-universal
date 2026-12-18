@@ -1,0 +1,260 @@
+#!/usr/bin/env python3
+"""Prova de rede real do DB Universal a partir de um PC temporário (CI).
+
+Sobe um nó de teste, anuncia no quadro Firebase, publica um arquivo
+pequeno, sincroniza com o nó alvo pelo caminho real (furo/direto/relay),
+baixa SOMENTE o conteúdo alvo conferindo o hash de cada pedaço e fica
+vivo alguns minutos para o outro lado baixar o item de teste.
+
+Nunca imprime endereços IP (o log do CI é público): qualquer linha de
+log do programa passa por sanitização antes de aparecer.
+"""
+import hashlib
+import json
+import os
+import pathlib
+import re
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+BIN = ROOT / "target" / "release" / "db-fase0"
+WORK = ROOT / "target" / "prova-rede"
+BOARD = "https://db-universal-encontro-default-rtdb.firebaseio.com/rendezvous.json"
+TARGET_NODE_PREFIX = os.environ.get("PROVA_TARGET_NODE", "bc24d47e")
+TARGET_HASH_PREFIX = os.environ.get("PROVA_TARGET_HASH", "f0fd2f41")
+ALIVE_MINUTES = int(os.environ.get("PROVA_ALIVE_MINUTES", "12"))
+PORT = 17000
+BASE = f"http://127.0.0.1:{PORT}"
+
+IP_RE = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b")
+
+
+def log(msg):
+    print(f"[{time.strftime('%H:%M:%S', time.gmtime())}Z] {msg}", flush=True)
+
+
+def sanitize(text):
+    return IP_RE.sub("[ip]", text)
+
+
+def call(method, path, body=None, raw=False, timeout=90):
+    req = urllib.request.Request(
+        BASE + path,
+        data=json.dumps(body).encode() if body is not None else None,
+        method=method,
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            data = r.read()
+            return r.status, data if raw else json.loads(data or b"{}")
+    except urllib.error.HTTPError as e:
+        data = e.read()
+        try:
+            return e.code, data if raw else json.loads(data or b"{}")
+        except json.JSONDecodeError:
+            return e.code, data if raw else {}
+    except Exception as e:  # timeout, conexão recusada etc.
+        return 0, {"error": sanitize(str(e))}
+
+
+def board():
+    try:
+        with urllib.request.urlopen(BOARD, timeout=30) as r:
+            return json.loads(r.read() or b"{}") or {}
+    except Exception as e:
+        log(f"quadro inacessível: {sanitize(str(e))}")
+        return {}
+
+
+def alive_entry(entries, prefix):
+    now = time.time()
+    for node_id, entry in entries.items():
+        if node_id.startswith(prefix) and entry.get("expires_at", 0) > now:
+            return node_id, entry
+    return None, None
+
+
+def catalog_items():
+    code, data = call("GET", "/api/v1/catalog", timeout=30)
+    if code != 200:
+        return []
+    return data.get("items", [])
+
+
+def sync_once():
+    code, data = call("POST", "/local/v1/sync", {}, timeout=120)
+    report = data.get("report", {}) if isinstance(data, dict) else {}
+    numeric = {k: v for k, v in report.items() if isinstance(v, (int, float))}
+    return code, numeric
+
+
+def main():
+    WORK.mkdir(parents=True, exist_ok=True)
+    data_dir = WORK / "data"
+    data_dir.mkdir(exist_ok=True)
+    test_file = WORK / "Teste do PC temporario.txt"
+    test_file.write_text(
+        "Arquivo de teste do PC temporario do GitHub.\n"
+        "Se voce baixou isto na loja do DB Universal, a rede real funcionou!\n",
+        encoding="utf-8",
+    )
+    subprocess.run(
+        [str(BIN), "pack", str(test_file), "--output", str(data_dir / "package")],
+        check=True, capture_output=True, text=True,
+    )
+    subprocess.run(
+        [str(BIN), "identity", "--output", str(data_dir / "identity.json")],
+        check=True, capture_output=True, text=True,
+    )
+    own_node = json.loads((data_dir / "identity.json").read_text())["node_id"]
+    log(f"nó temporário criado: {own_node[:8]}")
+
+    env = dict(os.environ)
+    env["DB_UNIVERSAL_ENSURE_BOOTSTRAP"] = "1"
+    env["DB_UNIVERSAL_PORTMAP"] = "off"  # CI não tem roteador; furo é o caminho
+    log_file = open(WORK / "node.log", "w", encoding="utf-8")
+    proc = subprocess.Popen(
+        [str(BIN), "serve", str(data_dir / "package"),
+         "--bind", f"127.0.0.1:{PORT}",
+         "--identity", str(data_dir / "identity.json")],
+        stdout=log_file, stderr=subprocess.STDOUT, env=env,
+    )
+    try:
+        for _ in range(100):
+            code, _ = call("GET", "/api/v1/health", timeout=5)
+            if code == 200:
+                break
+            time.sleep(0.3)
+        else:
+            log("ERRO: nó temporário não subiu")
+            return 2
+        log("nó temporário no ar")
+
+        for nick in ("PC temporario GitHub", "PC-temporario-GitHub"):
+            code, _ = call("POST", "/local/v1/profile", {"nick": nick}, timeout=30)
+            log(f"perfil nick '{nick}': HTTP {code}")
+            if code == 200:
+                break
+
+        items = catalog_items()
+        own = [i for i in items if i.get("title", "").startswith("Teste do PC")]
+        if own:
+            code, _ = call("POST", "/local/v1/item-meta", {
+                "content_hash": own[0]["content_hash"],
+                "description": "Arquivo de teste do PC temporario do GitHub - pode baixar, Rafael!",
+                "category": "documento",
+            }, timeout=30)
+            log(f"descrição/categoria do item de teste: HTTP {code}")
+
+        # Espera anunciar no quadro e confirma o nó alvo vivo (sem IPs).
+        for _ in range(30):
+            entries = board()
+            _, own_entry = alive_entry(entries, own_node[:8])
+            _, target_entry = alive_entry(entries, TARGET_NODE_PREFIX)
+            if own_entry:
+                log(
+                    "anunciado no quadro: "
+                    f"{len(own_entry.get('candidates') or [])} candidate(s), "
+                    f"{len(own_entry.get('contents') or [])} conteúdo(s)"
+                )
+                break
+            time.sleep(2)
+        if target_entry:
+            log(
+                f"nó alvo {TARGET_NODE_PREFIX} vivo no quadro: "
+                f"{len(target_entry.get('candidates') or [])} candidate(s), "
+                f"{len(target_entry.get('contents') or [])} conteúdo(s)"
+            )
+        else:
+            log(f"AVISO: nó alvo {TARGET_NODE_PREFIX} não está vivo no quadro agora")
+
+        log("NO TEMPORARIO VIVO - item 'Teste do PC temporario.txt' publicado")
+
+        # Sincroniza até o catálogo trazer o conteúdo alvo.
+        target_item = None
+        for attempt in range(1, 19):
+            code, report = sync_once()
+            items = catalog_items()
+            found = [i for i in items
+                     if i.get("content_hash", "").startswith(TARGET_HASH_PREFIX)]
+            log(
+                f"sync {attempt}: HTTP {code}, report={report}, "
+                f"catálogo com {len(items)} item(ns), alvo={'sim' if found else 'não'}"
+            )
+            if found:
+                target_item = found[0]
+                break
+            time.sleep(8)
+
+        proof_ok = False
+        if target_item:
+            content_hash = target_item["content_hash"]
+            log(f"alvo no catálogo: título={target_item.get('title')!r} "
+                f"hash={content_hash[:12]}...")
+            code, manifest = call(
+                "GET", f"/api/v1/manifest?content_hash={content_hash}", timeout=60)
+            chunks = manifest.get("chunks", 0)
+            chunk_hashes = manifest.get("chunk_hashes", [])
+            log(f"manifesto: HTTP {code}, {chunks} pedaço(s)")
+            if code == 200 and 0 < chunks <= 64 and len(chunk_hashes) == chunks:
+                data = b""
+                ok = True
+                for index in range(chunks):
+                    code, chunk = call(
+                        "GET",
+                        f"/api/v1/chunks/{index}?content_hash={content_hash}",
+                        raw=True, timeout=120)
+                    digest = hashlib.sha256(chunk).hexdigest() if code == 200 else ""
+                    log(f"pedaço {index}: HTTP {code}, {len(chunk)} bytes, "
+                        f"hash {'confere' if digest == chunk_hashes[index] else 'NÃO confere'}")
+                    if code != 200 or digest != chunk_hashes[index]:
+                        ok = False
+                        break
+                    data += chunk
+                if ok:
+                    proof_ok = True
+                    log(f"PROVA_OK baixou {len(data)} bytes em {chunks} pedaço(s), "
+                        f"hash de todos confere, sha256 do arquivo "
+                        f"{hashlib.sha256(data).hexdigest()[:16]}...")
+            else:
+                log("ERRO: manifesto inesperado, download não tentado")
+        else:
+            log("PROVA_FALHOU catálogo do alvo não chegou após as tentativas")
+
+        # Linhas do programa sobre o caminho, sanitizadas (sem IP).
+        try:
+            lines = (WORK / "node.log").read_text(encoding="utf-8", errors="replace")
+            interesting = [
+                sanitize(line) for line in lines.splitlines()
+                if any(k in line.lower() for k in
+                       ("punch", "relay", "sync", "peer", "rendezvous", "presence"))
+            ]
+            for line in interesting[-15:]:
+                log(f"node: {line[:200]}")
+        except OSError:
+            pass
+
+        # Fica vivo para o outro lado baixar o item de teste.
+        log(f"ficando vivo por {ALIVE_MINUTES} min para o download do item de teste")
+        for minute in range(1, ALIVE_MINUTES + 1):
+            time.sleep(60)
+            code, report = sync_once()
+            log(f"vivo há {minute} min (sync HTTP {code}, report={report})")
+        log("encerrando o nó temporário")
+        return 0 if proof_ok else 1
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        log_file.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
