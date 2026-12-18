@@ -601,6 +601,11 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0d1015;border:1px so
           <label style="display:block;margin-top:10px;text-align:left"><b>Categoria</b> — cataloga na loja e entra sozinho na coleção da categoria (ex.: jogo de Super Nintendo cai na coleção “Super Nintendo”)
            <select id="itemCategory" aria-label="Categoria do item" style="display:block;width:100%;margin-top:6px"><option value="">Sem categoria</option></select></label>
           <p class="meta" id="categoryHint" style="margin:6px 0 0"></p>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px">
+           <input id="newCategoryName" type="text" maxlength="60" placeholder="Faltou uma categoria? Ex.: Jogo de Atari 2600" aria-label="Nome da categoria nova" style="flex:1;min-width:220px">
+           <button id="proposeCategory" type="button">Pedir categoria nova</button>
+          </div>
+          <p class="meta" style="margin:6px 0 0">Categoria nova entra com aprovação dos ADMs votando — se você é ADM, entra na hora.</p>
         </div>
       </div>
     </div>
@@ -948,14 +953,18 @@ function coverHtml(item,cls=""){
 }
 function prettyName(name){return name.replace(/\.[^.]+$/,"").replace(/[-_]+/g," ").trim()||name}
 // Categorias da loja (mesma lista fechada do programa; ele valida e assina).
-const CATEGORIES=[["snes","Jogo de Super Nintendo"],["mega-drive","Jogo de Mega Drive"],["n64","Jogo de Nintendo 64"],["playstation","Jogo de PlayStation"],["ps2","Jogo de PS2"],["ps4","Jogo de PS4"],["pc-game","Jogo de PC"],["program","Programa de computador"],["movie","Filme"],["series","Série"],["music","Música"],["book","Livro"],["other","Outro"]];
-function fillCategorySelect(el){if(!el)return;for(const[id,label]of CATEGORIES){const o=document.createElement("option");o.value=id;o.textContent=label;el.appendChild(o)}}
-["#categoryFilter","#itemCategory","#collectionCategory","#editCategory"].forEach(sel=>fillCategorySelect($(sel)));
+let CATEGORIES=[["nes","Jogo de Nintendo (NES)"],["snes","Jogo de Super Nintendo"],["gameboy","Jogo de Game Boy"],["gba","Jogo de Game Boy Advance"],["n64","Jogo de Nintendo 64"],["gamecube","Jogo de GameCube"],["wii","Jogo de Wii"],["switch","Jogo de Nintendo Switch"],["mega-drive","Jogo de Mega Drive"],["saturn","Jogo de Sega Saturn"],["dreamcast","Jogo de Dreamcast"],["playstation","Jogo de PlayStation"],["ps2","Jogo de PS2"],["ps3","Jogo de PS3"],["ps4","Jogo de PS4"],["ps5","Jogo de PS5"],["psp","Jogo de PSP"],["psvita","Jogo de PS Vita"],["xbox","Jogo de Xbox clássico"],["xbox360","Jogo de Xbox 360"],["xbox-one","Jogo de Xbox One"],["xbox-series","Jogo de Xbox Series"],["arcade","Jogo de fliperama (arcade)"],["pc-game","Jogo de PC"],["android","Jogo ou app de Android"],["program","Programa de computador"],["movie","Filme"],["series","Série"],["anime","Anime"],["music","Música"],["book","Livro"],["course","Curso ou aula"],["document","Documento"],["photo","Foto ou imagem"],["other","Outro"]];
+function fillCategorySelect(el){if(!el)return;const keep=el.value;el.querySelectorAll("option:not(:first-child)").forEach(o=>o.remove());for(const[id,label]of CATEGORIES){const o=document.createElement("option");o.value=id;o.textContent=label;el.appendChild(o)}el.value=keep}
+function fillAllCategorySelects(){["#categoryFilter","#itemCategory","#collectionCategory","#editCategory"].forEach(sel=>fillCategorySelect($(sel)))}
+fillAllCategorySelects();
+// Categorias aprovadas pela governança chegam do programa e entram
+// no seletor/filtro sem precisar atualizar a página na mão.
+async function loadCategories(){try{const r=await getJson("/local/v1/categories");if(r.categories&&r.categories.length){CATEGORIES=r.categories.map(c=>[c.id,c.label]);fillAllCategorySelects()}}catch{}}
 function categoryLabel(id){const found=CATEGORIES.find(([known])=>known===id);return found?found[1]:""}
 // Sugestão pelo nome/extensão: a pessoa confirma ou troca antes de valer.
 function suggestCategory(name){
  const lower=String(name||"").toLowerCase(),ext=lower.split(".").pop();
- const byExt={sfc:"snes",smc:"snes",gen:"mega-drive",smd:"mega-drive",z64:"n64",n64:"n64",v64:"n64",pkg:"ps4",mp4:"movie",mkv:"movie",avi:"movie",mov:"movie",webm:"movie",mp3:"music",flac:"music",ogg:"music",m4a:"music",wav:"music",epub:"book",mobi:"book",pdf:"book",msi:"program",deb:"program",appimage:"program"};
+ const byExt={nes:"nes",sfc:"snes",smc:"snes",gb:"gameboy",gbc:"gameboy",gba:"gba",gen:"mega-drive",smd:"mega-drive",z64:"n64",n64:"n64",v64:"n64",wbfs:"wii",nsp:"switch",xci:"switch",pkg:"ps4",apk:"android",mp4:"movie",mkv:"movie",avi:"movie",mov:"movie",webm:"movie",mp3:"music",flac:"music",ogg:"music",m4a:"music",wav:"music",epub:"book",mobi:"book",pdf:"book",msi:"program",deb:"program",appimage:"program"};
  if(byExt[ext])return byExt[ext];
  for(const[needle,id]of[["super nintendo","snes"],["snes","snes"],["mega drive","mega-drive"],["nintendo 64","n64"],["playstation 4","ps4"],["ps4","ps4"],["playstation 2","ps2"],["ps2","ps2"],["playstation","playstation"],["psx","playstation"]])
   if(lower.includes(needle))return id;
@@ -1007,6 +1016,7 @@ function bindActions(){
  document.querySelectorAll("[data-pause-download]").forEach(b=>b.onclick=e=>{e.stopPropagation();const d=downloads.get(b.dataset.pauseDownload);if(d){d.paused=true;draw()}});
  document.querySelectorAll("[data-resume]").forEach(b=>b.onclick=e=>{e.stopPropagation();const d=downloads.get(b.dataset.resume);if(d){d.paused=false;runDownload(b.dataset.resume)}});
  document.querySelectorAll("[data-edit-meta]").forEach(b=>b.onclick=e=>{e.stopPropagation();openEditMeta(b.dataset.editMeta)});
+ document.querySelectorAll("[data-delete-item]").forEach(b=>b.onclick=async e=>{e.stopPropagation();const hash=b.dataset.deleteItem;const item=items.find(x=>x.content_hash===hash);const ok=await showConfirm("Apagar da rede?","“"+(item?prettyName(item.title):"Este item")+"” some do catálogo pra todo mundo e as cópias param de ser servidas. O arquivo original neste PC NÃO é apagado.","Apagar da rede");if(!ok)return;try{await localPost("/local/v1/item/delete",{content_hash:hash});toast("Item apagado da rede ✓ O arquivo original continua neste PC.");refresh()}catch(err){toast("Não consegui apagar: "+err.message)}});
  document.querySelectorAll("[data-open-item]").forEach(c=>{
   c.onclick=()=>openDetail(c.dataset.openItem);
   c.onkeydown=e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();openDetail(c.dataset.openItem)}};
@@ -1060,7 +1070,7 @@ function drawDetail(){
     ${progressHtml(item)}
    </div>
    <div>
-    <div class="detail-actions">${downloadAction(item)}${item.can_edit_meta?`<button data-edit-meta="${item.content_hash}" type="button">Editar capa, descrição e categoria</button>`:""}</div>
+    <div class="detail-actions">${downloadAction(item)}${item.can_edit_meta?`<button data-edit-meta="${item.content_hash}" type="button">Editar capa, descrição e categoria</button>`:""}${item.can_delete?`<button class="danger" data-delete-item="${item.content_hash}" type="button">Apagar da rede</button>`:""}</div>
     <div class="panel"><h3>Detalhes</h3><dl class="kv">
      <dt>Arquivo</dt><dd>${esc(item.title)}</dd>
      <dt>Tamanho</dt><dd>${bytes(item.size)}</dd>
@@ -1124,7 +1134,7 @@ function drawLibrary(){
    ${rateHtml(item)}
    <p class="meta">${item.downloads||0} download(s) neste computador · ${item.copies_on_network||0} cópia(s) na rede (meta ${item.replica_target||3})${item.auto_replica?" · cópia automática neste PC":""}</p>
    ${progressHtml(item)}
-   <div class="card-actions" style="max-width:420px">${downloadAction(item)}${item.can_edit_meta?`<button data-edit-meta="${item.content_hash}" type="button">Editar capa, descrição e categoria</button>`:""}</div>
+   <div class="card-actions" style="max-width:420px">${downloadAction(item)}${item.can_edit_meta?`<button data-edit-meta="${item.content_hash}" type="button">Editar capa, descrição e categoria</button>`:""}${item.can_delete?`<button class="danger" data-delete-item="${item.content_hash}" type="button">Apagar da rede</button>`:""}</div>
   </div></div>`;
 }
 function drawStoreExtras(list,searching){
@@ -1330,7 +1340,7 @@ function drawStatus(){
 
 // Administração e votação (linguagem simples, transparência pra todos).
 let adminData=null;
-const adminKindLabel={add_adm:"Adicionar ADM",remove_adm:"Remover ADM",tombstone:"Despublicar item",change_rule:"Mudar regra",ban_user:"Banir usuário da rede",unban_user:"Desbanir usuário"};
+const adminKindLabel={add_adm:"Adicionar ADM",remove_adm:"Remover ADM",tombstone:"Despublicar item",change_rule:"Mudar regra",ban_user:"Banir usuário da rede",unban_user:"Desbanir usuário",add_category:"Nova categoria"};
 const adminStatusLabel={open:"em votação",applied:"aprovada e aplicada ✓",rejected:"não aprovada",expired:"prazo acabou"};
 function adminDate(ts){return new Date(ts*1000).toLocaleString("pt-BR")}
 function drawAdmin(){
@@ -1854,7 +1864,7 @@ async function uploadSource(file){
  const show=()=>{
   const pct=file.size?Math.round(currentUpload.offset/file.size*100):100;
   $("#uploadFill").style.width=pct+"%";
-  if(!currentUpload.paused)$("#uploadLabel").textContent="Guardando “"+file.name+"” — "+bytes(currentUpload.offset)+" de "+bytes(file.size)+" ("+pct+"%)";
+  if(!currentUpload.paused)$("#uploadLabel").textContent="Guardando “"+(file.label||file.name)+"” — "+bytes(currentUpload.offset)+" de "+bytes(file.size)+" ("+pct+"%)";
  };
  show();
  while(currentUpload.offset<file.size){
@@ -1878,7 +1888,7 @@ async function uploadSource(file){
   currentUpload.offset=data.received;show();
  }
  if(currentUpload.cancelled){notice("Envio de “"+file.name+"” cancelado e o que tinha sido enviado foi limpo.","");return null}
- $("#uploadLabel").textContent="Conferindo e colocando na biblioteca…";
+ $("#uploadLabel").textContent="Conferindo os pedaços e colocando na biblioteca (pasta grande leva um tempo, sem cópia extra)…";
  return localPost("/local/v1/upload/finish?upload_id="+encodeURIComponent(currentUpload.uploadId));
 }
 
@@ -1893,7 +1903,7 @@ async function uploadFolder(name,entries){
  const indexEntries=entries.map(e=>{
   const size=e.file?e.file.size:0;let offset=0;
   if(e.file){if(size>=CHUNK)cursor=Math.ceil(cursor/CHUNK)*CHUNK;offset=cursor;cursor+=size}
-  return {path:e.path,kind:e.file?"file":"dir",size,sha256:"",offset};
+  return {path:e.path,kind:e.file?"file":"dir",size,sha256:"0".repeat(64),offset};
  });
  const index={name,entries:indexEntries};
  const headerJson=new TextEncoder().encode(JSON.stringify(index));
@@ -1924,7 +1934,8 @@ async function uploadFolder(name,entries){
   }
   return new Blob(parts);
  };
- return uploadSource({name,kind:"folder",size:total,slice});
+ const fileCount=entries.filter(e=>e.file).length;
+ return uploadSource({name,kind:"folder",size:total,slice,label:name+" ("+fileCount+" arquivo(s))"});
 }
 function entriesFromFileList(files){
  const list=[...files];if(!list.length)return null;
@@ -2807,7 +2818,18 @@ document.addEventListener("keydown",e=>{
 $("#search").addEventListener("input",()=>showScreen("loja"));
 showScreen("loja");
 
+$("#proposeCategory").onclick=async()=>{
+ const label=$("#newCategoryName").value.trim();
+ if(!label){toast("Escreva o nome da categoria nova.");return}
+ try{
+  const r=await localPost("/local/v1/categories/propose",{label});
+  $("#newCategoryName").value="";
+  if(r.status==="applied"){await loadCategories();$("#itemCategory").value=r.category_id||"";toast("Categoria criada ✓ Já está na lista.")}
+  else toast("Pedido enviado ✓ Os ADMs votam na tela Administração; quando aprovarem, ela aparece na lista.");
+ }catch(err){toast("Não consegui pedir a categoria: "+err.message)}
+};
 refresh(true);
+loadCategories();
 loadMyProfile();
 checkUpdate(false);
 maybeShowDonate();

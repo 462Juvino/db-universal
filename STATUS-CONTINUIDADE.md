@@ -1,5 +1,35 @@
 # DB Universal — Status de Continuidade
 
+## 2026-12-18 — v0.5.7 (não publicada)
+- Categorias (Rafael: faltam muitas): lista inicial de 13 -> 35
+  (NES, Game Boy, GBA, GameCube, Wii, Switch, Saturn, Dreamcast,
+  PS3/PS5/PSP/PS Vita, Xbox clássico/360/One/Series, fliperama,
+  Android, série, anime, curso, documento, foto...). Campo "Pedir
+  categoria nova" na tela Adicionar: usuário comum propõe e os ADMs
+  votam na Administração (governança existente, proposta assinada
+  add_category); ADM/fundador cria direto. Categoria aprovada
+  sincroniza assinada pra rede e aparece no seletor/filtro/coleção
+  automática; categoria forjada sem aprovação é recusada.
+- Pasta gigante de 200 GB não subia (modo duplicar): finalizar
+  juntava o fluxo + normalizado + reempacotado (~3x o tamanho em
+  disco). Agora finaliza nos próprios pedaços: hash de cada arquivo
+  lendo em fluxo, cabeçalho reescrito no lugar (tela reserva o espaço
+  do hash), sem cópia extra e memória constante. Erro de espaço em
+  GB com saída simples (outro disco ou modo original); progresso
+  mostra arquivos e GB. Modo original já era sem cópia.
+- "Apagar da rede" (Rafael: onde remove o que publicou?): botão
+  vermelho no detalhe do item e na Biblioteca, só pra quem publicou
+  ou ADM, com confirmação simples. Tombstone assinado sincroniza:
+  some do catálogo pra todo mundo e cópias param de ser servidas;
+  arquivo original no PC não é apagado. Dono não-ADM agora também é
+  aceito como assinante válido do tombstone na rede.
+- Testes: cargo 109/109 (novos: categoria usuário/ADM/sync/forjada,
+  apagar dono/ADM/não-dono/sync, pasta esparsa ~300 MB finaliza sem
+  cópia extra), JS OK, regressões CATEGORY_OK, FOLDER_TRANSFER_DEDUP,
+  ADD_FLOW_OK, ORIGINAL_OK, ADMIN_UI_OK, TOMBSTONE_REGRESSION=OK,
+  SYNC_OK, COVER_OK. Não testado no Windows/PC do Rafael nem com
+  200 GB reais. Próxima release: v0.5.7 (aguarda aprovação).
+
 ## 2026-12-18 — v0.5.6 (não publicada)
 - Adicionar em 3 passos (Rafael: "não encontro botão de submeter"):
   escolher/arrastar/colar caminho só PREPARA o item (nome, tamanho,

@@ -548,6 +548,9 @@ struct CatalogItem {
     cover_url: Option<String>,
     #[serde(default)]
     can_edit_meta: bool,
+    // Botão "Apagar da rede": só quem publicou ou ADM vê.
+    #[serde(default)]
+    can_delete: bool,
     // Categoria catalogada por quem publicou (assinada junto da capa):
     // id estável + rótulo em português pra tela filtrar e selar.
     #[serde(default)]
@@ -882,20 +885,82 @@ fn verify_rating(record: &RatingRecord) -> Result<()> {
 /// categoria fora dela é recusada na verificação, então ninguém inventa
 /// categoria nem bagunça o filtro dos outros.
 const ITEM_CATEGORIES: &[(&str, &str, &str)] = &[
+    ("nes", "Jogo de Nintendo (NES)", "NES"),
     ("snes", "Jogo de Super Nintendo", "Super Nintendo"),
-    ("mega-drive", "Jogo de Mega Drive", "Mega Drive"),
+    ("gameboy", "Jogo de Game Boy", "Game Boy"),
+    ("gba", "Jogo de Game Boy Advance", "GBA"),
     ("n64", "Jogo de Nintendo 64", "Nintendo 64"),
+    ("gamecube", "Jogo de GameCube", "GameCube"),
+    ("wii", "Jogo de Wii", "Wii"),
+    ("switch", "Jogo de Nintendo Switch", "Switch"),
+    ("mega-drive", "Jogo de Mega Drive", "Mega Drive"),
+    ("saturn", "Jogo de Sega Saturn", "Saturn"),
+    ("dreamcast", "Jogo de Dreamcast", "Dreamcast"),
     ("playstation", "Jogo de PlayStation", "PlayStation"),
     ("ps2", "Jogo de PS2", "PS2"),
+    ("ps3", "Jogo de PS3", "PS3"),
     ("ps4", "Jogo de PS4", "PS4"),
+    ("ps5", "Jogo de PS5", "PS5"),
+    ("psp", "Jogo de PSP", "PSP"),
+    ("psvita", "Jogo de PS Vita", "PS Vita"),
+    ("xbox", "Jogo de Xbox clássico", "Xbox clássico"),
+    ("xbox360", "Jogo de Xbox 360", "Xbox 360"),
+    ("xbox-one", "Jogo de Xbox One", "Xbox One"),
+    ("xbox-series", "Jogo de Xbox Series", "Xbox Series"),
+    ("arcade", "Jogo de fliperama (arcade)", "Fliperama"),
     ("pc-game", "Jogo de PC", "Jogos de PC"),
+    ("android", "Jogo ou app de Android", "Android"),
     ("program", "Programa de computador", "Programas"),
     ("movie", "Filme", "Filmes"),
     ("series", "Série", "Séries"),
+    ("anime", "Anime", "Animes"),
     ("music", "Música", "Músicas"),
     ("book", "Livro", "Livros"),
+    ("course", "Curso ou aula", "Cursos"),
+    ("document", "Documento", "Documentos"),
+    ("photo", "Foto ou imagem", "Fotos"),
     ("other", "Outro", "Outros"),
 ];
+
+/// Id de categoria válido: slug curto (minúsculas, números e hífen).
+/// Categoria nova aprovada pela governança usa o mesmo formato; o que
+/// separa categoria aprovada de inventada é a aprovação, não o formato.
+fn valid_category_id(id: &str) -> bool {
+    (2..=40).contains(&id.len())
+        && !id.starts_with('-')
+        && !id.ends_with('-')
+        && id
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+/// Vira slug a partir do nome pedido ("Jogo de Atari 2600" -> id).
+fn category_slug(label: &str) -> String {
+    let mut out = String::new();
+    for c in label.chars() {
+        let folded = match c {
+            'á' | 'à' | 'â' | 'ã' | 'ä' | 'Á' | 'À' | 'Â' | 'Ã' => 'a',
+            'é' | 'è' | 'ê' | 'É' | 'È' | 'Ê' => 'e',
+            'í' | 'ì' | 'Í' | 'Ì' => 'i',
+            'ó' | 'ò' | 'ô' | 'õ' | 'Ó' | 'Ò' | 'Ô' | 'Õ' => 'o',
+            'ú' | 'ù' | 'Ú' | 'Ù' => 'u',
+            'ç' | 'Ç' => 'c',
+            'ñ' | 'Ñ' => 'n',
+            other => other.to_ascii_lowercase(),
+        };
+        if folded.is_ascii_alphanumeric() {
+            out.push(folded);
+        } else if !out.is_empty() && !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    out.trim_matches('-')
+        .chars()
+        .take(40)
+        .collect::<String>()
+        .trim_matches('-')
+        .to_string()
+}
 
 fn category_label(id: &str) -> Option<&'static str> {
     ITEM_CATEGORIES
@@ -917,10 +982,16 @@ fn suggest_category(name: &str) -> Option<&'static str> {
     let lower = name.to_ascii_lowercase();
     let ext = lower.rsplit('.').next().unwrap_or_default();
     let by_ext = match ext {
+        "nes" => Some("nes"),
         "sfc" | "smc" => Some("snes"),
+        "gb" | "gbc" => Some("gameboy"),
+        "gba" => Some("gba"),
         "gen" | "smd" => Some("mega-drive"),
         "z64" | "n64" | "v64" => Some("n64"),
+        "wbfs" => Some("wii"),
+        "nsp" | "xci" => Some("switch"),
         "pkg" => Some("ps4"),
+        "apk" => Some("android"),
         "mp4" | "mkv" | "avi" | "mov" | "webm" => Some("movie"),
         "mp3" | "flac" | "ogg" | "m4a" | "wav" => Some("music"),
         "epub" | "mobi" | "pdf" => Some("book"),
@@ -939,6 +1010,21 @@ fn suggest_category(name: &str) -> Option<&'static str> {
         ("ps4", "ps4"),
         ("playstation 2", "ps2"),
         ("ps2", "ps2"),
+        ("playstation 5", "ps5"),
+        ("ps5", "ps5"),
+        ("playstation 3", "ps3"),
+        ("ps3", "ps3"),
+        ("ps vita", "psvita"),
+        ("psp", "psp"),
+        ("xbox 360", "xbox360"),
+        ("xbox one", "xbox-one"),
+        ("xbox series", "xbox-series"),
+        ("gamecube", "gamecube"),
+        ("dreamcast", "dreamcast"),
+        ("saturn", "saturn"),
+        ("game boy advance", "gba"),
+        ("game boy", "gameboy"),
+        ("switch", "switch"),
         ("playstation", "playstation"),
         ("psx", "playstation"),
     ] {
@@ -997,8 +1083,8 @@ fn verify_item_meta(record: &ItemMeta) -> Result<()> {
     decode_hash(&record.content_hash, "content_hash")?;
     let public_key = decode_hash(&record.publisher, "publisher")?;
     if let Some(category) = &record.category {
-        if category_label(category).is_none() {
-            bail!("categoria fora da lista");
+        if !valid_category_id(category) {
+            bail!("categoria fora do formato");
         }
     }
     if record.description.chars().count() > DESCRIPTION_MAX_CHARS
@@ -2473,8 +2559,8 @@ fn validate_collection(record: &Collection, now: u64) -> Result<()> {
     }
     community_identity_ok(&record.author, &record.node_id)?;
     if let Some(filter) = &record.category_filter {
-        if category_label(filter).is_none() {
-            bail!("coleção com categoria fora da lista");
+        if !valid_category_id(filter) {
+            bail!("coleção com categoria fora do formato");
         }
     }
     let mut seen = std::collections::HashSet::new();
@@ -3910,7 +3996,7 @@ impl LocalControl {
                 .and_then(|bytes| serde_json::from_slice::<Vec<String>>(&bytes).ok())
                 .map(|list| {
                     list.into_iter()
-                        .filter(|id| id.is_empty() || category_label(id).is_some())
+                        .filter(|id| id.is_empty() || valid_category_id(id))
                         .collect()
                 });
         Arc::new(Self {
@@ -4283,6 +4369,40 @@ impl LocalControl {
         nodes.len()
     }
 
+    /// Todas as categorias que valem aqui: as de fábrica + as novas
+    /// aprovadas pela governança e já sincronizadas pra este PC.
+    fn all_categories(&self) -> Vec<(String, String, String)> {
+        let mut list: Vec<(String, String, String)> = ITEM_CATEGORIES
+            .iter()
+            .map(|(id, label, short)| (id.to_string(), label.to_string(), short.to_string()))
+            .collect();
+        if let Ok(admin) = self.admin.lock() {
+            if let Some(state) = admin.as_ref() {
+                for category in &state.categories {
+                    if !list.iter().any(|(id, _, _)| id == &category.id) {
+                        list.push((
+                            category.id.clone(),
+                            category.label.clone(),
+                            category.short.clone(),
+                        ));
+                    }
+                }
+            }
+        }
+        list
+    }
+
+    fn category_label_dyn(&self, id: &str) -> Option<String> {
+        self.all_categories()
+            .into_iter()
+            .find(|(known, _, _)| known == id)
+            .map(|(_, label, _)| label)
+    }
+
+    fn category_known(&self, id: &str) -> bool {
+        self.category_label_dyn(id).is_some()
+    }
+
     /// Categoria conhecida de um item (metadados assinados do dono).
     fn category_of(&self, content_hash: &str) -> String {
         self.item_meta(content_hash)
@@ -4309,7 +4429,8 @@ impl LocalControl {
             .ok()
             .and_then(|guard| guard.clone());
         let on = |id: &str| enabled.as_ref().is_none_or(|set| set.contains(id));
-        let mut list: Vec<serde_json::Value> = ITEM_CATEGORIES
+        let mut list: Vec<serde_json::Value> = self
+            .all_categories()
             .iter()
             .map(|(id, label, _)| serde_json::json!({"id": id, "label": label, "enabled": on(id)}))
             .collect();
@@ -4326,7 +4447,7 @@ impl LocalControl {
     /// na rodada de distribuição, só quando outra cópia existir.
     fn set_replica_categories(&self, enabled: Vec<String>) -> Result<()> {
         for id in &enabled {
-            if !id.is_empty() && category_label(id).is_none() {
+            if !id.is_empty() && !self.category_known(id) {
                 bail!("categoria desconhecida: {id}");
             }
         }
@@ -4976,8 +5097,23 @@ impl LocalControl {
         }
         // Botão de editar capa/descrição só pro publicador original;
         // quem guarda cópia não vê botão nenhum.
+        let i_am_admin = self
+            .admin
+            .lock()
+            .ok()
+            .and_then(|admin| {
+                admin
+                    .as_ref()
+                    .map(|state| admin_eligible(&state.governance, &self.public_key))
+            })
+            .unwrap_or(false);
         for item in &mut items {
             let originals = self.original_publishers(&item.content_hash);
+            item.can_delete = i_am_admin
+                || originals.contains(&self.public_key)
+                || (originals.is_empty()
+                    && !item.remote
+                    && item.publisher_public_key == self.public_key);
             if !originals.is_empty() {
                 let meta_mine_or_none = metas
                     .get(&item.content_hash)
@@ -4986,6 +5122,11 @@ impl LocalControl {
                 if !originals.contains(&item.publisher_public_key) {
                     item.publisher_public_key = originals[0].clone();
                 }
+            }
+        }
+        for item in &mut items {
+            if !item.category.is_empty() {
+                item.category_label = self.category_label_dyn(&item.category).unwrap_or_default();
             }
         }
         let auto = self.auto_replica_hashes();
@@ -6599,6 +6740,88 @@ impl LocalControl {
         }
     }
 
+    /// "Apagar da rede": quem publicou ou ADM despublica o item pra
+    /// todo mundo (tombstone assinado que sincroniza). Some do
+    /// catálogo e as cópias param de ser servidas; o arquivo original
+    /// no PC de quem publicou NÃO é apagado.
+    fn delete_item(
+        &self,
+        content_hash: &str,
+        reason: &str,
+        secret: &str,
+    ) -> Result<serde_json::Value> {
+        decode_hash(content_hash, "content_hash")?;
+        self.ensure_admin(secret)?;
+        if self.tombstoned_hashes().contains(content_hash) {
+            bail!("este item já foi apagado da rede");
+        }
+        let known = self.package_for_hash(Some(content_hash)).is_some()
+            || self.known_catalog_item(content_hash).is_some();
+        if !known {
+            bail!("item não encontrado neste computador nem no catálogo da rede");
+        }
+        let originals = self.original_publishers(content_hash);
+        let i_am_owner = originals.contains(&self.public_key)
+            || (originals.is_empty() && self.package_for_hash(Some(content_hash)).is_some());
+        let i_am_admin = self
+            .admin
+            .lock()
+            .ok()
+            .and_then(|admin| {
+                admin
+                    .as_ref()
+                    .map(|state| admin_eligible(&state.governance, &self.public_key))
+            })
+            .unwrap_or(false);
+        if !i_am_owner && !i_am_admin {
+            bail!("só quem publicou este item ou um ADM pode apagar ele da rede");
+        }
+        let reason = if reason.trim().is_empty() {
+            if i_am_owner {
+                "apagado por quem publicou"
+            } else {
+                "apagado por um ADM"
+            }
+        } else {
+            reason.trim()
+        };
+        let mut record = Tombstone {
+            version: "db-tombstone/1".into(),
+            tombstone_id: String::new(),
+            policy_id: "db-admin".into(),
+            content_hash: content_hash.to_string(),
+            reason: reason.to_string(),
+            created_at: now_secs(),
+            signer: self.public_key.clone(),
+            signature: String::new(),
+        };
+        record.tombstone_id = tombstone_id(&record);
+        record.signature = sign_with(secret, &tombstone_payload(&record))?;
+        verify_tombstone(&record)?;
+        {
+            let mut admin = self
+                .admin
+                .lock()
+                .map_err(|_| anyhow::anyhow!("administração bloqueada"))?;
+            let state = admin.as_mut().context("administração indisponível")?;
+            if !state
+                .tombstones
+                .iter()
+                .any(|item| item.content_hash == content_hash)
+            {
+                state.tombstones.push(record);
+            }
+            self.persist_admin(state);
+        }
+        self.cleanup_tombstoned_auto_replicas();
+        Ok(serde_json::json!({
+            "ok": true,
+            "content_hash": content_hash,
+            "deleted": true,
+            "note": "Item apagado da rede: some do catálogo pra todo mundo e as cópias param de ser servidas. O arquivo original neste PC não foi apagado.",
+        }))
+    }
+
     fn tombstoned_hashes(&self) -> std::collections::HashSet<String> {
         self.admin
             .lock()
@@ -6756,8 +6979,8 @@ impl LocalControl {
             bail!("capa não tem capa");
         }
         if let Some(Some(id)) = &category {
-            if category_label(id).is_none() {
-                bail!("escolha uma categoria da lista");
+            if !self.category_known(id) {
+                bail!("escolha uma categoria da lista (categoria nova precisa ser aprovada antes)");
             }
         }
         let existing = self
@@ -6823,6 +7046,11 @@ impl LocalControl {
     /// outro publicador não substitui a atual.
     fn import_item_meta(&self, record: ItemMeta, cover_bytes: Option<Vec<u8>>) -> Result<ItemMeta> {
         verify_item_meta(&record)?;
+        if let Some(category) = &record.category {
+            if !self.category_known(category) {
+                bail!("categoria ainda não aprovada/conhecida neste computador");
+            }
+        }
         // Item local ou conhecido pela rede: capa/descrição valem pros dois.
         let package = self.package_for_hash(Some(&record.content_hash));
         if package.is_none() && self.known_catalog_item(&record.content_hash).is_none() {
@@ -6977,6 +7205,7 @@ fn catalog_item(
             })
         }),
         can_edit_meta: meta.is_none_or(|m| m.publisher == my_public_key),
+        can_delete: false,
         category: meta.and_then(|m| m.category.clone()).unwrap_or_default(),
         category_label: meta
             .and_then(|m| m.category.as_deref())
@@ -7075,6 +7304,7 @@ fn remote_catalog_item(
                 .map(|_| format!("/api/v1/cover?content_hash={}", record.content_hash))
         }),
         can_edit_meta: meta.is_some_and(|m| m.publisher == my_public_key),
+        can_delete: false,
         category: meta.and_then(|m| m.category.clone()).unwrap_or_default(),
         category_label: meta
             .and_then(|m| m.category.as_deref())
@@ -11353,6 +11583,14 @@ struct AdminProposal {
     reason: Option<String>,
     new_threshold: Option<u32>,
     new_rules: Option<String>,
+    // Categoria nova proposta (kind = add_category). Ausentes nas
+    // propostas antigas, então o payload assinado delas não muda.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    category_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    category_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    category_short: Option<String>,
     created_at: u64,
     expires_at: u64,
     proposer: String,
@@ -11378,6 +11616,18 @@ struct AdminDecision {
     signature: String,
 }
 
+/// Categoria criada pela comunidade e aprovada pela governança
+/// (proposta add_category aplicada). Mora no estado de administração
+/// e sincroniza assinada junto das propostas que a aprovaram.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+struct CustomCategory {
+    id: String,
+    label: String,
+    short: String,
+    created_at: u64,
+    proposer: String,
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 struct AdminState {
     version: String,
@@ -11386,6 +11636,8 @@ struct AdminState {
     proposals: Vec<AdminProposal>,
     history: Vec<AdminDecision>,
     tombstones: Vec<Tombstone>,
+    #[serde(default)]
+    categories: Vec<CustomCategory>,
 }
 
 fn admin_proposal_payload(proposal: &AdminProposal) -> Result<Vec<u8>> {
@@ -11451,11 +11703,42 @@ fn admin_voter_total(governance: &NetworkGovernance) -> u32 {
     }
 }
 
+fn validate_category_proposal_fields(proposal: &AdminProposal) -> Result<()> {
+    let id = proposal.category_id.as_deref().unwrap_or_default();
+    let label = proposal
+        .category_label
+        .as_deref()
+        .unwrap_or_default()
+        .trim();
+    let short = proposal
+        .category_short
+        .as_deref()
+        .unwrap_or_default()
+        .trim();
+    if !valid_category_id(id)
+        || label.is_empty()
+        || label.chars().count() > 60
+        || short.is_empty()
+        || short.chars().count() > 40
+        || label.chars().any(|c| c.is_control())
+        || short.chars().any(|c| c.is_control())
+    {
+        bail!("categoria proposta fora do formato");
+    }
+    Ok(())
+}
+
 fn validate_admin_proposal(proposal: &AdminProposal, governance: &NetworkGovernance) -> Result<()> {
     if proposal.version != "db-admin-proposal/1"
         || !matches!(
             proposal.kind.as_str(),
-            "add_adm" | "remove_adm" | "tombstone" | "change_rule" | "ban_user" | "unban_user"
+            "add_adm"
+                | "remove_adm"
+                | "tombstone"
+                | "change_rule"
+                | "ban_user"
+                | "unban_user"
+                | "add_category"
         )
         || proposal.title.trim().is_empty()
         || proposal.title.len() > 160
@@ -11518,9 +11801,14 @@ fn validate_admin_proposal(proposal: &AdminProposal, governance: &NetworkGoverna
                 bail!("mudança de regra vazia");
             }
         }
+        "add_category" => {
+            validate_category_proposal_fields(proposal)?;
+        }
         _ => unreachable!(),
     }
-    if !admin_eligible(governance, &proposal.proposer) {
+    // Categoria nova qualquer pessoa pode propor; quem aprova são os
+    // ADMs votando. As outras propostas continuam só de ADM.
+    if proposal.kind != "add_category" && !admin_eligible(governance, &proposal.proposer) {
         bail!("quem propôs não é ADM");
     }
     verify_signed(
@@ -11596,6 +11884,30 @@ fn validate_admin_state(state: &AdminState) -> Result<()> {
     for tombstone in &state.tombstones {
         verify_tombstone(tombstone)?;
     }
+    // Categoria customizada só vale com a proposta aprovada que a
+    // criou (assinada + votos dos ADMs no mesmo estado).
+    let mut category_ids = std::collections::HashSet::new();
+    for category in &state.categories {
+        if !valid_category_id(&category.id)
+            || category_label(&category.id).is_some()
+            || !category_ids.insert(category.id.as_str())
+        {
+            bail!("categoria customizada inválida ou duplicada");
+        }
+        let needed = admin_needed(&state.governance);
+        let approved = state.proposals.iter().any(|proposal| {
+            proposal.kind == "add_category"
+                && proposal.category_id.as_deref() == Some(category.id.as_str())
+                && proposal.category_label.as_deref().map(str::trim) == Some(category.label.trim())
+                && (proposal.status == "applied"
+                    || proposal.votes.iter().filter(|v| v.approve).count() as u32 >= needed
+                    || (admin_eligible(&state.governance, &proposal.proposer)
+                        && proposal.votes.iter().any(|v| v.approve)))
+        });
+        if !approved {
+            bail!("categoria sem aprovação da governança");
+        }
+    }
     Ok(())
 }
 
@@ -11634,6 +11946,7 @@ impl LocalControl {
                 proposals: Vec::new(),
                 history: Vec::new(),
                 tombstones: Vec::new(),
+                categories: Vec::new(),
             };
             validate_admin_state(&state)?;
             self.persist_admin(&state);
@@ -11698,6 +12011,8 @@ impl LocalControl {
                     "reason": proposal.reason,
                     "new_threshold": proposal.new_threshold,
                     "new_rules": proposal.new_rules,
+                    "category_id": proposal.category_id,
+                    "category_label": proposal.category_label,
                     "created_at": proposal.created_at,
                     "expires_at": proposal.expires_at,
                     "status": proposal.status,
@@ -11763,6 +12078,46 @@ impl LocalControl {
         }))
     }
 
+    /// Pedir categoria nova: qualquer pessoa propõe e os ADMs votam;
+    /// se quem pede já é ADM/fundador, entra direto, sem votação
+    /// (pedido do Rafael: "caso seja ADM nem precisa solicitar").
+    fn propose_category(
+        &self,
+        label: &str,
+        short: &str,
+        proposer: &str,
+        secret: &str,
+    ) -> Result<AdminProposal> {
+        let label = label.trim();
+        let short = if short.trim().is_empty() {
+            label
+        } else {
+            short.trim()
+        };
+        let id = category_slug(label);
+        if !valid_category_id(&id) || label.chars().count() > 60 || short.chars().count() > 40 {
+            bail!("nome de categoria inválido: use um nome curto e claro");
+        }
+        if self.category_known(&id) {
+            bail!("essa categoria já existe na lista");
+        }
+        self.admin_propose_inner(
+            "add_category",
+            &format!("Nova categoria: {label}"),
+            "Categoria pedida pela comunidade pra catalogar itens na loja.",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some((id, label.to_string(), short.to_string())),
+            14,
+            proposer,
+            secret,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn admin_propose_as(
         &self,
@@ -11779,14 +12134,62 @@ impl LocalControl {
         proposer: &str,
         secret: &str,
     ) -> Result<AdminProposal> {
+        self.admin_propose_inner(
+            kind,
+            title,
+            details,
+            member_id,
+            member_key,
+            content_hash,
+            reason,
+            new_threshold,
+            new_rules,
+            None,
+            days,
+            proposer,
+            secret,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn admin_propose_inner(
+        &self,
+        kind: &str,
+        title: &str,
+        details: &str,
+        member_id: Option<String>,
+        member_key: Option<String>,
+        content_hash: Option<String>,
+        reason: Option<String>,
+        new_threshold: Option<u32>,
+        new_rules: Option<String>,
+        category: Option<(String, String, String)>,
+        days: u64,
+        proposer: &str,
+        secret: &str,
+    ) -> Result<AdminProposal> {
         self.ensure_admin(secret)?;
         let mut admin = self
             .admin
             .lock()
             .map_err(|_| anyhow::anyhow!("administração bloqueada"))?;
         let state = admin.as_mut().context("administração indisponível")?;
-        if !admin_eligible(&state.governance, proposer) {
+        let proposer_is_admin = admin_eligible(&state.governance, proposer);
+        if kind != "add_category" && !proposer_is_admin {
             bail!("só ADM pode criar proposta. Você pode acompanhar tudo por aqui, mas a votação é dos ADMs.");
+        }
+        if kind == "add_category" {
+            let (id, _, _) = category.as_ref().context("categoria não informada")?;
+            if category_label(id).is_some() || state.categories.iter().any(|item| &item.id == id) {
+                bail!("essa categoria já existe na lista");
+            }
+            if state.proposals.iter().any(|item| {
+                item.kind == "add_category"
+                    && item.status == "open"
+                    && item.category_id.as_deref() == Some(id.as_str())
+            }) {
+                bail!("já existe um pedido aberto pra essa categoria; os ADMs estão votando");
+            }
         }
         if kind == "remove_adm" {
             let target = member_id.as_deref().unwrap_or_default();
@@ -11847,6 +12250,9 @@ impl LocalControl {
             reason,
             new_threshold,
             new_rules,
+            category_id: category.as_ref().map(|(id, _, _)| id.clone()),
+            category_label: category.as_ref().map(|(_, label, _)| label.clone()),
+            category_short: category.as_ref().map(|(_, _, short)| short.clone()),
             created_at: now,
             expires_at: now + days.clamp(1, 30) * 86_400,
             proposer: proposer.into(),
@@ -11859,19 +12265,22 @@ impl LocalControl {
         proposal.proposal_id = hex_hash(hash(&admin_proposal_payload(&proposal)?));
         proposal.signature = sign_with(secret, &admin_proposal_payload(&proposal)?)?;
         // Quem propõe já vota a favor (assinado), como numa assembleia.
-        let mut vote = CouncilVote {
-            voter: proposer.into(),
-            approve: true,
-            signature: String::new(),
-        };
-        sign_council_vote(&mut vote, &proposal.proposal_id, secret)?;
-        proposal.votes.push(vote);
+        // Usuário comum pedindo categoria não vota: só ADM vota.
+        if proposer_is_admin {
+            let mut vote = CouncilVote {
+                voter: proposer.into(),
+                approve: true,
+                signature: String::new(),
+            };
+            sign_council_vote(&mut vote, &proposal.proposal_id, secret)?;
+            proposal.votes.push(vote);
+        }
         validate_admin_proposal(&proposal, &state.governance)?;
         let proposal_id = proposal.proposal_id.clone();
         state.proposals.push(proposal);
         self.persist_admin(state);
         drop(admin);
-        // No modo fundador o voto do master já é o quórum: aplica já.
+        // Fundador, ou ADM pedindo categoria: aplica já, sem esperar.
         let _ = self.admin_maybe_apply(&proposal_id, proposer, secret);
         let admin = self
             .admin
@@ -11970,7 +12379,15 @@ impl LocalControl {
         if state.proposals[index].status != "open" {
             return Ok(false);
         }
-        let needed = admin_needed(&state.governance);
+        // Categoria pedida por ADM/fundador entra direto (o voto dele
+        // basta); pedida por usuário comum precisa do quórum dos ADMs.
+        let direct_category = state.proposals[index].kind == "add_category"
+            && admin_eligible(&state.governance, &state.proposals[index].proposer);
+        let needed = if direct_category {
+            1
+        } else {
+            admin_needed(&state.governance)
+        };
         let total = admin_voter_total(&state.governance);
         let approvals = state.proposals[index]
             .votes
@@ -12130,6 +12547,36 @@ impl LocalControl {
                 } else {
                     "usuário desbanido por votação".into()
                 })
+            }
+            "add_category" => {
+                validate_category_proposal_fields(&proposal)?;
+                let id = proposal.category_id.clone().unwrap_or_default();
+                if category_label(&id).is_some()
+                    || state.categories.iter().any(|item| item.id == id)
+                {
+                    bail!("essa categoria já existe na lista");
+                }
+                state.categories.push(CustomCategory {
+                    id: id.clone(),
+                    label: proposal
+                        .category_label
+                        .clone()
+                        .unwrap_or_default()
+                        .trim()
+                        .into(),
+                    short: proposal
+                        .category_short
+                        .clone()
+                        .unwrap_or_default()
+                        .trim()
+                        .into(),
+                    created_at: now,
+                    proposer: proposal.proposer.clone(),
+                });
+                Ok(format!(
+                    "categoria nova na loja: {}",
+                    proposal.category_label.as_deref().unwrap_or_default()
+                ))
             }
             "change_rule" => {
                 if let Some(threshold) = proposal.new_threshold {
@@ -13523,6 +13970,8 @@ struct SyncAdmin {
     history: Vec<AdminDecision>,
     #[serde(default)]
     tombstones: Vec<Tombstone>,
+    #[serde(default)]
+    categories: Vec<CustomCategory>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
@@ -13918,7 +14367,7 @@ impl LocalControl {
             .map(str::trim)
             .filter(|value| !value.is_empty());
         if let Some(filter) = category_filter {
-            if category_label(filter).is_none() {
+            if !self.category_known(filter) {
                 bail!("escolha uma categoria da lista pra coleção");
             }
         }
@@ -14377,7 +14826,7 @@ impl LocalControl {
                 continue;
             }
             if let Some(category) = &meta.category {
-                if category_label(category).is_some() {
+                if self.category_known(category) {
                     by_category
                         .entry(category.clone())
                         .or_default()
@@ -14456,15 +14905,15 @@ impl LocalControl {
                 value["automatic"] = serde_json::json!(false);
                 if let Some(filter) = &record.category_filter {
                     value["category_filter_label"] =
-                        serde_json::json!(category_label(filter).unwrap_or_default());
+                        serde_json::json!(self.category_label_dyn(filter).unwrap_or_default());
                 }
                 value
             })
             .collect();
         // Coleções automáticas do sistema: uma por categoria com item
         // conhecido ("Super Nintendo" junta tudo que é SNES sozinha).
-        for (id, label, short) in ITEM_CATEGORIES {
-            if let Some(hashes) = by_category.get(*id) {
+        for (id, label, short) in self.all_categories() {
+            if let Some(hashes) = by_category.get(&id) {
                 if hashes.is_empty() {
                     continue;
                 }
@@ -14616,7 +15065,13 @@ fn validate_admin_proposal_signatures(proposal: &AdminProposal) -> Result<()> {
     if proposal.version != "db-admin-proposal/1"
         || !matches!(
             proposal.kind.as_str(),
-            "add_adm" | "remove_adm" | "tombstone" | "change_rule" | "ban_user" | "unban_user"
+            "add_adm"
+                | "remove_adm"
+                | "tombstone"
+                | "change_rule"
+                | "ban_user"
+                | "unban_user"
+                | "add_category"
         )
         || proposal.title.trim().is_empty()
         || proposal.title.len() > 160
@@ -14625,6 +15080,9 @@ fn validate_admin_proposal_signatures(proposal: &AdminProposal) -> Result<()> {
         || proposal.proposal_id != hex_hash(hash(&admin_proposal_payload(proposal)?))
     {
         bail!("proposta fora do formato");
+    }
+    if proposal.kind == "add_category" {
+        validate_category_proposal_fields(proposal)?;
     }
     verify_signed(
         &proposal.proposer,
@@ -14719,6 +15177,9 @@ impl LocalControl {
                 for tombstone in &state.tombstones {
                     have.push(sync_have_key("t", &tombstone.tombstone_id));
                 }
+                for category in &state.categories {
+                    have.push(sync_have_key("cat", &sync_digest(category)));
+                }
             }
         }
         if let Ok(records) = self.catalog_records.lock() {
@@ -14807,6 +15268,13 @@ impl LocalControl {
                     .tombstones
                     .iter()
                     .filter(|tombstone| missing("t", &tombstone.tombstone_id))
+                    .take(SYNC_MAX_PROPOSALS)
+                    .cloned()
+                    .collect();
+                admin.categories = state
+                    .categories
+                    .iter()
+                    .filter(|category| missing("cat", &sync_digest(category)))
                     .take(SYNC_MAX_PROPOSALS)
                     .cloned()
                     .collect();
@@ -15089,7 +15557,10 @@ impl LocalControl {
                 }
                 // Proposta aberta só de quem é ADM na governança atual;
                 // encerrada pode ser de quem já saiu (histórico).
-                if proposal.status == "open" && !admin_eligible(&governance, &proposal.proposer) {
+                if proposal.status == "open"
+                    && proposal.kind != "add_category"
+                    && !admin_eligible(&governance, &proposal.proposer)
+                {
                     report.invalid += 1;
                     continue;
                 }
@@ -15172,11 +15643,16 @@ impl LocalControl {
                 }
             }
             for tombstone in remote.tombstones.into_iter().take(SYNC_MAX_PROPOSALS) {
+                // Vale tombstone de ADM/fundador OU de quem publicou o
+                // item originalmente (dono apagando o que é dele).
                 let authorized = tombstone.signer == governance.master_public_key
                     || governance
                         .council
                         .iter()
-                        .any(|member| member.public_key == tombstone.signer);
+                        .any(|member| member.public_key == tombstone.signer)
+                    || self
+                        .original_publishers(&tombstone.content_hash)
+                        .contains(&tombstone.signer);
                 if !authorized || verify_tombstone(&tombstone).is_err() {
                     report.invalid += 1;
                     continue;
@@ -15188,6 +15664,67 @@ impl LocalControl {
                 {
                     state.tombstones.push(tombstone);
                 }
+            }
+            // Categorias aprovadas: só entra a que tem proposta aplicada
+            // (ou com quórum de votos dos ADMs) neste estado. Forjada
+            // sem aprovação é descartada.
+            for category in remote.categories.into_iter().take(SYNC_MAX_PROPOSALS) {
+                if state.categories.iter().any(|item| item.id == category.id) {
+                    continue;
+                }
+                let needed = admin_needed(&governance);
+                let approved = state.proposals.iter().any(|proposal| {
+                    proposal.kind == "add_category"
+                        && proposal.category_id.as_deref() == Some(category.id.as_str())
+                        && proposal.category_label.as_deref().map(str::trim)
+                            == Some(category.label.trim())
+                        && (proposal.status == "applied"
+                            || proposal.votes.iter().filter(|v| v.approve).count() as u32 >= needed
+                            || (admin_eligible(&governance, &proposal.proposer)
+                                && proposal.votes.iter().any(|v| v.approve)))
+                });
+                if approved
+                    && valid_category_id(&category.id)
+                    && category_label(&category.id).is_none()
+                {
+                    state.categories.push(category);
+                    report.proposals += 1;
+                } else {
+                    report.invalid += 1;
+                }
+            }
+            // Proposta de categoria com quórum que chegou por votos:
+            // materializa a categoria mesmo sem o registro dela.
+            let needed = admin_needed(&governance);
+            let materialize: Vec<CustomCategory> = state
+                .proposals
+                .iter()
+                .filter(|proposal| {
+                    proposal.kind == "add_category"
+                        && (proposal.status == "applied"
+                            || proposal.votes.iter().filter(|v| v.approve).count() as u32 >= needed
+                            || (admin_eligible(&governance, &proposal.proposer)
+                                && proposal.votes.iter().any(|v| v.approve)))
+                })
+                .filter_map(|proposal| {
+                    let id = proposal.category_id.clone()?;
+                    if state.categories.iter().any(|item| item.id == id)
+                        || category_label(&id).is_some()
+                    {
+                        return None;
+                    }
+                    Some(CustomCategory {
+                        id,
+                        label: proposal.category_label.clone()?.trim().into(),
+                        short: proposal.category_short.clone()?.trim().into(),
+                        created_at: proposal.decided_at.unwrap_or(proposal.created_at),
+                        proposer: proposal.proposer.clone(),
+                    })
+                })
+                .collect();
+            for category in materialize {
+                state.categories.push(category);
+                report.proposals += 1;
             }
             // Regra escrita segue a última mudança de regra aplicada.
             if let Some(latest) = state
@@ -16354,6 +16891,129 @@ fn normalize_folder_stream(input: &Path, output: &Path) -> Result<FolderIndex> {
     std::io::copy(&mut file, &mut out)?;
     out.flush()?;
     Ok(index)
+}
+
+/// Lê um trecho do fluxo da pasta direto dos arquivos de pedaço já
+/// guardados, sem juntar cópia nenhuma em disco.
+fn read_chunks_range(chunks_dir: &Path, start: u64, len: u64) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(len as usize);
+    let mut pos = start;
+    while (out.len() as u64) < len {
+        let index = (pos / CHUNK_SIZE as u64) as usize;
+        let within = (pos % CHUNK_SIZE as u64) as usize;
+        let data = fs::read(chunks_dir.join(format!("{index:08}.chunk")))?;
+        if within >= data.len() {
+            bail!("fluxo da pasta truncado");
+        }
+        let take = (data.len() - within).min((len - out.len() as u64) as usize);
+        out.extend_from_slice(&data[within..within + take]);
+        pos += take as u64;
+    }
+    Ok(out)
+}
+
+/// Finaliza pasta duplicada SEM cópias extras: os pedaços recebidos já
+/// são o pacote. Só calcula o hash de cada arquivo lendo os pedaços em
+/// fluxo e reescreve o cabeçalho no lugar (a tela reserva o espaço do
+/// hash, então o cabeçalho não cresce). Antes, finalizar juntava o
+/// fluxo + normalizado + reempacotado: pasta de 200 GB pedia ~3x o
+/// tamanho em disco e travava/falhava (relato do Rafael).
+/// Erro "cabecalho-cresceu" = tela antiga sem reserva: quem chama cai
+/// pro caminho antigo de normalizar.
+fn finalize_folder_chunks(
+    directory: &Path,
+    name: &str,
+    size: u64,
+    received_chunk_hashes: &[[u8; 32]],
+) -> Result<Manifest> {
+    let chunks_dir = directory.join("chunks");
+    let prefix = read_chunks_range(&chunks_dir, 0, (FOLDER_MAGIC.len() + 8) as u64)?;
+    if prefix[..FOLDER_MAGIC.len()] != *FOLDER_MAGIC {
+        bail!("fluxo de pasta inválido");
+    }
+    let header_len = u64::from_be_bytes(
+        prefix[FOLDER_MAGIC.len()..]
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("cabeçalho de pasta inválido"))?,
+    );
+    if header_len == 0 || header_len > 256 * 1024 * 1024 {
+        bail!("índice de pasta fora do limite");
+    }
+    let header_total = (FOLDER_MAGIC.len() as u64 + 8 + header_len).div_ceil(CHUNK_SIZE as u64)
+        * CHUNK_SIZE as u64;
+    if header_total > size {
+        bail!("fluxo de pasta truncado");
+    }
+    let header_json = read_chunks_range(&chunks_dir, (FOLDER_MAGIC.len() + 8) as u64, header_len)?;
+    let mut index: FolderIndex = serde_json::from_slice(&header_json)?;
+    for entry in &index.entries {
+        validate_folder_path(&entry.path)?;
+        if entry.kind != "file" && entry.kind != "dir" {
+            bail!("tipo de item de pasta inválido");
+        }
+    }
+    let payload = assign_folder_offsets(&mut index.entries);
+    if header_total + payload != size {
+        bail!("fluxo de pasta com tamanho inconsistente");
+    }
+    // Hash de cada arquivo, lendo os pedaços em fluxo (memória constante).
+    let mut buffer = vec![0_u8; 64 * 1024];
+    for entry in index.entries.iter_mut().filter(|e| e.kind == "file") {
+        let mut hasher = Sha256::new();
+        let mut pos = header_total + entry.offset;
+        let mut remaining = entry.size;
+        while remaining > 0 {
+            let wanted = remaining.min(buffer.len() as u64);
+            let data = read_chunks_range(&chunks_dir, pos, wanted)?;
+            hasher.update(&data);
+            pos += wanted;
+            remaining -= wanted;
+        }
+        entry.sha256 = hex::encode(hasher.finalize());
+    }
+    validate_folder_index(&index)?;
+    let new_header = folder_header_bytes(&index)?;
+    if new_header.len() as u64 != header_total {
+        bail!("cabecalho-cresceu");
+    }
+    // Reescreve só os pedaços do cabeçalho, no lugar.
+    for (index_chunk, chunk) in new_header.chunks(CHUNK_SIZE).enumerate() {
+        fs::write(chunks_dir.join(format!("{index_chunk:08}.chunk")), chunk)?;
+    }
+    // Manifesto: hash do conteúdo lendo os pedaços uma vez, em fluxo.
+    let total_chunks = size.div_ceil(CHUNK_SIZE as u64) as usize;
+    if received_chunk_hashes.len() != total_chunks {
+        bail!("quantidade de pedaços inconsistente");
+    }
+    let mut chunk_hashes: Vec<[u8; 32]> = received_chunk_hashes.to_vec();
+    for (index_chunk, chunk) in new_header.chunks(CHUNK_SIZE).enumerate() {
+        chunk_hashes[index_chunk] = hash(chunk);
+    }
+    let mut content_hasher = Sha256::new();
+    for index_chunk in 0..total_chunks {
+        let data = fs::read(chunks_dir.join(format!("{index_chunk:08}.chunk")))?;
+        if hash(&data) != chunk_hashes[index_chunk] {
+            bail!("pedaço da pasta não confere ao finalizar");
+        }
+        content_hasher.update(&data);
+    }
+    let manifest = Manifest {
+        kind: "folder".into(),
+        name: name.to_string(),
+        size,
+        chunk_size: CHUNK_SIZE,
+        chunks: total_chunks,
+        content_hash: hex_hash(content_hasher.finalize().into()),
+        chunk_hashes: chunk_hashes.iter().copied().map(hex_hash).collect(),
+        merkle_root: hex_hash(merkle_root(chunk_hashes)),
+    };
+    validate_manifest(&manifest)?;
+    write_json(&manifest, &directory.join("manifest.json"))?;
+    write_json(
+        &availability_from_manifest(&manifest),
+        &directory.join("availability.json"),
+    )?;
+    Ok(manifest)
 }
 
 fn pack(input: &Path, output: &Path) -> Result<()> {
@@ -18464,6 +19124,18 @@ fn read_exact_body(
     Ok(body)
 }
 
+fn human_bytes(bytes: u64) -> String {
+    const GB: f64 = 1_000_000_000.0;
+    const MB: f64 = 1_000_000.0;
+    if bytes as f64 >= GB {
+        format!("{:.1} GB", bytes as f64 / GB).replace('.', ",")
+    } else if bytes as f64 >= MB {
+        format!("{:.0} MB", bytes as f64 / MB)
+    } else {
+        format!("{} KB", bytes.div_ceil(1000))
+    }
+}
+
 fn upload_space_check(control: &LocalControl, size: u64) -> Option<(String, String)> {
     // O limite real é o disco: o arquivo guardado ocupa o próprio tamanho
     // (os pedaços são gravados direto, sem cópia extra).
@@ -18482,8 +19154,9 @@ fn upload_space_check(control: &LocalControl, size: u64) -> Option<(String, Stri
             return Some((
                 "507 Insufficient Storage".into(),
                 format!(
-                    "não cabe neste disco: o arquivo precisa de {} bytes livres e só há {} livres. Libere espaço e tente de novo.",
-                    size, free
+                    "não cabe neste disco: precisa de {} livres e só há {} livres. Libere espaço, escolha outro disco em “Meu PC” ou use “Usar o arquivo onde ele está” (sem cópia).",
+                    human_bytes(size),
+                    human_bytes(free)
                 ),
             ));
         }
@@ -18759,34 +19432,48 @@ fn handle_upload_finish(
             )?;
         }
         if session.kind == "folder" {
-            // Junta o fluxo recebido, confere caminhos, calcula os hashes
-            // de cada arquivo e empacota a pasta como item único.
-            let stream_path = staging_root.join("folder-stream.bin");
-            {
-                let mut stream_file = File::create(&stream_path)?;
-                for index in 0..session.chunk_hashes.len() {
-                    let chunk = fs::read(
-                        session
-                            .directory
-                            .join("chunks")
-                            .join(format!("{index:08}.chunk")),
-                    )?;
-                    stream_file.write_all(&chunk)?;
-                }
-                stream_file.flush()?;
-            }
-            let normalized = staging_root.join("folder-normalized.bin");
-            normalize_folder_stream(&stream_path, &normalized)?;
-            fs::remove_dir_all(&session.directory)?;
-            pack_reader(
-                session.name.clone(),
-                "folder",
-                File::open(&normalized)?,
+            // Caminho novo: finaliza nos próprios pedaços, sem cópia
+            // extra (pasta gigante só ocupa o tamanho dela). Tela
+            // antiga sem reserva de hash cai no caminho de normalizar.
+            let manifest = match finalize_folder_chunks(
                 &session.directory,
-            )?;
-            let manifest: Manifest =
-                serde_json::from_slice(&fs::read(session.directory.join("manifest.json"))?)?;
-            validate_manifest(&manifest)?;
+                &session.name,
+                session.size,
+                &session.chunk_hashes,
+            ) {
+                Ok(manifest) => manifest,
+                Err(error) if error.to_string().contains("cabecalho-cresceu") => {
+                    let stream_path = staging_root.join("folder-stream.bin");
+                    {
+                        let mut stream_file = File::create(&stream_path)?;
+                        for index in 0..session.chunk_hashes.len() {
+                            let chunk = fs::read(
+                                session
+                                    .directory
+                                    .join("chunks")
+                                    .join(format!("{index:08}.chunk")),
+                            )?;
+                            stream_file.write_all(&chunk)?;
+                        }
+                        stream_file.flush()?;
+                    }
+                    let normalized = staging_root.join("folder-normalized.bin");
+                    normalize_folder_stream(&stream_path, &normalized)?;
+                    fs::remove_dir_all(&session.directory)?;
+                    pack_reader(
+                        session.name.clone(),
+                        "folder",
+                        File::open(&normalized)?,
+                        &session.directory,
+                    )?;
+                    let manifest: Manifest = serde_json::from_slice(&fs::read(
+                        session.directory.join("manifest.json"),
+                    )?)?;
+                    validate_manifest(&manifest)?;
+                    manifest
+                }
+                Err(error) => return Err(error),
+            };
             let library = control.data_directory.join("library");
             fs::create_dir_all(&library)?;
             let final_package = library.join(&manifest.content_hash);
@@ -19787,6 +20474,89 @@ fn serve_connection(
                         &mut stream,
                         "400 Bad Request",
                         "arquivo de backup inválido",
+                        origin,
+                    ),
+                }
+            }
+            ("POST", "/local/v1/item/delete") => {
+                let length = content_length.unwrap_or(0) as usize;
+                let body = read_exact_body(&mut stream, &initial_body, length, 16 * 1024)?;
+                #[derive(Deserialize)]
+                struct DeleteRequest {
+                    content_hash: String,
+                    #[serde(default)]
+                    reason: String,
+                }
+                match serde_json::from_slice::<DeleteRequest>(&body) {
+                    Ok(request) => {
+                        match control.delete_item(&request.content_hash, &request.reason, secret) {
+                            Ok(value) => local_json(&mut stream, value, origin),
+                            Err(error) => local_error(
+                                &mut stream,
+                                "400 Bad Request",
+                                &error.to_string(),
+                                origin,
+                            ),
+                        }
+                    }
+                    Err(_) => local_error(
+                        &mut stream,
+                        "400 Bad Request",
+                        "informe o item pra apagar",
+                        origin,
+                    ),
+                }
+            }
+            ("GET", "/local/v1/categories") => {
+                let _ = control.ensure_admin(secret);
+                let categories: Vec<serde_json::Value> = control
+                    .all_categories()
+                    .into_iter()
+                    .map(|(id, label, short)| {
+                        serde_json::json!({"id": id, "label": label, "short": short})
+                    })
+                    .collect();
+                local_json(
+                    &mut stream,
+                    serde_json::json!({"ok": true, "categories": categories}),
+                    origin,
+                )
+            }
+            ("POST", "/local/v1/categories/propose") => {
+                let length = content_length.unwrap_or(0) as usize;
+                let body = read_exact_body(&mut stream, &initial_body, length, 16 * 1024)?;
+                #[derive(Deserialize)]
+                struct CategoryRequest {
+                    label: String,
+                    #[serde(default)]
+                    short: String,
+                }
+                match serde_json::from_slice::<CategoryRequest>(&body) {
+                    Ok(request) => match control.propose_category(
+                        &request.label,
+                        &request.short,
+                        public_key,
+                        secret,
+                    ) {
+                        Ok(proposal) => local_json(
+                            &mut stream,
+                            serde_json::json!({
+                                "ok": true,
+                                "proposal_id": proposal.proposal_id,
+                                "status": proposal.status,
+                                "category_id": proposal.category_id,
+                                "note": proposal.decision_note,
+                            }),
+                            origin,
+                        ),
+                        Err(error) => {
+                            local_error(&mut stream, "400 Bad Request", &error.to_string(), origin)
+                        }
+                    },
+                    Err(_) => local_error(
+                        &mut stream,
+                        "400 Bad Request",
+                        "informe o nome da categoria",
                         origin,
                     ),
                 }
@@ -29687,6 +30457,289 @@ mod tests {
     }
 
     #[test]
+    fn category_proposal_user_needs_admin_admin_direct_and_sync() {
+        let root = std::env::temp_dir().join(format!(
+            "db-category-proposal-test-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let manifest = manifest_from_bytes("jogo.zip".into(), b"conteudo");
+        let master = rendezvous_test_identity(0x91);
+        let common = rendezvous_test_identity(0x92);
+        let control = chat_test_control(&root, "master", &master, &manifest);
+        control.ensure_admin(&master.secret).unwrap();
+        // Usuário comum propõe: fica aberta, categoria ainda não vale.
+        let proposal = control
+            .propose_category(
+                "Jogo de Atari 2600",
+                "Atari 2600",
+                &common.public_key,
+                &common.secret,
+            )
+            .unwrap();
+        assert_eq!(proposal.status, "open");
+        assert_eq!(proposal.category_id.as_deref(), Some("jogo-de-atari-2600"));
+        assert!(!control.category_known("jogo-de-atari-2600"));
+        // Usuário comum não vota na própria proposta.
+        assert!(control
+            .admin_vote_as(
+                &proposal.proposal_id,
+                true,
+                &common.public_key,
+                &common.secret
+            )
+            .is_err());
+        // ADM aprova: entra na lista.
+        let decided = control
+            .admin_vote_as(
+                &proposal.proposal_id,
+                true,
+                &master.public_key,
+                &master.secret,
+            )
+            .unwrap();
+        assert_eq!(decided.status, "applied");
+        assert!(control.category_known("jogo-de-atari-2600"));
+        assert_eq!(
+            control.category_label_dyn("jogo-de-atari-2600").as_deref(),
+            Some("Jogo de Atari 2600")
+        );
+        // ADM/fundador cria direto, sem votação.
+        let direct = control
+            .propose_category(
+                "Jogo de Vectrex",
+                "Vectrex",
+                &master.public_key,
+                &master.secret,
+            )
+            .unwrap();
+        assert_eq!(direct.status, "applied");
+        assert!(control.category_known("jogo-de-vectrex"));
+        // Sincroniza pra outro nó: categorias aprovadas chegam juntas.
+        let other = chat_test_control(&root, "other", &common, &manifest);
+        let bundle = sync_test_bundle(&control, &master, &other);
+        other
+            .sync_merge_bundle(bundle, "", &common.secret, true)
+            .unwrap();
+        assert!(other.category_known("jogo-de-atari-2600"));
+        assert!(other.category_known("jogo-de-vectrex"));
+        // Categoria forjada sem proposta aprovada é recusada.
+        let mut forged = sync_test_bundle(&control, &master, &other);
+        forged.admin.categories.push(CustomCategory {
+            id: "inventada".into(),
+            label: "Inventada".into(),
+            short: "Inventada".into(),
+            created_at: now_secs(),
+            proposer: common.public_key.clone(),
+        });
+        other
+            .sync_merge_bundle(forged, "", &common.secret, true)
+            .unwrap();
+        assert!(!other.category_known("inventada"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn delete_item_owner_and_admin_only_and_syncs() {
+        let root = std::env::temp_dir().join(format!(
+            "db-delete-test-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let manifest = manifest_from_bytes("jogo.zip".into(), b"conteudo do jogo");
+        let other_manifest = manifest_from_bytes("filme.mp4".into(), b"outro");
+        let master = rendezvous_test_identity(0xa1);
+        let owner = rendezvous_test_identity(0xa2);
+        let common = rendezvous_test_identity(0xa3);
+        // Dono publica no nó dele; master e comum conhecem pelo sync.
+        let control_owner = chat_test_control(&root, "owner", &owner, &manifest);
+        control_owner.ensure_admin(&owner.secret).unwrap();
+        // Governança do master instalada nos três (mesma rede).
+        let control_master = chat_test_control(&root, "master", &master, &other_manifest);
+        control_master.ensure_admin(&master.secret).unwrap();
+        let governance = control_master
+            .admin
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .governance
+            .clone();
+        chat_test_install_governance(&control_owner, &governance);
+        let control_common = chat_test_control(&root, "common", &common, &other_manifest);
+        chat_test_install_governance(&control_common, &governance);
+        // Catálogo do dono chega no comum e no master.
+        for (control, identity) in [(&control_common, &common), (&control_master, &master)] {
+            let bundle = sync_test_bundle(&control_owner, &owner, control);
+            control
+                .sync_merge_bundle(bundle, "", &identity.secret, false)
+                .unwrap();
+            assert!(control
+                .catalog_items()
+                .iter()
+                .any(|item| item.content_hash == manifest.content_hash));
+        }
+        // Não-dono e não-ADM não apaga, e nem vê o botão.
+        assert!(control_common
+            .delete_item(&manifest.content_hash, "", &common.secret)
+            .is_err());
+        assert!(
+            !control_common
+                .catalog_items()
+                .iter()
+                .find(|item| item.content_hash == manifest.content_hash)
+                .unwrap()
+                .can_delete
+        );
+        // Dono apaga: some aqui e, sincronizando, some no comum.
+        assert!(
+            control_owner
+                .catalog_items()
+                .iter()
+                .find(|item| item.content_hash == manifest.content_hash)
+                .unwrap()
+                .can_delete
+        );
+        control_owner
+            .delete_item(&manifest.content_hash, "", &owner.secret)
+            .unwrap();
+        assert!(!control_owner
+            .catalog_items()
+            .iter()
+            .any(|item| item.content_hash == manifest.content_hash));
+        let bundle = sync_test_bundle(&control_owner, &owner, &control_common);
+        control_common
+            .sync_merge_bundle(bundle, "", &common.secret, false)
+            .unwrap();
+        assert!(!control_common
+            .catalog_items()
+            .iter()
+            .any(|item| item.content_hash == manifest.content_hash));
+        // ADM apaga item de outro: master apaga o filme do comum... o
+        // filme é o pacote base do master/comum; publica um novo do dono.
+        let manifest2 = manifest_from_bytes("outro-jogo.zip".into(), b"segundo jogo");
+        let control_owner2 = chat_test_control(&root, "owner2", &owner, &manifest2);
+        chat_test_install_governance(&control_owner2, &governance);
+        let bundle = sync_test_bundle(&control_owner2, &owner, &control_master);
+        control_master
+            .sync_merge_bundle(bundle, "", &master.secret, false)
+            .unwrap();
+        assert!(
+            control_master
+                .catalog_items()
+                .iter()
+                .find(|item| item.content_hash == manifest2.content_hash)
+                .unwrap()
+                .can_delete
+        );
+        control_master
+            .delete_item(&manifest2.content_hash, "", &master.secret)
+            .unwrap();
+        assert!(!control_master
+            .catalog_items()
+            .iter()
+            .any(|item| item.content_hash == manifest2.content_hash));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn finalize_giant_folder_chunks_sparse_without_extra_copies() {
+        // Pasta gigante simulada com arquivo esparso: finalizar lê os
+        // pedaços em fluxo, reescreve só o cabeçalho e não cria cópia
+        // nenhuma além dos próprios pedaços.
+        let root = std::env::temp_dir().join(format!(
+            "db-giant-folder-test-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let directory = root.join("package");
+        let chunks_dir = directory.join("chunks");
+        fs::create_dir_all(&chunks_dir).unwrap();
+        let big_size: u64 = 300 * 1024 * 1024 + 123; // ~300 MB esparsos
+        let mut index = FolderIndex {
+            name: "jogo-gigante".into(),
+            entries: vec![
+                FolderEntry {
+                    path: "dados.bin".into(),
+                    kind: "file".into(),
+                    size: big_size,
+                    sha256: "0".repeat(64),
+                    offset: 0,
+                },
+                FolderEntry {
+                    path: "leia.txt".into(),
+                    kind: "file".into(),
+                    size: 3,
+                    sha256: "0".repeat(64),
+                    offset: 0,
+                },
+            ],
+        };
+        let payload = assign_folder_offsets(&mut index.entries);
+        let header = folder_header_bytes(&index).unwrap();
+        let total = header.len() as u64 + payload;
+        let total_chunks = total.div_ceil(CHUNK_SIZE as u64) as usize;
+        // Grava cabeçalho e pedaços esparsos (zeros) sem encher o disco.
+        let mut received = Vec::new();
+        for chunk_index in 0..total_chunks {
+            let path = chunks_dir.join(format!("{chunk_index:08}.chunk"));
+            let start = chunk_index as u64 * CHUNK_SIZE as u64;
+            let len = (total - start).min(CHUNK_SIZE as u64);
+            let file = File::create(&path).unwrap();
+            file.set_len(len).unwrap();
+            drop(file);
+            if start < header.len() as u64 {
+                let mut file = OpenOptions::new().write(true).open(&path).unwrap();
+                let take = (header.len() as u64 - start).min(len) as usize;
+                file.write_all(&header[start as usize..start as usize + take])
+                    .unwrap();
+            }
+            // leia.txt = "ola" no offset dele.
+            let leia_at = header.len() as u64 + index.entries[1].offset;
+            if leia_at >= start && leia_at < start + len {
+                let mut file = OpenOptions::new().write(true).open(&path).unwrap();
+                file.seek(SeekFrom::Start(leia_at - start)).unwrap();
+                file.write_all(b"ola").unwrap();
+            }
+            let data = fs::read(&path).unwrap();
+            received.push(hash(&data));
+        }
+        let manifest =
+            finalize_folder_chunks(&directory, "jogo-gigante", total, &received).unwrap();
+        assert_eq!(manifest.kind, "folder");
+        assert_eq!(manifest.size, total);
+        assert_eq!(manifest.chunks, total_chunks);
+        validate_manifest(&manifest).unwrap();
+        // Nenhuma cópia extra: só chunks + manifesto + disponibilidade.
+        let names: Vec<String> = fs::read_dir(&directory)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(names.len(), 3, "{names:?}");
+        // Cabeçalho final tem hash de verdade de cada arquivo.
+        let header_now = read_chunks_range(&chunks_dir, 0, header.len() as u64).unwrap();
+        let json_len = u64::from_be_bytes(
+            header_now[FOLDER_MAGIC.len()..FOLDER_MAGIC.len() + 8]
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        let final_index: FolderIndex = serde_json::from_slice(
+            &header_now[FOLDER_MAGIC.len() + 8..FOLDER_MAGIC.len() + 8 + json_len],
+        )
+        .unwrap();
+        assert_ne!(final_index.entries[0].sha256, "0".repeat(64));
+        assert_eq!(
+            final_index.entries[1].sha256,
+            hex::encode(Sha256::digest(b"ola"))
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn item_category_signed_owner_only_and_auto_collection() {
         // Sugestão pelo nome/extensão (a tela mostra, a pessoa confirma).
         assert_eq!(suggest_category("3 Ninjas Kick Back.sfc"), Some("snes"));
@@ -29876,6 +30929,7 @@ mod tests {
             proposals: Vec::new(),
             history: Vec::new(),
             tombstones: Vec::new(),
+            categories: Vec::new(),
         };
         validate_admin_state(&state).unwrap();
         control.persist_admin(&state);
@@ -31704,7 +32758,7 @@ mod tests {
 
     #[test]
     fn update_version_parse_compare_and_info() {
-        assert_eq!(APP_VERSION, "0.5.6");
+        assert_eq!(APP_VERSION, "0.5.7");
         assert_eq!(parse_version("0.3.0"), Some((0, 3, 0)));
         assert_eq!(parse_version("v0.4.0"), Some((0, 4, 0)));
         assert_eq!(parse_version("lixo"), None);
