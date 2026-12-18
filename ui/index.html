@@ -853,6 +853,12 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0d1015;border:1px so
       <span id="autostartState">ligado</span>
     </div>
     <p style="margin:6px 0 0">Ele abre quietinho na bandeja, perto do relógio, sem janela preta e sem pedir senha na hora. A senha só é pedida quando você abrir a loja — e a rede só vê você depois de entrar. Desligue aqui se não quiser.</p>
+    <div class="limit" style="flex-wrap:wrap">
+      <label>Alcançável da internet</label>
+      <span id="reachValue">procurando um caminho…</span>
+      <button id="firewallButton" type="button" class="ghost">Permitir no firewall do Windows</button>
+    </div>
+    <p id="reachHint" style="margin:6px 0 0">O DB pede ao seu roteador pra abrir a porta de conversa (igual jogo online) e mostra aqui se o mundo consegue falar direto com o seu PC. Se o Windows perguntar sobre o firewall, permita o DB Universal — ou use o botão acima, que pede a permissão do jeito certo.</p>
     <p id="storageHint" style="margin:6px 0 0">A mudança copia e confere tudo antes de trocar; se algo falhar, continua no lugar antigo. Sua conta vai junto.</p>
   </div></div></div></section>
  </main>
@@ -1050,7 +1056,7 @@ function bindActions(){
  document.querySelectorAll("[data-lib-item]").forEach(b=>b.onclick=()=>{selectedLibrary=b.dataset.libItem;draw()});
  document.querySelectorAll("[data-original-repoint]").forEach(b=>b.onclick=async e=>{e.stopPropagation();
   const hash=b.dataset.originalRepoint;
-  const send=async path=>{await localPost("/local/v1/original/repoint",path?{content_hash:hash,path}:{content_hash:hash});toast("Apontado de novo ✓ item de volta no ar");refresh()};
+  const send=async path=>{notice("Conferindo o arquivo/pasta escolhido… pasta grande pode demorar vários minutos nesta conferência. Não feche o programa.","");await localPost("/local/v1/original/repoint",path?{content_hash:hash,path}:{content_hash:hash});notice("","");toast("Apontado de novo ✓ item de volta no ar");refresh()};
   try{notice("Abrindo o seletor do sistema (ele abre na frente desta janela)…","");await send()}
   catch(err){
    notice("Não consegui apontar: "+err.message,"bad");
@@ -1099,7 +1105,7 @@ function drawDetail(){
     <div class="detail-actions">${downloadAction(item)}${item.can_edit_meta?`<button data-edit-meta="${item.content_hash}" type="button">Editar capa, descrição e categoria</button>`:""}${item.can_delete?`<button class="danger" data-delete-item="${item.content_hash}" type="button">Apagar da rede</button>`:""}</div>
     <div class="panel"><h3>Detalhes</h3><dl class="kv">
      <dt>Arquivo</dt><dd>${esc(item.title)}</dd>
-     <dt>Tamanho</dt><dd>${bytes(item.size)}</dd>
+     <dt>Tamanho</dt><dd>${bytes(item.size)}${item.download_size&&item.download_size>item.size?" · download de "+bytes(item.download_size):""}</dd>
      ${item.category_label?`<dt>Categoria</dt><dd>${esc(item.category_label)}</dd>`:""}
      <dt>Downloads</dt><dd>${item.downloads||0} neste computador</dd>
      <dt>Cópias na rede</dt><dd>${item.copies_on_network||0} computador(es) · meta ${item.replica_target||3}</dd>
@@ -1358,15 +1364,18 @@ function drawStatus(){
  const s=localStatus;if(!s)return;
  $("#sbDot").className="dot on";
  const presenceLabels={visivel:"Você está visível na rede",procurando:"Procurando a rede…",erro:"Não consegui anunciar na rede",pausado:"Pausado por você"};
- $("#sbSync").textContent=s.paused?"Pausado por você":(presenceLabels[s.presence_state]||({sincronizado:"Rede sincronizada",sincronizando:"Sincronizando…",aguardando:"Procurando a rede…",pausado:"Pausado por você"}[s.sync_state]||"Funcionando"));
+ const reachLabels={internet:"Alcançável da internet ✓",internet_provavel:"Endereço público descoberto",relay:"Mundo fala com você pelo ajudante",casa:"Só rede de casa por enquanto",procurando:"Procurando um caminho…"};
+ $("#sbSync").textContent=s.paused?"Pausado por você":(reachLabels[s.reachability_state]||presenceLabels[s.presence_state]||({sincronizado:"Rede sincronizada",sincronizando:"Sincronizando…",aguardando:"Procurando a rede…",pausado:"Pausado por você"}[s.sync_state]||"Funcionando"));
  setTimeout(()=>{$("#sbRates").textContent="enviando "+$("#uploadValue").textContent+" · baixando "+$("#downloadValue").textContent},0);
  $("#sbPause").textContent=s.paused?"Continuar tudo":"Pausar tudo";
  updateStatusBar();
  $("#statusDot").className="dot on";
  $("#statusText").textContent=s.paused?"Pausado por você":"Funcionando";
  const syncLabels={sincronizado:"✓ Rede sincronizada",sincronizando:"↻ Sincronizando…",aguardando:"Procurando a rede…",pausado:"Pausado por você"};
- $("#syncValue").textContent=presenceLabels[s.presence_state]||syncLabels[s.sync_state]||"—";
- $("#syncHint").textContent=s.presence_state==="erro"?(s.presence_error||"Confira a internet; o programa tenta de novo sozinho."):s.presence_state==="visivel"?("outros computadores já conseguem encontrar você"+(s.p2p_public_address?" · seu endereço na rede: "+s.p2p_public_address:"")+(s.relay_state?" · "+s.relay_state:"")+(s.network_hint?" · "+s.network_hint:"")):s.last_sync_at?"última sincronização às "+new Date(s.last_sync_at*1000).toLocaleTimeString("pt-BR"):"loja, votos e chat se espalham sozinhos";
+ $("#syncValue").textContent=reachLabels[s.reachability_state]||presenceLabels[s.presence_state]||syncLabels[s.sync_state]||"—";
+ $("#syncHint").textContent=s.presence_state==="erro"?(s.presence_error||"Confira a internet; o programa tenta de novo sozinho."):(s.reachability_detail||s.network_hint||"procurando outros computadores")+(s.p2p_public_address?" · seu endereço na rede: "+s.p2p_public_address:"")+(s.relay_state?" · "+s.relay_state:"");
+ const rv=$("#reachValue");if(rv)rv.textContent=reachLabels[s.reachability_state]||"procurando um caminho…";
+ const rh=$("#reachHint");if(rh&&s.reachability_detail)rh.textContent=s.reachability_detail;
  const pause=$("#pauseButton");pause.disabled=false;
  pause.textContent=s.paused?"Continuar tudo":"Pausar tudo";
  pause.className=s.paused?"primary":"danger";
@@ -1659,6 +1668,10 @@ $("#clearLimit").onclick=async()=>{
  try{localStatus=await localPost("/local/v1/settings",{disk_limit_bytes:null});drawStatus();toast("Limite removido.")}
  catch(e){notice("Não consegui remover o limite: "+e.message,"bad")}
 };
+$("#firewallButton").onclick=async()=>{
+ try{const r=await localPost("/local/v1/firewall",{});if(r.status)localStatus=r.status;drawStatus();toast(r.message||"Pedido enviado ao Windows.")}
+ catch(err){toast("Não consegui pedir a permissão do firewall: "+err.message)}
+};
 $("#autostartToggle").onchange=async e=>{
  const enabled=e.target.checked;e.target.disabled=true;
  try{localStatus=await localPost("/local/v1/autostart",{enabled});drawStatus();toast(enabled?"Pronto: o DB Universal abre sozinho quando ligar o PC.":"Pronto: não abre mais sozinho ao ligar o PC.")}
@@ -1934,7 +1947,7 @@ function stagedSummary(){
   const total=staged.entries.reduce((sum,e)=>sum+(e.file?e.file.size:0),0);
   return {name:staged.name,meta:"pasta · "+bytes(total)+" · "+modeLabel+" · ainda não subiu"};
  }
- return {name:staged.name,meta:(staged.kind==="folder"?"pasta · ":"")+bytes(staged.size)+" · "+modeLabel+" · ainda não subiu"};
+ return {name:staged.name,meta:(staged.kind==="folder"?"pasta · ":"")+bytes(staged.size)+(staged.files?" · "+staged.files+" arquivo(s) em "+(staged.dirs||0)+" pasta(s)":"")+" · "+modeLabel+" · ainda não subiu"};
 }
 function drawAddState(){
  const box=$("#stagedBox"),summary=stagedSummary();
@@ -3008,6 +3021,7 @@ async function checkUpdate(manual){
    if(manual&&result)result.textContent="Tem uma versão nova ("+(info.latest||"")+"): use o aviso no topo da tela pra baixar.";
   }else if(manual&&result){
    result.textContent=info.checked===false?"Não consegui verificar agora. Tente de novo daqui a pouco."
+    :info.update_pending_package?"Tem uma versão nova ("+(info.latest||"")+") a caminho: o pacote pra este computador ainda está sendo gerado. Tente de novo daqui a pouco."
     :"Você já está na versão mais nova"+(info.current?" ("+info.current+")":"")+".";
   }
  }catch{

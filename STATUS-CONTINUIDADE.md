@@ -1,5 +1,58 @@
 # DB Universal — Status de Continuidade
 
+## 2026-12-18 — v0.5.14 (não publicada) — conectar com o mundo + 3 adendos
+- Abertura de caminho: UPnP IGD automático (SSDP, descrição só de IP
+  privado da rede de casa, sem redirect, SOAP GetExternalIPAddress/
+  AddPortMapping/GetSpecificPortMappingEntry/DeletePortMapping;
+  mapeia porta de pares TCP+UDP e a do super peer se servindo, só pro
+  IP deste PC, confere no roteador antes de anunciar, renova antes de
+  vencer, remove ao pausar); NAT-PMP (RFC 6886) e PCP (RFC 6887) como
+  reserva, validação de opcode/resultado/porta ecoada/nonce.
+  Candidate mapeado confirmado entra primeiro no anúncio; CGNAT
+  (100.64/10) nunca é anunciado como público. STUN com diagnóstico
+  (motivo quando não descobre). Tela Meu PC/card Rede/rodapé mostram
+  veredito: alcançável da internet / provavelmente / só via relay /
+  só rede de casa — com motivo (CGNAT explicado: relay é o caminho).
+  Botão "Permitir no firewall do Windows" (POST /local/v1/firewall):
+  elevação UAC + regra inbound TCP+UDP só pro exe do DB e porta de
+  pares. Relay provado ponta a ponta: dois nós atrás de NAT simulado
+  (redes de casa diferentes, sem público) sincronizam e baixam só
+  pelo super peer. Adversarial: LOCATION/controlURL forjado (internet,
+  metadados, hostname, userinfo, HTTPS, outro aparelho) recusado
+  antes de conectar; mapeamento só próprio PC/porta do DB.
+- Adendo tamanho GTA VI (Windows 208 GB x DB 197 GB): tela agora
+  separa tamanho do CONTEÚDO (pasta = soma dos arquivos, repetido
+  conta de novo igual Windows) de download_size (fluxo interno);
+  detalhe mostra "download de X" quando difere; describe mostra
+  contagem arquivos/pastas; erro de leitura de item da pasta não é
+  mais ignorado em silêncio (arquivo pulado encolhia a pasta sem
+  aviso). Hipótese do caso dele: pasta cresceu/mudou após publicar
+  (197 era o publicado) — o apontar de novo agora explica isso.
+- Adendo "Apontar de novo": pré-checagem rápida nomes+tamanhos sem
+  hashear a pasta inteira; recusa lista o que mudou (cresceu/novo/
+  sumiu, com exemplos) e orienta apagar+subir de novo se quer a
+  versão nova; mesmo tamanho conteúdo trocado aponta os arquivos;
+  arquivo solto confere tamanho antes do hash com os dois tamanhos
+  na mensagem; tela avisa que pasta grande demora na conferência.
+- Adendo faixa de atualização: update_available só quando o pacote
+  DESTA plataforma existe na release; release gerando o zip Windows
+  não mostra faixa/botão (update_pending_package; verificação manual
+  diz "versão nova a caminho").
+- Testes: cargo test 129/129 (novos: UPnP forjado, NAT-PMP/PCP
+  gateway simulado + forjados, veredito/CGNAT, regra firewall,
+  pasta repetidos+repoint explica mudança, update sem asset
+  Windows); novo scripts/test_portmap_relay.sh PORTMAP_RELAY_OK
+  (roteador UPnP simulado confere só próprio PC TCP+UDP; dois NAT
+  baixam via relay com hash); regressões NAT_RELAY_OK, ORIGINAL_OK,
+  ADD_FLOW_OK, PRESENCE_OK, UPDATE_STORAGE_OK; JS node --check OK;
+  cargo fmt limpo. NÃO publicado.
+- Limites honestos: sandbox bloqueia resposta UDP (NAT-PMP/PCP e
+  SSDP provados com gateway simulado em processo, não via socket);
+  roteador real, CGNAT da operadora, firewall/UAC e Defender só se
+  provam no PC do Rafael; se a operadora dele for CGNAT e não houver
+  ajudante alcançável online, continua sem caminho até um super peer
+  alcançável entrar (quadro Firebase apresenta, não transporta).
+
 ## 2026-12-18 — v0.5.13 (não publicada) — importar em lote + ver dentro/baixar só parte
 - Importar em lote (sistema de ROMs do Rafael): bloco na tela
   Adicionar aponta a pasta principal; prévia varre sem publicar

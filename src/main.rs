@@ -582,7 +582,14 @@ struct CatalogItem {
     kind: String,
     content_hash: String,
     merkle_root: String,
+    // Tamanho do CONTEÚDO: pasta é a soma dos arquivos dela (arquivo
+    // repetido conta de novo, igual o Windows mostra), nunca o tamanho
+    // deduplicado nem o do fluxo interno.
     size: u64,
+    // Bytes que viajam no download (fluxo da pasta com cabeçalho e
+    // alinhamento). Igual ao size pra arquivo comum.
+    #[serde(default)]
+    download_size: u64,
     chunks: usize,
     available_chunks: usize,
     availability_percent: f64,
@@ -973,6 +980,12 @@ struct LocalStatus {
     relay_state: String,
     #[serde(default)]
     network_hint: String,
+    // Alcançabilidade de verdade, em linguagem simples:
+    // "internet" | "internet_provavel" | "relay" | "casa" | "procurando".
+    #[serde(default)]
+    reachability_state: String,
+    #[serde(default)]
+    reachability_detail: String,
     // Itens servidos do arquivo original (sem cópia): quantos, quanto
     // espaço isso economiza e quantos estão indisponíveis (movidos).
     #[serde(default)]
@@ -3027,10 +3040,20 @@ fn update_info_from_json(json: &serde_json::Value, current: &str, os: &str) -> s
     } else {
         None
     };
+    // Faixa "Atualizar agora" só quando o pacote DESTA plataforma já
+    // existe na release. Release recém-criada ainda gerando o zip do
+    // Windows não pode prometer atualização que não tem pra baixar
+    // (Rafael clicava e ouvia que ainda não tinha pra ele).
+    let has_platform_package = asset
+        .and_then(|asset| asset.get("browser_download_url"))
+        .and_then(|value| value.as_str())
+        .is_some_and(|url| !url.trim().is_empty());
+    let newer = version_newer(latest, current);
     serde_json::json!({
         "current": current,
         "latest": latest_clean,
-        "update_available": version_newer(latest, current),
+        "update_available": newer && has_platform_package,
+        "update_pending_package": newer && !has_platform_package,
         "url": json.get("html_url").and_then(|value| value.as_str()),
         "download_url": asset
             .and_then(|asset| asset.get("browser_download_url"))
@@ -3761,6 +3784,8 @@ fn describe_original_path(path: &Path) -> Result<serde_json::Value> {
     if absolute.is_dir() {
         // Soma dos arquivos da pasta, sem seguir atalhos (evita ciclo).
         let mut size: u64 = 0;
+        let mut files = 0usize;
+        let mut dirs = 0usize;
         let mut stack = vec![absolute.clone()];
         let mut seen = 0usize;
         while let Some(dir) = stack.pop() {
@@ -3772,8 +3797,10 @@ fn describe_original_path(path: &Path) -> Result<serde_json::Value> {
                 }
                 let kind = entry.file_type()?;
                 if kind.is_dir() {
+                    dirs += 1;
                     stack.push(entry.path());
                 } else if kind.is_file() {
+                    files += 1;
                     size = size.saturating_add(entry.metadata()?.len());
                 }
             }
@@ -3784,6 +3811,7 @@ fn describe_original_path(path: &Path) -> Result<serde_json::Value> {
         return Ok(serde_json::json!({
             "path": absolute.display().to_string(),
             "name": name, "kind": "folder", "size": size,
+            "files": files, "dirs": dirs,
         }));
     }
     bail!("não achei esse arquivo ou pasta: {}", absolute.display())
@@ -4699,6 +4727,8 @@ struct LocalControl {
     p2p_public_address: Mutex<String>,
     relay_registered: Mutex<Vec<String>>,
     network_hint: Mutex<String>,
+    reachability_state: Mutex<String>,
+    reachability_detail: Mutex<String>,
     // Fundador cuja adoção o dono confirmou explicitamente (impressão
     // digital conferida); consumido uma vez na sincronização.
     // Importação em lote rodando em segundo plano (progresso na tela).
@@ -5065,6 +5095,10 @@ impl LocalControl {
             p2p_port: AtomicU64::new(7001),
             p2p_public_address: Mutex::new(String::new()),
             relay_registered: Mutex::new(Vec::new()),
+            reachability_state: Mutex::new("procurando".into()),
+            reachability_detail: Mutex::new(
+                "Procurando um caminho pra outros computadores falarem com o seu…".into(),
+            ),
             network_hint: Mutex::new(String::new()),
             confirmed_founder_adoption: Mutex::new(None),
             import_job: Mutex::new(None),
@@ -6066,6 +6100,16 @@ impl LocalControl {
             },
             network_hint: self
                 .network_hint
+                .lock()
+                .map(|value| value.clone())
+                .unwrap_or_default(),
+            reachability_state: self
+                .reachability_state
+                .lock()
+                .map(|value| value.clone())
+                .unwrap_or_else(|_| "procurando".into()),
+            reachability_detail: self
+                .reachability_detail
                 .lock()
                 .map(|value| value.clone())
                 .unwrap_or_default(),
@@ -7942,7 +7986,49 @@ impl LocalControl {
             if !absolute.is_dir() {
                 bail!("isso não é uma pasta: {}", absolute.display());
             }
+            // Pré-checagem rápida (nomes+tamanhos, sem hashear 200 GB):
+            // pasta viva de jogo muda (update, save, log) e o dono precisa
+            // saber O QUE mudou, não só "não confere".
+            if let Some(old_index) = package
+                .original
+                .as_ref()
+                .and_then(|source| source.folder_index.as_ref())
+            {
+                let scanned = scan_folder_sizes(&absolute)?;
+                let diff = folder_index_diff(old_index, &scanned);
+                if !diff.is_empty() {
+                    bail!("{}", folder_diff_message(&name, &diff));
+                }
+            }
             let (index, reader, _total) = folder_archive_reader(&absolute, &name)?;
+            // Mesmo nome/tamanho mas conteúdo trocado: o índice guardado
+            // tem o hash de cada arquivo, dá pra apontar quais mudaram.
+            if let Some(old_index) = package
+                .original
+                .as_ref()
+                .and_then(|source| source.folder_index.as_ref())
+            {
+                let changed: Vec<String> = index
+                    .entries
+                    .iter()
+                    .filter(|entry| entry.kind == "file")
+                    .filter(|entry| {
+                        old_index
+                            .entries
+                            .iter()
+                            .find(|old| old.path == entry.path)
+                            .is_some_and(|old| old.sha256 != entry.sha256)
+                    })
+                    .map(|entry| entry.path.clone())
+                    .collect();
+                if !changed.is_empty() {
+                    bail!(
+                        "a pasta \u{201c}{name}\u{201d} mudou desde que foi publicada: {} arquivo(s) com o mesmo tamanho mas conteúdo diferente ({}). Por isso não dá pra apontar de novo pro mesmo item. Se quer a versão nova na rede, apague este item e suba a pasta de novo; se foi engano, restaure os arquivos e tente outra vez.",
+                        changed.len(),
+                        changed.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
+                    );
+                }
+            }
             let manifest = manifest_from_reader(name, "folder", reader)?;
             (
                 manifest,
@@ -7959,6 +8045,13 @@ impl LocalControl {
             if !absolute.is_file() {
                 bail!("isso não é um arquivo: {}", absolute.display());
             }
+            let chosen_size = fs::metadata(&absolute).map(|m| m.len()).unwrap_or(0);
+            if chosen_size != package.manifest.size {
+                bail!(
+                    "esse arquivo tem {} bytes e o item publicado tem {} bytes: não é o mesmo arquivo (ou ele mudou desde a publicação). Confira se escolheu o arquivo certo; se ele mudou e você quer a versão nova na rede, apague o item e suba de novo.",
+                    chosen_size, package.manifest.size
+                );
+            }
             let manifest = manifest_from_reader(name, "", File::open(&absolute)?)?;
             (
                 manifest,
@@ -7973,7 +8066,7 @@ impl LocalControl {
             )
         };
         if manifest.content_hash != content_hash {
-            bail!("esse arquivo é diferente do item (o conteúdo não confere); confira se escolheu o arquivo certo");
+            bail!("o tamanho bate, mas o conteúdo é diferente do item publicado (mudou desde a publicação ou é outro arquivo com o mesmo tamanho). Confira se escolheu o certo; se mudou e você quer a versão nova na rede, apague o item e suba de novo.");
         }
         source.size = manifest.size;
         write_json_atomic(&source, &package.directory.join(ORIGINAL_SOURCE_FILE))?;
@@ -8720,6 +8813,66 @@ fn load_item_meta(directory: &Path, content_hash: &str) -> Option<ItemMeta> {
     Some(record)
 }
 
+/// Soma dos arquivos da pasta (conteúdo de verdade). Arquivo repetido
+/// conta quantas vezes aparece — dedup de pedaço é economia de rede,
+/// não muda o tamanho da pasta. None se não der pra ler o índice.
+fn folder_content_size(package: &SharedPackage) -> Option<u64> {
+    if package.manifest.kind != "folder" {
+        return None;
+    }
+    if let Some(index) = package
+        .original
+        .as_ref()
+        .and_then(|source| source.folder_index.as_ref())
+    {
+        return Some(
+            index
+                .entries
+                .iter()
+                .filter(|entry| entry.kind == "file")
+                .map(|entry| entry.size)
+                .sum(),
+        );
+    }
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<std::sync::Mutex<std::collections::HashMap<String, u64>>> =
+        OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(size) = guard.get(&package.manifest.content_hash) {
+            return Some(*size);
+        }
+    }
+    let mut prefix = Vec::new();
+    for chunk_index in 0..package.manifest.chunks.min(64) {
+        prefix.extend_from_slice(&read_package_chunk(package, chunk_index).ok()?);
+        if prefix.len() >= FOLDER_MAGIC.len() + 8 {
+            let header_len = u64::from_be_bytes(
+                prefix[FOLDER_MAGIC.len()..FOLDER_MAGIC.len() + 8]
+                    .try_into()
+                    .ok()?,
+            );
+            if (prefix.len() as u64) >= (FOLDER_MAGIC.len() + 8) as u64 + header_len {
+                break;
+            }
+        }
+    }
+    let (index, _) = parse_folder_header(&prefix, package.manifest.size).ok()?;
+    let size: u64 = index
+        .entries
+        .iter()
+        .filter(|entry| entry.kind == "file")
+        .map(|entry| entry.size)
+        .sum();
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() > 1024 {
+            guard.clear();
+        }
+        guard.insert(package.manifest.content_hash.clone(), size);
+    }
+    Some(size)
+}
+
 fn catalog_item(
     package: &SharedPackage,
     downloads: DownloadCounts,
@@ -8742,7 +8895,8 @@ fn catalog_item(
         },
         content_hash: package.manifest.content_hash.clone(),
         merkle_root: package.manifest.merkle_root.clone(),
-        size: package.manifest.size,
+        size: folder_content_size(package).unwrap_or(package.manifest.size),
+        download_size: package.manifest.size,
         chunks: package.manifest.chunks,
         available_chunks: proof.available_chunks,
         availability_percent,
@@ -8796,7 +8950,7 @@ fn catalog_item(
             .map(original_is_present)
             .unwrap_or(false),
         original_saved_bytes: if package.original.is_some() {
-            package.manifest.size
+            folder_content_size(package).unwrap_or(package.manifest.size)
         } else {
             0
         },
@@ -8823,6 +8977,7 @@ fn remote_catalog_item(
         content_hash: record.content_hash.clone(),
         merkle_root: record.merkle_root.clone(),
         size: record.size,
+        download_size: record.size,
         chunks: record.chunks,
         available_chunks: 0,
         availability_percent: 0.0,
@@ -10501,19 +10656,28 @@ fn parse_stun_response(packet: &[u8], transaction: &[u8; 12]) -> Option<std::net
 }
 
 /// Pergunta a servidores STUN (gratuitos, sem conta) qual endereço o
-/// mundo vê pra esta porta. Devolve o primeiro que responder.
-fn stun_observed_address(local_port: u16) -> Option<std::net::SocketAddr> {
+/// mundo vê pra esta porta. Devolve o endereço E o motivo quando não
+/// descobre — a tela mostra o motivo, nunca falha em silêncio.
+/// Diagnóstico do caso real (PC do Rafael só anunciava endereço de
+/// casa): sem resposta STUN = UDP de saída/resposta barrado (firewall
+/// do Windows sem permissão pro programa, antivírus ou operadora);
+/// e mesmo com STUN, a porta vista é do UDP — quem abre o TCP de
+/// verdade é o mapeamento no roteador (UPnP/NAT-PMP/PCP, acima).
+fn stun_probe(local_port: u16) -> (Option<std::net::SocketAddr>, String) {
     use std::net::ToSocketAddrs;
-    // Endereço público manual (quem configurou redirecionamento de porta
-    // no roteador, ou teste): vale mais que o STUN.
     if let Ok(value) = std::env::var("DB_UNIVERSAL_PUBLIC_ADDRESS") {
         if let Ok(address) = value.trim().parse::<std::net::SocketAddr>() {
-            return Some(address);
+            return (Some(address), "endereço público configurado na mão".into());
         }
     }
-    let _ = local_port;
-    for server in stun_servers() {
-        let Ok((host, port)) = parse_peer(&server) else {
+    let servers = stun_servers();
+    if servers.is_empty() {
+        return (None, "descoberta de endereço desligada".into());
+    }
+    let mut bind_failed = false;
+    let mut sent_any = false;
+    for server in &servers {
+        let Ok((host, port)) = parse_peer(server) else {
             continue;
         };
         let Some(address) = (host.as_str(), port)
@@ -10523,36 +10687,55 @@ fn stun_observed_address(local_port: u16) -> Option<std::net::SocketAddr> {
         else {
             continue;
         };
-        let socket = (|| -> Result<UdpSocket> {
-            let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
-            socket.set_reuse_address(true)?;
-            #[cfg(unix)]
-            socket.set_reuse_port(true)?;
-            socket.bind(&std::net::SocketAddr::from(([0, 0, 0, 0], local_port)).into())?;
-            Ok(socket.into())
-        })();
-        let Ok(socket) = socket else { continue };
-        let _ = socket.set_read_timeout(Some(std::time::Duration::from_millis(900)));
-        let mut transaction = [0_u8; 12];
-        rand::thread_rng().fill_bytes(&mut transaction);
-        if socket
-            .send_to(&stun_binding_request(&transaction), address)
-            .is_err()
-        {
-            continue;
-        }
-        let mut buffer = [0_u8; 512];
-        if let Ok((size, _)) = socket.recv_from(&mut buffer) {
-            if let Some(observed) = parse_stun_response(&buffer[..size], &transaction) {
-                return Some(observed);
+        for attempt_port in [local_port, 0] {
+            let socket = (|| -> Result<UdpSocket> {
+                let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+                socket.set_reuse_address(true)?;
+                #[cfg(unix)]
+                socket.set_reuse_port(true)?;
+                socket.bind(&std::net::SocketAddr::from(([0, 0, 0, 0], attempt_port)).into())?;
+                Ok(socket.into())
+            })();
+            let Ok(socket) = socket else {
+                bind_failed = true;
+                continue;
+            };
+            let _ = socket.set_read_timeout(Some(std::time::Duration::from_millis(900)));
+            for _ in 0..2 {
+                let mut transaction = [0_u8; 12];
+                rand::thread_rng().fill_bytes(&mut transaction);
+                if socket
+                    .send_to(&stun_binding_request(&transaction), address)
+                    .is_err()
+                {
+                    continue;
+                }
+                sent_any = true;
+                let mut buffer = [0_u8; 512];
+                if let Ok((size, _)) = socket.recv_from(&mut buffer) {
+                    if let Some(observed) = parse_stun_response(&buffer[..size], &transaction) {
+                        return (Some(observed), "endereço público descoberto".into());
+                    }
+                }
             }
+            break; // socket abriu: não precisa da porta reserva
         }
     }
-    None
+    let reason = if bind_failed && !sent_any {
+        "não consegui abrir a porta de descoberta neste PC (outro programa ou o firewall está segurando)"
+    } else {
+        "nenhum servidor de descoberta respondeu (UDP barrado pelo firewall/antivírus ou pela operadora)"
+    };
+    (None, reason.into())
 }
 
 /// IP deste PC na rede de casa (pra pares na mesma rede), sem enviar nada.
 fn lan_address(port: u16) -> Option<String> {
+    if let Ok(value) = std::env::var("DB_UNIVERSAL_LAN_ADDRESS") {
+        if let Ok(ip) = value.trim().parse::<std::net::Ipv4Addr>() {
+            return Some(format!("{ip}:{port}"));
+        }
+    }
     let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
     socket.connect("8.8.8.8:80").ok()?;
     let ip = socket.local_addr().ok()?.ip();
@@ -10594,7 +10777,7 @@ fn candidate_is_usable(address: &str) -> bool {
     }
     match ip {
         std::net::IpAddr::V4(v4) => {
-            if v4.is_link_local() {
+            if v4.is_link_local() || ipv4_is_cgnat(v4) {
                 return false;
             }
             if v4.is_private() {
@@ -10609,16 +10792,32 @@ fn candidate_is_usable(address: &str) -> bool {
     }
 }
 
-/// Candidates do anúncio, em ordem de preferência: público observado
-/// (STUN), rede de casa, relay(s) onde estou registrado. Nunca loopback.
+/// Candidates do anúncio, em ordem de preferência: porta aberta no
+/// roteador (UPnP/NAT-PMP/PCP, confirmada), público observado (STUN),
+/// rede de casa, relay(s) onde estou registrado. Nunca loopback,
+/// nunca CGNAT/privado disfarçado de público.
 fn build_candidates(
+    mapped: Option<std::net::SocketAddr>,
     public_observed: Option<std::net::SocketAddr>,
     p2p_port: u16,
     relay_addresses: &[String],
 ) -> Vec<String> {
     let mut candidates: Vec<String> = Vec::new();
+    // Mapeado/observado entram na lista e o filtro candidate_is_usable
+    // no fim decide (CGNAT/link-local fora; loopback só com a trava de
+    // teste ligada; endereço manual do dono é respeitado).
+    if let Some(mapped) = mapped {
+        candidates.push(mapped.to_string());
+    }
     if let Some(observed) = public_observed {
         candidates.push(observed.to_string());
+        if matches!(observed.ip(), std::net::IpAddr::V4(ip) if ipv4_is_public(ip)) {
+            // A porta que o STUN viu é do UDP; muitos roteadores usam a
+            // mesma porta externa pro TCP — anunciar as duas ajuda.
+            if observed.port() != p2p_port {
+                candidates.push(format!("{}:{p2p_port}", observed.ip()));
+            }
+        }
     }
     if let Some(lan) = lan_address(p2p_port) {
         candidates.push(lan);
@@ -10706,6 +10905,858 @@ fn connect_peer_direct(host: &str, port: u16) -> Result<TcpStream> {
     .context(
         "não consegui falar direto com esse computador (pode ser o roteador/NAT dos dois lados)",
     )
+}
+
+// --- Abrir caminho no roteador: UPnP IGD + NAT-PMP/PCP ----------------
+// STUN sozinho não abre porta TCP: ele só mostra o endereço que o NAT
+// usou pra um pacote UDP, e a porta TCP pode ser outra. Quem abre de
+// verdade é o roteador, a pedido do programa (igual torrent/jogo):
+// UPnP IGD (SSDP + SOAP), com NAT-PMP e PCP como reserva. Regras de
+// segurança desta peça:
+// - só pedimos mapeamento pro IP DESTE PC e pras portas do DB
+//   (pares/super peer) — nunca pra outro programa/computador;
+// - descrição do roteador só é buscada em IP privado da rede de casa
+//   (resposta SSDP forjada apontando pra internet/serviço interno
+//   sensível é recusada; sem hostname, sem userinfo, sem redirect);
+// - o endereço de controle SOAP precisa ser do mesmo roteador;
+// - depois de mapear, conferimos no roteador se o mapeamento aponta
+//   pra nós antes de anunciar; mapeamento de outro não vira candidate;
+// - mapeamento tem prazo (lease), renova sozinho e é removido ao
+//   pausar/sair do papel; se o processo morrer, expira no roteador.
+
+#[derive(Debug, Clone, PartialEq)]
+struct PortMapping {
+    external: std::net::SocketAddr,
+    protocol: String, // "TCP" | "UDP"
+    internal_port: u16,
+    method: String,  // "UPnP" | "NAT-PMP" | "PCP"
+    expires_at: u64, // 0 = sem prazo (lease permanente do roteador)
+    control_url: String,
+    service_type: String,
+    gateway: String,
+}
+
+fn ipv4_is_cgnat(ip: std::net::Ipv4Addr) -> bool {
+    // 100.64.0.0/10: endereço da operadora (CGNAT). Não é alcançável
+    // da internet nem é rede de casa — anunciar isso não ajuda ninguém.
+    let octets = ip.octets();
+    octets[0] == 100 && (64..=127).contains(&octets[1])
+}
+
+fn ipv4_is_public(ip: std::net::Ipv4Addr) -> bool {
+    !ip.is_private()
+        && !ip.is_loopback()
+        && !ip.is_link_local()
+        && !ip.is_unspecified()
+        && !ip.is_multicast()
+        && !ipv4_is_cgnat(ip)
+}
+
+fn portmap_disabled(kind: &str) -> bool {
+    if std::env::var("DB_UNIVERSAL_PORTMAP").as_deref() == Ok("off") {
+        return true;
+    }
+    std::env::var(format!("DB_UNIVERSAL_{kind}")).as_deref() == Ok("off")
+}
+
+/// URL do roteador válida: http, IP literal privado (rede de casa),
+/// sem usuário/senha. Loopback só quando o próprio dono apontou a
+/// descrição na mão (variável de ambiente local, uso de teste).
+fn validate_router_url(url: &str, allow_loopback: bool) -> Result<(String, u16, String)> {
+    let rest = url
+        .strip_prefix("http://")
+        .context("descrição do roteador fora do formato")?;
+    if rest.contains('@') || rest.contains('#') {
+        bail!("descrição do roteador fora do formato");
+    }
+    let (authority, path) = match rest.split_once('/') {
+        Some((authority, path)) => (authority, format!("/{path}")),
+        None => (rest, "/".to_string()),
+    };
+    let (host, port) = parse_peer(authority)?;
+    let ip: std::net::Ipv4Addr = host
+        .parse()
+        .map_err(|_| anyhow::anyhow!("roteador sem IP literal"))?;
+    let allowed = ip.is_private() || (allow_loopback && ip.is_loopback());
+    if !allowed {
+        bail!("descrição do roteador fora da rede de casa recusada");
+    }
+    Ok((host, port, path))
+}
+
+fn parse_ssdp_location(response: &str) -> Option<String> {
+    for line in response.lines() {
+        if let Some((name, value)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("location") {
+                let location = value.trim().to_string();
+                if !location.is_empty() && location.len() <= 512 {
+                    return Some(location);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Descobre o roteador na rede de casa (SSDP multicast). Devolve os
+/// endereços de descrição candidatos, já filtrados pra rede de casa.
+fn upnp_discover_locations() -> Vec<String> {
+    if let Ok(location) = std::env::var("DB_UNIVERSAL_UPNP_LOCATION") {
+        let location = location.trim().to_string();
+        if !location.is_empty() {
+            return vec![location];
+        }
+    }
+    let mut locations: Vec<String> = Vec::new();
+    let Ok(socket) = UdpSocket::bind("0.0.0.0:0") else {
+        return locations;
+    };
+    let _ = socket.set_read_timeout(Some(std::time::Duration::from_millis(700)));
+    for target in [
+        "urn:schemas-upnp-org:device:InternetGatewayDevice:2",
+        "urn:schemas-upnp-org:device:InternetGatewayDevice:1",
+        "urn:schemas-upnp-org:service:WANIPConnection:1",
+        "urn:schemas-upnp-org:service:WANPPPConnection:1",
+    ] {
+        let request = format!(
+            "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: {target}\r\n\r\n"
+        );
+        let _ = socket.send_to(request.as_bytes(), "239.255.255.250:1900");
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1800);
+    let mut buffer = [0_u8; 4096];
+    while std::time::Instant::now() < deadline && locations.len() < 4 {
+        match socket.recv_from(&mut buffer) {
+            Ok((size, _source)) => {
+                let text = String::from_utf8_lossy(&buffer[..size]);
+                if let Some(location) = parse_ssdp_location(&text) {
+                    // Resposta forjada apontando pra fora da rede de
+                    // casa morre aqui, antes de qualquer conexão.
+                    if validate_router_url(&location, false).is_ok()
+                        && !locations.contains(&location)
+                    {
+                        locations.push(location);
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    locations
+}
+
+/// HTTP simples e com teto pro roteador da rede de casa. Sem redirect:
+/// roteador que manda pra outro endereço é recusado.
+fn router_http(host: &str, port: u16, request: &str, cap: usize) -> Result<(u16, String)> {
+    let mut stream = TcpStream::connect_timeout(
+        &std::net::SocketAddr::from((
+            host.parse::<std::net::Ipv4Addr>()
+                .map_err(|_| anyhow::anyhow!("roteador sem IP literal"))?,
+            port,
+        )),
+        std::time::Duration::from_secs(3),
+    )?;
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(3)))?;
+    stream.set_write_timeout(Some(std::time::Duration::from_secs(3)))?;
+    stream.write_all(request.as_bytes())?;
+    let mut raw = Vec::new();
+    let mut chunk = [0_u8; 8192];
+    loop {
+        let read = stream.read(&mut chunk)?;
+        if read == 0 {
+            break;
+        }
+        raw.extend_from_slice(&chunk[..read]);
+        if raw.len() > cap + 16 * 1024 {
+            bail!("resposta do roteador grande demais");
+        }
+    }
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let (head, body) = text
+        .split_once("\r\n\r\n")
+        .context("resposta do roteador fora do formato")?;
+    let status: u16 = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse().ok())
+        .context("resposta do roteador sem código")?;
+    if (300..400).contains(&status) {
+        bail!("roteador tentou redirecionar; recusado");
+    }
+    let body = if head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
+        decode_chunked(body)
+    } else {
+        body.to_string()
+    };
+    if body.len() > cap {
+        bail!("resposta do roteador grande demais");
+    }
+    Ok((status, body))
+}
+
+fn decode_chunked(body: &str) -> String {
+    let mut out = String::new();
+    let mut rest = body;
+    loop {
+        let Some((line, after)) = rest.split_once("\r\n") else {
+            break;
+        };
+        let Ok(size) = usize::from_str_radix(line.trim().split(';').next().unwrap_or(""), 16)
+        else {
+            break;
+        };
+        if size == 0 || after.len() < size {
+            break;
+        }
+        out.push_str(&after[..size]);
+        rest = after[size..].strip_prefix("\r\n").unwrap_or(&after[size..]);
+    }
+    out
+}
+
+fn xml_tag_value(xml: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = xml.find(&open)? + open.len();
+    let end = xml[start..].find(&close)? + start;
+    let value = xml[start..end].trim().to_string();
+    if value.is_empty() {
+        None
+    } else {
+        Some(value)
+    }
+}
+
+fn xml_escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// Acha o serviço WANIPConnection/WANPPPConnection na descrição e
+/// resolve o endereço de controle. O controle precisa ser do MESMO
+/// roteador que serviu a descrição.
+fn parse_upnp_service(xml: &str, description_url: &str) -> Option<(String, String)> {
+    let allow_loopback = std::env::var("DB_UNIVERSAL_UPNP_LOCATION").is_ok();
+    let (desc_host, desc_port, _) = validate_router_url(description_url, allow_loopback).ok()?;
+    for block in xml.split("<service>").skip(1) {
+        let block = block.split("</service>").next().unwrap_or(block);
+        let Some(service_type) = xml_tag_value(block, "serviceType") else {
+            continue;
+        };
+        if !service_type.contains(":WANIPConnection:")
+            && !service_type.contains(":WANPPPConnection:")
+        {
+            continue;
+        }
+        let Some(control) = xml_tag_value(block, "controlURL") else {
+            continue;
+        };
+        let control_url = if control.starts_with("http://") {
+            control
+        } else if let Some(path) = control.strip_prefix('/') {
+            format!("http://{desc_host}:{desc_port}/{path}")
+        } else {
+            format!("http://{desc_host}:{desc_port}/{control}")
+        };
+        let (host, _, _) = validate_router_url(&control_url, allow_loopback).ok()?;
+        if host != desc_host {
+            return None; // controle em outro aparelho: não confia
+        }
+        return Some((service_type, control_url));
+    }
+    None
+}
+
+#[derive(Debug, Clone)]
+struct UpnpGateway {
+    control_url: String,
+    service_type: String,
+    external_ip: Option<std::net::Ipv4Addr>,
+}
+
+fn soap_call(gateway: &UpnpGateway, action: &str, args: &str) -> Result<String> {
+    let allow_loopback = std::env::var("DB_UNIVERSAL_UPNP_LOCATION").is_ok();
+    let (host, port, path) = validate_router_url(&gateway.control_url, allow_loopback)?;
+    let body = format!(
+        "<?xml version=\"1.0\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body><u:{action} xmlns:u=\"{}\">{args}</u:{action}></s:Body></s:Envelope>",
+        xml_escape(&gateway.service_type)
+    );
+    let request = format!(
+        "POST {path} HTTP/1.1\r\nHOST: {host}:{port}\r\nCONTENT-TYPE: text/xml; charset=\"utf-8\"\r\nSOAPACTION: \"{}#{action}\"\r\nCONTENT-LENGTH: {}\r\nCONNECTION: close\r\n\r\n{body}",
+        gateway.service_type,
+        body.len()
+    );
+    let (status, response) = router_http(&host, port, &request, 64 * 1024)?;
+    if status != 200 {
+        if let Some(code) = xml_tag_value(&response, "errorCode") {
+            bail!("roteador recusou ({action}, código {code})");
+        }
+        bail!("roteador recusou ({action}, HTTP {status})");
+    }
+    Ok(response)
+}
+
+fn upnp_gateway() -> Result<UpnpGateway, String> {
+    let locations = upnp_discover_locations();
+    if locations.is_empty() {
+        return Err(
+            "roteador não respondeu ao pedido de abertura (UPnP pode estar desligado nele)".into(),
+        );
+    }
+    let allow_loopback = std::env::var("DB_UNIVERSAL_UPNP_LOCATION").is_ok();
+    let mut last_error = String::new();
+    for location in locations {
+        let attempt = (|| -> Result<UpnpGateway> {
+            let (host, port, path) = validate_router_url(&location, allow_loopback)?;
+            let request =
+                format!("GET {path} HTTP/1.1\r\nHOST: {host}:{port}\r\nCONNECTION: close\r\n\r\n");
+            let (status, xml) = router_http(&host, port, &request, 256 * 1024)?;
+            if status != 200 {
+                bail!("descrição do roteador HTTP {status}");
+            }
+            let (service_type, control_url) = parse_upnp_service(&xml, &location)
+                .context("roteador sem serviço de abertura de porta")?;
+            let mut gateway = UpnpGateway {
+                control_url,
+                service_type,
+                external_ip: None,
+            };
+            if let Ok(response) = soap_call(&gateway, "GetExternalIPAddress", "") {
+                gateway.external_ip = xml_tag_value(&response, "NewExternalIPAddress")
+                    .and_then(|value| value.parse().ok());
+            }
+            Ok(gateway)
+        })();
+        match attempt {
+            Ok(gateway) => return Ok(gateway),
+            Err(error) => last_error = format!("{error:#}"),
+        }
+    }
+    Err(format!("não consegui falar com o roteador: {last_error}"))
+}
+
+/// Pedido de mapeamento: SEMPRE pro IP deste PC e pra porta do DB.
+/// É esta trava que impede abrir porta pra outro programa.
+fn upnp_add_mapping_args(
+    internal_ip: std::net::Ipv4Addr,
+    internal_port: u16,
+    external_port: u16,
+    protocol: &str,
+    lease_secs: u32,
+) -> String {
+    format!(
+        "<NewRemoteHost></NewRemoteHost><NewExternalPort>{external_port}</NewExternalPort><NewProtocol>{protocol}</NewProtocol><NewInternalPort>{internal_port}</NewInternalPort><NewInternalClient>{internal_ip}</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>DB Universal</NewPortMappingDescription><NewLeaseDuration>{lease_secs}</NewLeaseDuration>"
+    )
+}
+
+impl UpnpGateway {
+    fn add_mapping(
+        &self,
+        internal_ip: std::net::Ipv4Addr,
+        internal_port: u16,
+        protocol: &str,
+    ) -> Result<PortMapping, String> {
+        let external_ip = self
+            .external_ip
+            .ok_or_else(|| "roteador não informou o endereço externo".to_string())?;
+        // Porta externa igual à interna primeiro; conflito (718) tenta
+        // outras; roteador que só aceita prazo permanente (725) recebe 0.
+        let mut last_error = String::new();
+        for external_port in [
+            internal_port,
+            internal_port.saturating_add(10_000),
+            internal_port.saturating_add(20_000),
+        ] {
+            for lease in [3600_u32, 0] {
+                let args = upnp_add_mapping_args(
+                    internal_ip,
+                    internal_port,
+                    external_port,
+                    protocol,
+                    lease,
+                );
+                match soap_call(self, "AddPortMapping", &args) {
+                    Ok(_) => {
+                        // Confere se o mapeamento no roteador é NOSSO
+                        // antes de anunciar qualquer coisa.
+                        if !self.mapping_is_ours(
+                            external_port,
+                            protocol,
+                            internal_ip,
+                            internal_port,
+                        ) {
+                            let _ = self.delete_mapping(external_port, protocol);
+                            return Err(
+                                "roteador devolveu um mapeamento que não aponta pra este PC; recusado"
+                                    .into(),
+                            );
+                        }
+                        return Ok(PortMapping {
+                            external: std::net::SocketAddr::from((external_ip, external_port)),
+                            protocol: protocol.into(),
+                            internal_port,
+                            method: "UPnP".into(),
+                            expires_at: if lease == 0 {
+                                0
+                            } else {
+                                now_secs() + lease as u64
+                            },
+                            control_url: self.control_url.clone(),
+                            service_type: self.service_type.clone(),
+                            gateway: String::new(),
+                        });
+                    }
+                    Err(error) => {
+                        last_error = format!("{error:#}");
+                        if last_error.contains("725") {
+                            continue; // tenta lease permanente
+                        }
+                        break; // outro erro: tenta outra porta externa
+                    }
+                }
+            }
+        }
+        Err(last_error)
+    }
+
+    fn mapping_is_ours(
+        &self,
+        external_port: u16,
+        protocol: &str,
+        internal_ip: std::net::Ipv4Addr,
+        internal_port: u16,
+    ) -> bool {
+        let args = format!(
+            "<NewRemoteHost></NewRemoteHost><NewExternalPort>{external_port}</NewExternalPort><NewProtocol>{protocol}</NewProtocol>"
+        );
+        let Ok(response) = soap_call(self, "GetSpecificPortMappingEntry", &args) else {
+            // Roteador sem consulta: o AddPortMapping aceito com nosso
+            // IP/porta já é a prova que dá pra ter.
+            return true;
+        };
+        let client = xml_tag_value(&response, "NewInternalClient");
+        let port =
+            xml_tag_value(&response, "NewInternalPort").and_then(|value| value.parse::<u16>().ok());
+        let enabled = xml_tag_value(&response, "NewEnabled");
+        client.as_deref() == Some(internal_ip.to_string().as_str())
+            && port == Some(internal_port)
+            && enabled.as_deref() != Some("0")
+    }
+
+    fn delete_mapping(&self, external_port: u16, protocol: &str) -> Result<()> {
+        let args = format!(
+            "<NewRemoteHost></NewRemoteHost><NewExternalPort>{external_port}</NewExternalPort><NewProtocol>{protocol}</NewProtocol>"
+        );
+        soap_call(self, "DeletePortMapping", &args).map(|_| ())
+    }
+}
+
+fn delete_port_mappings(mappings: &[PortMapping]) {
+    for mapping in mappings {
+        if mapping.method == "UPnP" && !mapping.control_url.is_empty() {
+            let gateway = UpnpGateway {
+                control_url: mapping.control_url.clone(),
+                service_type: mapping.service_type.clone(),
+                external_ip: None,
+            };
+            let _ = gateway.delete_mapping(mapping.external.port(), &mapping.protocol);
+        }
+        // NAT-PMP/PCP: prazo curto expira sozinho no roteador.
+    }
+}
+
+// --- NAT-PMP (RFC 6886) e PCP (RFC 6887), reserva do UPnP ------------
+
+fn gateway_candidates(internal_ip: Option<std::net::Ipv4Addr>) -> Vec<std::net::Ipv4Addr> {
+    let mut gateways = Vec::new();
+    if let Ok(value) = std::env::var("DB_UNIVERSAL_GATEWAY") {
+        if let Ok(ip) = value.trim().parse::<std::net::Ipv4Addr>() {
+            gateways.push(ip);
+        }
+    }
+    if let Some(ip) = internal_ip {
+        let octets = ip.octets();
+        if octets[3] != 1 {
+            gateways.push(std::net::Ipv4Addr::new(octets[0], octets[1], octets[2], 1));
+        }
+    }
+    gateways.dedup();
+    gateways
+}
+
+fn natpmp_port() -> u16 {
+    std::env::var("DB_UNIVERSAL_NATPMP_PORT")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(5351)
+}
+
+fn natpmp_request(protocol: &str, internal_port: u16, lifetime: u32) -> Vec<u8> {
+    let opcode = if protocol == "UDP" { 1_u8 } else { 2_u8 };
+    let mut packet = vec![0_u8, opcode, 0, 0];
+    packet.extend_from_slice(&internal_port.to_be_bytes());
+    packet.extend_from_slice(&internal_port.to_be_bytes()); // externa sugerida
+    packet.extend_from_slice(&lifetime.to_be_bytes());
+    packet
+}
+
+/// Lê a resposta NAT-PMP conferindo opcode, resultado e porta interna:
+/// resposta forjada/de outro pedido não vira mapeamento.
+fn parse_natpmp_mapping(packet: &[u8], protocol: &str, internal_port: u16) -> Option<(u16, u32)> {
+    let expected_opcode = if protocol == "UDP" { 129_u8 } else { 130_u8 };
+    if packet.len() < 16 || packet[0] != 0 || packet[1] != expected_opcode {
+        return None;
+    }
+    if u16::from_be_bytes([packet[2], packet[3]]) != 0 {
+        return None; // resultado de erro
+    }
+    if u16::from_be_bytes([packet[8], packet[9]]) != internal_port {
+        return None;
+    }
+    let external_port = u16::from_be_bytes([packet[10], packet[11]]);
+    let lifetime = u32::from_be_bytes([packet[12], packet[13], packet[14], packet[15]]);
+    if external_port == 0 || lifetime == 0 {
+        return None;
+    }
+    Some((external_port, lifetime))
+}
+
+fn natpmp_exchange(gateway: std::net::Ipv4Addr, packet: &[u8]) -> Option<Vec<u8>> {
+    let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket
+        .set_read_timeout(Some(std::time::Duration::from_millis(900)))
+        .ok()?;
+    socket.connect((gateway, natpmp_port())).ok()?;
+    socket.send(packet).ok()?;
+    let mut buffer = [0_u8; 256];
+    let size = socket.recv(&mut buffer).ok()?;
+    Some(buffer[..size].to_vec())
+}
+
+fn natpmp_external_ip(gateway: std::net::Ipv4Addr) -> Option<std::net::Ipv4Addr> {
+    let response = natpmp_exchange(gateway, &[0, 0])?;
+    if response.len() < 12 || response[0] != 0 || response[1] != 128 {
+        return None;
+    }
+    if u16::from_be_bytes([response[2], response[3]]) != 0 {
+        return None;
+    }
+    Some(std::net::Ipv4Addr::new(
+        response[8],
+        response[9],
+        response[10],
+        response[11],
+    ))
+}
+
+fn pcp_map_request(
+    protocol: &str,
+    internal_port: u16,
+    internal_ip: std::net::Ipv4Addr,
+    nonce: &[u8; 12],
+    lifetime: u32,
+) -> Vec<u8> {
+    let mut packet = Vec::with_capacity(60);
+    packet.push(2); // versão PCP
+    packet.push(1); // opcode MAP
+    packet.extend_from_slice(&0_u16.to_be_bytes()); // reservado
+    packet.extend_from_slice(&lifetime.to_be_bytes());
+    // IP do cliente como IPv4 mapeado em IPv6.
+    packet.extend_from_slice(&[0_u8; 10]);
+    packet.extend_from_slice(&[0xff, 0xff]);
+    packet.extend_from_slice(&internal_ip.octets());
+    packet.extend_from_slice(nonce);
+    packet.push(if protocol == "UDP" { 17 } else { 6 });
+    packet.extend_from_slice(&[0_u8; 3]); // reservado
+    packet.extend_from_slice(&internal_port.to_be_bytes());
+    packet.extend_from_slice(&internal_port.to_be_bytes()); // externa sugerida
+    packet.extend_from_slice(&[0_u8; 10]);
+    packet.extend_from_slice(&[0xff, 0xff]);
+    packet.extend_from_slice(&[0_u8; 4]); // externa sugerida: qualquer
+    packet
+}
+
+/// Lê a resposta PCP conferindo versão, opcode, resultado e o nonce
+/// que só nós conhecemos: resposta forjada não passa.
+fn parse_pcp_mapping(
+    packet: &[u8],
+    nonce: &[u8; 12],
+    internal_port: u16,
+) -> Option<(std::net::Ipv4Addr, u16, u32)> {
+    if packet.len() < 60 || packet[0] != 2 || packet[1] != 0x81 || packet[3] != 0 {
+        return None;
+    }
+    let lifetime = u32::from_be_bytes([packet[4], packet[5], packet[6], packet[7]]);
+    if &packet[24..36] != nonce {
+        return None;
+    }
+    if u16::from_be_bytes([packet[40], packet[41]]) != internal_port {
+        return None;
+    }
+    let external_port = u16::from_be_bytes([packet[42], packet[43]]);
+    let external_ip = std::net::Ipv4Addr::new(packet[56], packet[57], packet[58], packet[59]);
+    if external_port == 0 || lifetime == 0 {
+        return None;
+    }
+    Some((external_ip, external_port, lifetime))
+}
+
+fn natpmp_map_with(
+    gateway: std::net::Ipv4Addr,
+    ports: &[(u16, &str)],
+    exchange: &dyn Fn(&[u8]) -> Option<Vec<u8>>,
+) -> Vec<PortMapping> {
+    let Some(response) = exchange(&[0, 0]) else {
+        return Vec::new();
+    };
+    if response.len() < 12
+        || response[0] != 0
+        || response[1] != 128
+        || u16::from_be_bytes([response[2], response[3]]) != 0
+    {
+        return Vec::new();
+    }
+    let external_ip = std::net::Ipv4Addr::new(response[8], response[9], response[10], response[11]);
+    let mut mappings = Vec::new();
+    for (port, protocol) in ports {
+        if let Some(response) = exchange(&natpmp_request(protocol, *port, 3600)) {
+            if let Some((external_port, lifetime)) =
+                parse_natpmp_mapping(&response, protocol, *port)
+            {
+                mappings.push(PortMapping {
+                    external: std::net::SocketAddr::from((external_ip, external_port)),
+                    protocol: protocol.to_string(),
+                    internal_port: *port,
+                    method: "NAT-PMP".into(),
+                    expires_at: now_secs() + lifetime as u64,
+                    control_url: String::new(),
+                    service_type: String::new(),
+                    gateway: gateway.to_string(),
+                });
+            }
+        }
+    }
+    mappings
+}
+
+fn pcp_map_with(
+    gateway: std::net::Ipv4Addr,
+    internal_ip: std::net::Ipv4Addr,
+    ports: &[(u16, &str)],
+    exchange: &dyn Fn(&[u8]) -> Option<Vec<u8>>,
+) -> Vec<PortMapping> {
+    let mut mappings = Vec::new();
+    for (port, protocol) in ports {
+        let mut nonce = [0_u8; 12];
+        rand::thread_rng().fill_bytes(&mut nonce);
+        let request = pcp_map_request(protocol, *port, internal_ip, &nonce, 3600);
+        if let Some(response) = exchange(&request) {
+            if let Some((external_ip, external_port, lifetime)) =
+                parse_pcp_mapping(&response, &nonce, *port)
+            {
+                mappings.push(PortMapping {
+                    external: std::net::SocketAddr::from((external_ip, external_port)),
+                    protocol: protocol.to_string(),
+                    internal_port: *port,
+                    method: "PCP".into(),
+                    expires_at: now_secs() + lifetime as u64,
+                    control_url: String::new(),
+                    service_type: String::new(),
+                    gateway: gateway.to_string(),
+                });
+            }
+        }
+    }
+    mappings
+}
+
+/// Tenta abrir as portas pedidas (só deste PC) por UPnP, depois
+/// NAT-PMP, depois PCP. Devolve mapeamentos + explicação simples.
+fn open_port_mappings(
+    internal_ip: std::net::Ipv4Addr,
+    ports: &[(u16, &str)],
+) -> (Vec<PortMapping>, String) {
+    let mut details: Vec<String> = Vec::new();
+    if !portmap_disabled("UPNP") {
+        match upnp_gateway() {
+            Ok(gateway) => {
+                let mut mappings = Vec::new();
+                let mut errors = Vec::new();
+                for (port, protocol) in ports {
+                    match gateway.add_mapping(internal_ip, *port, protocol) {
+                        Ok(mapping) => mappings.push(mapping),
+                        Err(error) => errors.push(error),
+                    }
+                }
+                if mappings.iter().any(|mapping| mapping.protocol == "TCP") {
+                    let detail = format!(
+                        "roteador abriu a porta pra você (UPnP): {}",
+                        mappings[0].external
+                    );
+                    return (mappings, detail);
+                }
+                details.push(format!(
+                    "roteador recusou abrir a porta: {}",
+                    errors.join("; ")
+                ));
+            }
+            Err(error) => details.push(error),
+        }
+    }
+    for gateway in gateway_candidates(Some(internal_ip)) {
+        if !portmap_disabled("NATPMP") {
+            let mappings =
+                natpmp_map_with(gateway, ports, &|packet| natpmp_exchange(gateway, packet));
+            if mappings.iter().any(|mapping| mapping.protocol == "TCP") {
+                let detail = format!(
+                    "roteador abriu a porta pra você (NAT-PMP): {}",
+                    mappings[0].external
+                );
+                return (mappings, detail);
+            }
+        }
+        if !portmap_disabled("PCP") {
+            let mappings = pcp_map_with(gateway, internal_ip, ports, &|packet| {
+                natpmp_exchange(gateway, packet)
+            });
+            if mappings.iter().any(|mapping| mapping.protocol == "TCP") {
+                let detail = format!(
+                    "roteador abriu a porta pra você (PCP): {}",
+                    mappings[0].external
+                );
+                return (mappings, detail);
+            }
+        }
+    }
+    if details.is_empty() {
+        details.push("roteador não abriu a porta automaticamente".into());
+    }
+    (Vec::new(), details.join("; "))
+}
+
+/// Veredito de alcançabilidade em linguagem simples pra tela.
+/// Estados: "internet" (porta aberta confirmada), "internet_provavel"
+/// (endereço público descoberto, sem confirmação do roteador),
+/// "relay" (só pelo ajudante), "casa" (só rede de casa), "procurando".
+fn reachability_verdict(
+    mapped: Option<std::net::SocketAddr>,
+    mapped_detail: &str,
+    stun_observed: Option<std::net::SocketAddr>,
+    stun_detail: &str,
+    relay_count: usize,
+) -> (String, String) {
+    if let Some(external) = mapped {
+        if let std::net::IpAddr::V4(ip) = external.ip() {
+            if ipv4_is_cgnat(ip) || ip.is_private() {
+                let relay_note = if relay_count > 0 {
+                    " O caminho reserva (ajudante) está ligado e é por ele que o mundo fala com você."
+                } else {
+                    " Sem um ajudante online, ninguém de fora alcança este PC por enquanto."
+                };
+                return (
+                    if relay_count > 0 { "relay" } else { "casa" }.into(),
+                    format!(
+                        "Sua operadora coloca vários clientes atrás do mesmo endereço (CGNAT): mesmo com a porta aberta no roteador, o mundo não chega direto.{relay_note}"
+                    ),
+                );
+            }
+        }
+        return (
+            "internet".into(),
+            format!(
+                "Alcançável da internet ✓ — outros computadores, em qualquer país, conseguem falar direto com o seu ({mapped_detail})."
+            ),
+        );
+    }
+    if let Some(observed) = stun_observed {
+        if let std::net::IpAddr::V4(ip) = observed.ip() {
+            if ipv4_is_public(ip) {
+                return (
+                    "internet_provavel".into(),
+                    format!(
+                        "Endereço público descoberto ({observed}); o roteador não confirmou a abertura ({mapped_detail}), então a conversa direta depende do roteador dos dois lados{}.",
+                        if relay_count > 0 {
+                            " e o caminho reserva está ligado"
+                        } else {
+                            ""
+                        }
+                    ),
+                );
+            }
+        }
+    }
+    if relay_count > 0 {
+        return (
+            "relay".into(),
+            format!(
+                "Só rede de casa direto ({mapped_detail}; {stun_detail}), mas o caminho reserva está ligado: o mundo fala com você pelo ajudante."
+            ),
+        );
+    }
+    (
+        "casa".into(),
+        format!(
+            "Só rede de casa por enquanto: {mapped_detail}; {stun_detail}. Confira se o UPnP está ligado no roteador e permita o DB Universal no firewall do Windows."
+        ),
+    )
+}
+
+/// Comandos da regra de firewall do Windows: só o executável do DB e
+/// só a porta de pares (TCP+UDP, entrada). Nada além disso.
+fn windows_firewall_commands(exe: &Path, p2p_port: u16) -> Vec<String> {
+    let program = exe.display().to_string().replace('"', "");
+    ["TCP", "UDP"]
+        .iter()
+        .map(|protocol| {
+            format!(
+                "netsh advfirewall firewall add rule name=\"DB Universal\" dir=in action=allow program=\"{program}\" protocol={protocol} localport={p2p_port} profile=any"
+            )
+        })
+        .collect()
+}
+
+fn request_windows_firewall(p2p_port: u16) -> Result<String> {
+    #[cfg(windows)]
+    {
+        let exe = std::env::current_exe().context("não achei o executável do DB Universal")?;
+        // UAC: o Windows pede a permissão na tela, em linguagem dele;
+        // sem o "Sim" da pessoa, nenhuma regra é criada.
+        let script = windows_firewall_commands(&exe, p2p_port)
+            .iter()
+            .map(|command| {
+                let parts: Vec<&str> = command.splitn(2, ' ').collect();
+                format!(
+                    "Start-Process {} -ArgumentList '{}' -Verb RunAs -Wait",
+                    parts[0],
+                    parts[1].replace('\'', "''")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        let status = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", &script])
+            .status()
+            .context("não consegui pedir a permissão do firewall")?;
+        if status.success() {
+            return Ok(
+                "Permissão pedida ao Windows. Se você clicou em Sim, o firewall já deixa outros computadores falarem com o DB Universal."
+                    .into(),
+            );
+        }
+        bail!("o Windows não criou a regra (permissão negada?)");
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = p2p_port;
+        bail!("botão de firewall é só no Windows; neste sistema a porta de pares já escuta normalmente")
+    }
 }
 
 // --- Relay (caminho reserva via super peer com consentimento) ----------
@@ -18968,14 +20019,134 @@ fn validate_folder_index(index: &FolderIndex) -> Result<()> {
     Ok(())
 }
 
+struct FolderDiff {
+    missing: Vec<String>,
+    extra: Vec<String>,
+    resized: Vec<String>,
+}
+impl FolderDiff {
+    fn is_empty(&self) -> bool {
+        self.missing.is_empty() && self.extra.is_empty() && self.resized.is_empty()
+    }
+}
+
+/// Varredura rápida da pasta: caminho relativo -> (tipo, tamanho),
+/// sem hashear nada e sem seguir atalho.
+fn scan_folder_sizes(root: &Path) -> Result<std::collections::HashMap<String, (String, u64)>> {
+    let mut found = std::collections::HashMap::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir)
+            .with_context(|| format!("não consegui ler a pasta {}", dir.display()))?
+        {
+            let entry = entry
+                .with_context(|| format!("não consegui ler um item dentro de {}", dir.display()))?;
+            let path = entry.path();
+            let kind = entry.file_type()?;
+            if kind.is_symlink() {
+                bail!(
+                    "a pasta tem um atalho ({}); o DB não segue atalhos",
+                    path.display()
+                );
+            }
+            let relative = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if kind.is_dir() {
+                found.insert(relative, ("dir".to_string(), 0));
+                stack.push(path);
+            } else if kind.is_file() {
+                found.insert(relative, ("file".to_string(), entry.metadata()?.len()));
+            }
+        }
+    }
+    Ok(found)
+}
+
+fn folder_index_diff(
+    old_index: &FolderIndex,
+    scanned: &std::collections::HashMap<String, (String, u64)>,
+) -> FolderDiff {
+    let mut diff = FolderDiff {
+        missing: Vec::new(),
+        extra: Vec::new(),
+        resized: Vec::new(),
+    };
+    for entry in &old_index.entries {
+        match scanned.get(&entry.path) {
+            None => diff.missing.push(entry.path.clone()),
+            Some((kind, size)) => {
+                if *kind != entry.kind || (entry.kind == "file" && *size != entry.size) {
+                    diff.resized.push(format!(
+                        "{} (publicado: {} bytes, agora: {} bytes)",
+                        entry.path, entry.size, size
+                    ));
+                }
+            }
+        }
+    }
+    for path in scanned.keys() {
+        if !old_index.entries.iter().any(|entry| &entry.path == path) {
+            diff.extra.push(path.clone());
+        }
+    }
+    diff.missing.sort();
+    diff.extra.sort();
+    diff.resized.sort();
+    diff
+}
+
+fn folder_diff_message(name: &str, diff: &FolderDiff) -> String {
+    let examples = |items: &[String]| items.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+    let mut parts = Vec::new();
+    if !diff.resized.is_empty() {
+        parts.push(format!(
+            "{} arquivo(s) mudaram de tamanho: {}",
+            diff.resized.len(),
+            examples(&diff.resized)
+        ));
+    }
+    if !diff.extra.is_empty() {
+        parts.push(format!(
+            "{} item(ns) novo(s) na pasta: {}",
+            diff.extra.len(),
+            examples(&diff.extra)
+        ));
+    }
+    if !diff.missing.is_empty() {
+        parts.push(format!(
+            "{} item(ns) sumiram da pasta: {}",
+            diff.missing.len(),
+            examples(&diff.missing)
+        ));
+    }
+    format!(
+        "a pasta \u{201c}{name}\u{201d} mudou desde que foi publicada ({}). Por isso não dá pra apontar de novo pro mesmo item: quem baixar precisa receber exatamente o que foi publicado. Se quer a versão nova na rede, apague este item e suba a pasta de novo; se foi engano (save, log, cache), restaure os arquivos e tente outra vez.",
+        parts.join("; ")
+    )
+}
+
 fn collect_folder_entries(root: &Path) -> Result<Vec<(FolderEntry, Option<PathBuf>)>> {
     let mut entries = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
-        let mut children: Vec<PathBuf> = fs::read_dir(&dir)?
-            .flatten()
-            .map(|entry| entry.path())
-            .collect();
+        // Erro ao ler um item da pasta NÃO é ignorado em silêncio:
+        // arquivo pulado sem aviso faz a pasta publicada ficar menor
+        // que a de verdade (e o dono só descobre comparando tamanhos).
+        let mut children: Vec<PathBuf> = Vec::new();
+        for entry in fs::read_dir(&dir)
+            .with_context(|| format!("não consegui ler a pasta {}", dir.display()))?
+        {
+            children.push(
+                entry
+                    .with_context(|| {
+                        format!("não consegui ler um item dentro de {}", dir.display())
+                    })?
+                    .path(),
+            );
+        }
         children.sort();
         for child in children {
             let metadata = fs::symlink_metadata(&child)?;
@@ -22562,6 +23733,26 @@ fn serve_connection(
                     }
                 }
             }
+            ("POST", "/local/v1/firewall") => {
+                // Botão leigo do Meu PC: pede ao Windows (UAC) a regra
+                // só do DB e só da porta de pares. Sem o Sim da pessoa,
+                // nada muda.
+                let length = content_length.unwrap_or(0) as usize;
+                let _ = read_exact_body(&mut stream, &initial_body, length, 16 * 1024)?;
+                let port = control.p2p_port.load(Ordering::Relaxed) as u16;
+                match request_windows_firewall(port) {
+                    Ok(message) => local_json(
+                        &mut stream,
+                        serde_json::json!({"ok": true, "message": message, "status": control.status()}),
+                        origin,
+                    ),
+                    Err(error) => local_json(
+                        &mut stream,
+                        serde_json::json!({"ok": false, "message": format!("{error:#}"), "status": control.status()}),
+                        origin,
+                    ),
+                }
+            }
             ("POST", "/local/v1/upload") => handle_local_upload(
                 &mut stream,
                 control,
@@ -24857,9 +26048,28 @@ fn serve_with_listener(
         thread::spawn(move || {
             let mut credited_served = 0_u64;
             let mut next_sleep_secs = 60_u64;
+            // Mapeamentos abertos no roteador (UPnP/NAT-PMP/PCP) e
+            // quando tentar de novo/renovar. Sem isso o PC só anuncia
+            // endereço de casa e o mundo não alcança.
+            let mut port_mappings: Vec<PortMapping> = Vec::new();
+            let mut portmap_detail = String::new();
+            let mut next_portmap_attempt = 0_u64;
             loop {
                 if control.paused.load(Ordering::Relaxed) {
-                    // Pausa do "Meu PC" vale também pro papel de servidor.
+                    // Pausa do "Meu PC" vale também pro papel de servidor
+                    // e fecha a porta aberta no roteador.
+                    if !port_mappings.is_empty() {
+                        delete_port_mappings(&port_mappings);
+                        port_mappings.clear();
+                        next_portmap_attempt = 0;
+                    }
+                    if let Ok(mut state) = control.reachability_state.lock() {
+                        *state = "casa".into();
+                    }
+                    if let Ok(mut detail) = control.reachability_detail.lock() {
+                        *detail =
+                            "Pausado por você: porta fechada no roteador e nada anunciado.".into();
+                    }
                     control.step_down_super_peer(
                         "Compartilhamento pausado: seu computador saiu do papel de servidor por enquanto.",
                     );
@@ -24910,27 +26120,88 @@ fn serve_with_listener(
                             thread::sleep(std::time::Duration::from_millis(400));
                         }
                     }
-                    // Endereço público observado via STUN a partir da
-                    // porta de pares; candidates nunca são 127.0.0.1.
-                    let observed = stun_observed_address(port);
-                    if let Ok(mut slot) = control.p2p_public_address.lock() {
-                        *slot = observed.map(|addr| addr.to_string()).unwrap_or_default();
+                    // 1) Abrir caminho no roteador (UPnP, depois
+                    // NAT-PMP, depois PCP): porta de pares TCP+UDP e,
+                    // se for servidor de encontro, a porta dele também
+                    // (é assim que o relay vira alcançável de verdade).
+                    // Renova antes de vencer; falha tenta de novo em
+                    // 5 min sem martelar o roteador.
+                    let internal_ip = lan_address(port)
+                        .and_then(|addr| addr.rsplit_once(':').map(|(h, _)| h.to_string()))
+                        .and_then(|host| host.parse::<std::net::Ipv4Addr>().ok());
+                    let mut wanted_ports: Vec<(u16, &str)> = vec![(port, "TCP"), (port, "UDP")];
+                    if control.super_peer_serving.load(Ordering::Relaxed) {
+                        wanted_ports.push((control.super_peer_port(), "TCP"));
                     }
-                    if let Ok(mut hint) = control.network_hint.lock() {
-                        *hint = if observed.is_some() {
-                            format!(
-                                "Se o Windows perguntar sobre o firewall, permita o DB Universal: é assim que outros computadores falam com o seu (porta {port})."
-                            )
+                    let mappings_fresh = !port_mappings.is_empty()
+                        && wanted_ports.iter().all(|(wanted, protocol)| {
+                            port_mappings.iter().any(|mapping| {
+                                mapping.internal_port == *wanted
+                                    && mapping.protocol == *protocol
+                                    && (mapping.expires_at == 0
+                                        || mapping.expires_at > now_secs() + 300)
+                            })
+                        });
+                    if port > 0 && !mappings_fresh && now_secs() >= next_portmap_attempt {
+                        if let Some(internal_ip) = internal_ip {
+                            let (mappings, detail) = open_port_mappings(internal_ip, &wanted_ports);
+                            portmap_detail = detail;
+                            if mappings.is_empty() {
+                                next_portmap_attempt = now_secs() + 300;
+                            } else {
+                                let soonest_expiry = mappings
+                                    .iter()
+                                    .map(|mapping| mapping.expires_at)
+                                    .filter(|expiry| *expiry > 0)
+                                    .min();
+                                next_portmap_attempt = soonest_expiry
+                                    .map(|expiry| expiry.saturating_sub(600))
+                                    .unwrap_or_else(|| now_secs() + 3600)
+                                    .max(now_secs() + 300);
+                                port_mappings = mappings;
+                            }
                         } else {
-                            "Não consegui descobrir o endereço público do seu computador. Confira a internet; se o Windows perguntar sobre o firewall, permita o DB Universal.".into()
-                        };
+                            portmap_detail = "não achei o endereço deste PC na rede de casa".into();
+                            next_portmap_attempt = now_secs() + 300;
+                        }
+                    }
+                    let mapped_peer = port_mappings
+                        .iter()
+                        .find(|mapping| mapping.internal_port == port && mapping.protocol == "TCP")
+                        .map(|mapping| mapping.external);
+                    // 2) Endereço público observado via STUN (com motivo
+                    // quando não descobre); candidates nunca 127.0.0.1.
+                    let (observed, stun_detail) = stun_probe(port);
+                    if let Ok(mut slot) = control.p2p_public_address.lock() {
+                        *slot = mapped_peer
+                            .or(observed)
+                            .map(|addr| addr.to_string())
+                            .unwrap_or_default();
                     }
                     let relay_addresses = control
                         .relay_registered
                         .lock()
                         .map(|relays| relays.clone())
                         .unwrap_or_default();
-                    let mut candidates = build_candidates(observed, port, &relay_addresses);
+                    // 3) Veredito honesto pra tela.
+                    let (reach_state, reach_detail) = reachability_verdict(
+                        mapped_peer,
+                        &portmap_detail,
+                        observed,
+                        &stun_detail,
+                        relay_addresses.len(),
+                    );
+                    if let Ok(mut state) = control.reachability_state.lock() {
+                        *state = reach_state;
+                    }
+                    if let Ok(mut detail) = control.reachability_detail.lock() {
+                        *detail = reach_detail.clone();
+                    }
+                    if let Ok(mut hint) = control.network_hint.lock() {
+                        *hint = reach_detail;
+                    }
+                    let mut candidates =
+                        build_candidates(mapped_peer, observed, port, &relay_addresses);
                     if candidates.is_empty()
                         && std::env::var("DB_UNIVERSAL_ALLOW_LOOPBACK_CANDIDATES").as_deref()
                             == Ok("1")
@@ -24938,16 +26209,46 @@ fn serve_with_listener(
                         candidates.push(format!("127.0.0.1:{port}"));
                     }
                     let rendezvous_address = if control.super_peer_serving.load(Ordering::Relaxed) {
-                        // Super peer se anuncia pelo endereço alcançável,
-                        // nunca 127.0.0.1.
-                        let host = observed.map(|addr| addr.ip().to_string()).or_else(|| {
-                            lan_address(control.super_peer_port()).and_then(|addr| {
-                                addr.rsplit_once(':').map(|(host, _)| host.to_string())
+                        // Super peer se anuncia pelo endereço alcançável:
+                        // porta aberta no roteador primeiro (é o que faz
+                        // o relay funcionar entre países), nunca 127.0.0.1.
+                        if let Some(mapped) = port_mappings.iter().find(|mapping| {
+                            mapping.internal_port == control.super_peer_port()
+                                && mapping.protocol == "TCP"
+                        }) {
+                            if matches!(mapped.external.ip(), std::net::IpAddr::V4(ip) if ipv4_is_public(ip))
+                            {
+                                mapped.external.to_string()
+                            } else {
+                                String::new()
+                            }
+                        } else {
+                            // Endereço público configurado na mão pelo
+                            // dono vale como está (inclusive em teste);
+                            // observado via STUN só se for público.
+                            let manual_host = std::env::var("DB_UNIVERSAL_PUBLIC_ADDRESS")
+                                .ok()
+                                .and_then(|value| value.trim().parse::<std::net::SocketAddr>().ok())
+                                .map(|addr| addr.ip().to_string());
+                            let host = manual_host.or_else(|| {
+                                observed
+                                    .filter(|addr| {
+                                        matches!(addr.ip(), std::net::IpAddr::V4(ip) if ipv4_is_public(ip))
+                                    })
+                                    .map(|addr| addr.ip().to_string())
                             })
-                        });
-                        match host {
-                            Some(host) => format!("{host}:{}", control.super_peer_port()),
-                            None => String::new(),
+                                .or_else(|| {
+                                    lan_address(control.super_peer_port()).and_then(|addr| {
+                                        addr.rsplit_once(':')
+                                            .map(|(host, _)| host.to_string())
+                                    })
+                                });
+                            match host {
+                                Some(host) => {
+                                    format!("{host}:{}", control.super_peer_port())
+                                }
+                                None => String::new(),
+                            }
                         }
                     } else {
                         String::new()
@@ -29887,7 +31188,12 @@ mod tests {
         assert!(parse_stun_response(&packet, &[9_u8; 12]).is_none());
 
         // Candidates: público primeiro, relay depois, nunca 127.0.0.1.
-        let candidates = build_candidates(Some(observed), 7001, &["198.51.100.5:7002".to_string()]);
+        let candidates = build_candidates(
+            None,
+            Some(observed),
+            7001,
+            &["198.51.100.5:7002".to_string()],
+        );
         assert_eq!(candidates[0], "203.0.113.9:7001");
         assert!(candidates.contains(&"relay:198.51.100.5:7002".to_string()));
         assert!(!candidates.iter().any(|c| c.starts_with("127.")));
@@ -29906,6 +31212,185 @@ mod tests {
         assert!(peers.iter().any(|peer| {
             peer.address == format!("relay://198.51.100.5:7002/{}", identity.node_id)
         }));
+    }
+
+    #[test]
+    fn portmap_upnp_only_own_pc_and_forged_router_rejected() {
+        // SSDP: LOCATION é lido, mas só rede de casa passa.
+        let response = "HTTP/1.1 200 OK\r\nLOCATION: http://192.168.1.1:5000/desc.xml\r\nST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\r\n";
+        assert_eq!(
+            parse_ssdp_location(response).as_deref(),
+            Some("http://192.168.1.1:5000/desc.xml")
+        );
+        assert!(validate_router_url("http://192.168.1.1:5000/desc.xml", false).is_ok());
+        // Forjado apontando pra internet, metadados, hostname ou com
+        // usuário: recusado antes de qualquer conexão (anti-SSRF).
+        for forged in [
+            "http://203.0.113.9:5000/desc.xml",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://roteador.local/desc.xml",
+            "http://admin@192.168.1.1/desc.xml",
+            "https://192.168.1.1/desc.xml",
+        ] {
+            assert!(validate_router_url(forged, false).is_err(), "{forged}");
+        }
+        // Descrição com serviço WANIPConnection resolve o controle no
+        // mesmo roteador; controle em outro aparelho é recusado.
+        let xml = "<root><device><serviceList><service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType><controlURL>/ctl/IPConn</controlURL></service></serviceList></device></root>";
+        let (service, control) =
+            parse_upnp_service(xml, "http://192.168.1.1:5000/desc.xml").unwrap();
+        assert!(service.contains("WANIPConnection"));
+        assert_eq!(control, "http://192.168.1.1:5000/ctl/IPConn");
+        let forged = xml.replace("/ctl/IPConn", "http://192.168.1.99:5000/ctl");
+        assert!(parse_upnp_service(&forged, "http://192.168.1.1:5000/desc.xml").is_none());
+        // Pedido de mapeamento: sempre o IP deste PC e a porta do DB.
+        let args = upnp_add_mapping_args("192.168.1.12".parse().unwrap(), 7001, 7001, "TCP", 3600);
+        assert!(args.contains("<NewInternalClient>192.168.1.12</NewInternalClient>"));
+        assert!(args.contains("<NewInternalPort>7001</NewInternalPort>"));
+        assert!(args.contains("DB Universal"));
+    }
+
+    #[test]
+    fn portmap_natpmp_pcp_forged_responses_rejected() {
+        // NAT-PMP válido ecoa a porta interna; forjado não passa.
+        let mut response = vec![0_u8, 130, 0, 0, 0, 0, 0, 1];
+        response.extend_from_slice(&7001_u16.to_be_bytes());
+        response.extend_from_slice(&7001_u16.to_be_bytes());
+        response.extend_from_slice(&3600_u32.to_be_bytes());
+        assert_eq!(
+            parse_natpmp_mapping(&response, "TCP", 7001),
+            Some((7001, 3600))
+        );
+        assert!(parse_natpmp_mapping(&response, "TCP", 7002).is_none());
+        assert!(parse_natpmp_mapping(&response, "UDP", 7001).is_none());
+        let mut error = response.clone();
+        error[3] = 2; // resultado de erro do roteador
+        assert!(parse_natpmp_mapping(&error, "TCP", 7001).is_none());
+
+        // PCP válido traz o nonce que só nós conhecemos.
+        let nonce = [9_u8; 12];
+        let request = pcp_map_request("TCP", 7001, "192.168.1.12".parse().unwrap(), &nonce, 3600);
+        assert_eq!(request.len(), 60);
+        let mut reply = request.clone();
+        reply[1] = 0x81;
+        reply[42..44].copy_from_slice(&7001_u16.to_be_bytes());
+        reply[56..60].copy_from_slice(&[203, 0, 113, 10]);
+        let parsed = parse_pcp_mapping(&reply, &nonce, 7001).unwrap();
+        assert_eq!(parsed.0.to_string(), "203.0.113.10");
+        assert_eq!(parsed.1, 7001);
+        assert!(parse_pcp_mapping(&reply, &[1_u8; 12], 7001).is_none());
+        assert!(parse_pcp_mapping(&reply, &nonce, 7002).is_none());
+    }
+
+    #[test]
+    fn portmap_natpmp_pcp_simulated_gateway() {
+        // Gateway simulado em processo: o sandbox bloqueia resposta UDP
+        // via socket, então a troca é injetada. O caminho de produção
+        // usa a mesma função com o socket de verdade.
+        let gateway: std::net::Ipv4Addr = "192.168.1.1".parse().unwrap();
+        let natpmp = |packet: &[u8]| -> Option<Vec<u8>> {
+            if packet == [0, 0] {
+                let mut reply = vec![0_u8, 128, 0, 0, 0, 0, 0, 1];
+                reply.extend_from_slice(&[203, 0, 113, 20]);
+                return Some(reply);
+            }
+            let opcode = packet[1];
+            let internal = u16::from_be_bytes([packet[4], packet[5]]);
+            let mut reply = vec![0_u8, 128 + opcode, 0, 0, 0, 0, 0, 1];
+            reply.extend_from_slice(&internal.to_be_bytes());
+            reply.extend_from_slice(&internal.to_be_bytes());
+            reply.extend_from_slice(&3600_u32.to_be_bytes());
+            Some(reply)
+        };
+        let mappings = natpmp_map_with(gateway, &[(7001, "TCP"), (7001, "UDP")], &natpmp);
+        assert_eq!(mappings.len(), 2);
+        assert!(mappings
+            .iter()
+            .all(|m| m.external.to_string() == "203.0.113.20:7001"));
+        assert!(mappings
+            .iter()
+            .all(|m| m.method == "NAT-PMP" && m.internal_port == 7001));
+
+        let pcp = |packet: &[u8]| -> Option<Vec<u8>> {
+            let mut reply = packet.to_vec();
+            reply[1] = 0x81;
+            let internal = u16::from_be_bytes([packet[40], packet[41]]);
+            reply[42..44].copy_from_slice(&internal.to_be_bytes());
+            reply[44..60].copy_from_slice(&[0; 16]);
+            reply[56..60].copy_from_slice(&[203, 0, 113, 30]);
+            Some(reply)
+        };
+        let mappings = pcp_map_with(
+            gateway,
+            "192.168.1.12".parse().unwrap(),
+            &[(7001, "TCP"), (7001, "UDP")],
+            &pcp,
+        );
+        assert_eq!(mappings.len(), 2);
+        assert!(mappings
+            .iter()
+            .all(|m| m.external.to_string() == "203.0.113.30:7001"));
+        assert!(mappings.iter().all(|m| m.method == "PCP"));
+        // Gateway mudo ou forjado: nenhum mapeamento.
+        assert!(natpmp_map_with(gateway, &[(7001, "TCP")], &|_| None).is_empty());
+        assert!(pcp_map_with(
+            gateway,
+            "192.168.1.12".parse().unwrap(),
+            &[(7001, "TCP")],
+            &|_| Some(vec![0_u8; 60])
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn reachability_verdict_and_cgnat_candidate() {
+        let mapped: std::net::SocketAddr = "203.0.113.10:7001".parse().unwrap();
+        let (state, detail) =
+            reachability_verdict(Some(mapped), "roteador abriu (UPnP)", None, "sem STUN", 0);
+        assert_eq!(state, "internet");
+        assert!(detail.contains("Alcançável da internet"));
+        // CGNAT: porta aberta no roteador não resolve; relay é o caminho.
+        let cgnat: std::net::SocketAddr = "100.64.1.2:7001".parse().unwrap();
+        let (state, detail) = reachability_verdict(Some(cgnat), "UPnP", None, "sem STUN", 1);
+        assert_eq!(state, "relay");
+        assert!(detail.contains("CGNAT"));
+        let (state, _) = reachability_verdict(Some(cgnat), "UPnP", None, "sem STUN", 0);
+        assert_eq!(state, "casa");
+        // Só STUN: provável, sem prometer.
+        let observed: std::net::SocketAddr = "203.0.113.9:54321".parse().unwrap();
+        let (state, _) = reachability_verdict(None, "roteador sem UPnP", Some(observed), "ok", 0);
+        assert_eq!(state, "internet_provavel");
+        // Nada: só casa, com motivo.
+        let (state, detail) =
+            reachability_verdict(None, "roteador sem UPnP", None, "UDP barrado", 0);
+        assert_eq!(state, "casa");
+        assert!(detail.contains("Só rede de casa"));
+        // Candidate CGNAT nunca é anunciado nem aceito de outro nó.
+        assert!(!candidate_is_usable("100.64.1.2:7001"));
+        let candidates = build_candidates(Some(cgnat), Some(observed), 7001, &[]);
+        assert!(!candidates.iter().any(|c| c.starts_with("100.64.")));
+        assert!(candidates.contains(&"203.0.113.9:54321".to_string()));
+        assert!(candidates.contains(&"203.0.113.9:7001".to_string()));
+        // Mapeado confirmado vem primeiro.
+        let candidates = build_candidates(Some(mapped), Some(observed), 7001, &[]);
+        assert_eq!(candidates[0], "203.0.113.10:7001");
+    }
+
+    #[test]
+    fn windows_firewall_rule_only_db_exe_and_peer_port() {
+        let commands = windows_firewall_commands(
+            Path::new(r"C:\Users\rafael\DB Universal\DB Universal.exe"),
+            7001,
+        );
+        assert_eq!(commands.len(), 2);
+        for command in &commands {
+            assert!(command.contains("name=\"DB Universal\""));
+            assert!(command.contains(r#"program="C:\Users\rafael\DB Universal\DB Universal.exe""#));
+            assert!(command.contains("localport=7001"));
+            assert!(command.contains("dir=in"));
+        }
+        assert!(commands[0].contains("protocol=TCP"));
+        assert!(commands[1].contains("protocol=UDP"));
     }
 
     #[test]
@@ -35968,6 +37453,22 @@ mod tests {
         let info = update_info_from_json(&release, "0.3.0", "macos");
         assert_eq!(info["checked"], true);
         assert!(info["download_url"].is_null());
+        // Release nova ainda SEM o pacote Windows (gerando): faixa
+        // não aparece; só fica registrado que está a caminho.
+        let generating = serde_json::json!({
+            "tag_name": "v0.4.0",
+            "html_url": "https://example.invalid/releases/v0.4.0",
+            "assets": [
+                {"name": "db-universal-linux-x64.tar.gz", "browser_download_url": "https://example.invalid/linux.tar.gz"}
+            ]
+        });
+        let info = update_info_from_json(&generating, "0.3.0", "windows");
+        assert_eq!(info["update_available"], false);
+        assert_eq!(info["update_pending_package"], true);
+        assert!(info["download_url"].is_null());
+        let info = update_info_from_json(&generating, "0.3.0", "linux");
+        assert_eq!(info["update_available"], true);
+        assert_eq!(info["update_pending_package"], false);
         // Release mais velha que a instalada não é atualização.
         let old = serde_json::json!({"tag_name": "v0.2.1", "html_url": "https://example.invalid/old", "assets": []});
         let info = update_info_from_json(&old, "0.3.0", "linux");
@@ -37034,6 +38535,91 @@ mod tests {
         assert!(control
             .folder_index_view(&hex_hash(hash(b"nada")), &identity.secret)
             .is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn folder_size_counts_repeated_files_and_repoint_explains_change() {
+        let root = std::env::temp_dir().join(format!(
+            "db-folder-size-test-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        // Pasta com arquivos REPETIDOS (mesmo conteúdo 3x) e tamanhos
+        // conhecidos: o tamanho exibido é a soma de tudo, igual ao
+        // Windows — dedup de pedaço não encolhe a pasta na tela.
+        let folder = root.join("GTA VI");
+        fs::create_dir_all(folder.join("sub")).unwrap();
+        let repeated = vec![42_u8; 300_000];
+        fs::write(folder.join("a.bin"), &repeated).unwrap();
+        fs::write(folder.join("sub").join("b.bin"), &repeated).unwrap();
+        fs::write(folder.join("sub").join("c.bin"), &repeated).unwrap();
+        fs::write(folder.join("leiame.txt"), b"ola").unwrap();
+        let content_total = 300_000_u64 * 3 + 3;
+
+        let described = describe_original_path(&folder).unwrap();
+        assert_eq!(described["size"], content_total);
+        assert_eq!(described["files"], 4);
+        assert_eq!(described["dirs"], 1);
+
+        let package = root.join("data").join("package");
+        fs::create_dir_all(package.join("chunks")).unwrap();
+        let manifest = manifest_from_bytes("base.zip".into(), b"base");
+        let identity = load_identity(&root.join("id.json")).unwrap();
+        let control = LocalControl::new(
+            &package,
+            manifest.clone(),
+            availability_from_manifest(&manifest),
+            None,
+            &identity.node_id,
+            &identity.public_key,
+        );
+        let added = control.add_original(&folder).unwrap();
+        let hash = added["content_hash"].as_str().unwrap().to_string();
+        let item = control
+            .catalog_items()
+            .into_iter()
+            .find(|item| item.content_hash == hash)
+            .unwrap();
+        assert_eq!(item.size, content_total, "tela mostra a soma dos arquivos");
+        assert!(item.download_size >= content_total);
+        assert_eq!(item.original_saved_bytes, content_total);
+
+        // Pasta igual movida: aponta de novo.
+        let moved = root.join("GTA VI movido");
+        fs::rename(&folder, &moved).unwrap();
+        control.repoint_original(&hash, &moved).unwrap();
+
+        // Pasta viva mudou (arquivo novo + um cresceu): erro claro
+        // dizendo o que mudou, sem hashear tudo à toa.
+        fs::write(moved.join("save.dat"), b"progresso").unwrap();
+        fs::write(moved.join("leiame.txt"), b"ola mundo maior").unwrap();
+        let error = control
+            .repoint_original(&hash, &moved)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("mudou desde que foi publicada"), "{error}");
+        assert!(error.contains("save.dat"), "{error}");
+        assert!(error.contains("leiame.txt"), "{error}");
+        assert!(
+            error.contains("apague este item e suba a pasta de novo"),
+            "{error}"
+        );
+
+        // Mesmo tamanho, conteúdo trocado: também aponta o arquivo.
+        fs::remove_file(moved.join("save.dat")).unwrap();
+        fs::write(moved.join("leiame.txt"), b"xyz").unwrap();
+        let error = control
+            .repoint_original(&hash, &moved)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("leiame.txt"), "{error}");
+        assert!(error.contains("conteúdo diferente"), "{error}");
+
+        // Restaurada: volta a apontar.
+        fs::write(moved.join("leiame.txt"), b"ola").unwrap();
+        control.repoint_original(&hash, &moved).unwrap();
         fs::remove_dir_all(root).unwrap();
     }
 }
