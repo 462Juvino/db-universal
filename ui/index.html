@@ -545,6 +545,12 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0d1015;border:1px so
       <p>Ele é dividido em pedaços, conferido e guardado para poder ser baixado de novo. Sem limite de tamanho: pode ser um filme, um jogo ou um arquivo de 1 TB — o único limite é o espaço livre no seu disco. Se não couber, a gente avisa antes de começar.</p>
       <input id="fileInput" type="file" hidden>
       <input id="folderInput" type="file" webkitdirectory hidden>
+      <div style="text-align:left;max-width:640px;margin:14px auto">
+        <b>Como guardar?</b>
+        <label style="display:block;margin-top:8px"><input type="radio" name="addMode" value="duplicate" checked> <b>Duplicar pro DB</b> — copia pra dentro do DB. Pode apagar ou mover o original depois; ocupa espaço em dobro.</label>
+        <label style="display:block;margin-top:8px"><input type="radio" name="addMode" value="original"> <b>Usar o arquivo onde ele está</b> — sem cópia, economiza disco. Se mover ou apagar o original, o item sai do ar até você apontar de novo.</label>
+        <p class="meta" id="addModeHint" style="margin:6px 0 0"></p>
+      </div>
       <button class="primary" id="chooseFile" type="button">Escolher arquivo</button>
       <button id="chooseFolder" type="button">Escolher pasta</button>
       <div class="cover-panel">
@@ -771,6 +777,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0d1015;border:1px so
       <button id="storagePick" type="button" class="ghost">Escolher pasta…</button>
       <button id="storageMove" type="button">Mudar de lugar</button>
     </div>
+    <p id="originalHint" style="margin:6px 0 0"></p>
     <p id="storageHint" style="margin:6px 0 0">A mudança copia e confere tudo antes de trocar; se algo falhar, continua no lugar antigo. Sua conta vai junto.</p>
   </div></div></div></section>
  </main>
@@ -961,6 +968,12 @@ function bindActions(){
   c.onkeydown=e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();openDetail(c.dataset.openItem)}};
  });
  document.querySelectorAll("[data-lib-item]").forEach(b=>b.onclick=()=>{selectedLibrary=b.dataset.libItem;draw()});
+ document.querySelectorAll("[data-original-repoint]").forEach(b=>b.onclick=async e=>{e.stopPropagation();
+  try{notice("Escolha onde o arquivo está agora…","");await localPost("/local/v1/original/repoint",{content_hash:b.dataset.originalRepoint});toast("Apontado de novo ✓ item de volta no ar");refresh()}
+  catch(err){notice("Não consegui apontar: "+err.message,"bad")}});
+ document.querySelectorAll("[data-original-duplicate]").forEach(b=>b.onclick=async e=>{e.stopPropagation();
+  try{notice("Duplicando pro DB, conferindo os pedaços…","");await localPost("/local/v1/original/duplicate",{content_hash:b.dataset.originalDuplicate});toast("Duplicado pro DB ✓ agora pode mover o original");refresh()}
+  catch(err){notice("Não consegui duplicar: "+err.message,"bad")}});
  document.querySelectorAll("[data-rate]").forEach(b=>b.onclick=async e=>{
   e.stopPropagation();
   try{await localPost("/local/v1/rate",{content_hash:b.dataset.rate,stars:Number(b.dataset.stars)});
@@ -1051,7 +1064,8 @@ function drawLibrary(){
   <div class="lib-detail">
    <div class="lib-cover">${item.cover_url?`<img src="${esc(endpoint+item.cover_url)}" alt="Capa de ${esc(item.title)}" onerror="this.remove()">`:`<div class="ph" style="background:${k.bg}">${kindIcon(k.icon,56)}</div>`}</div>
    <h3>${esc(prettyName(item.title))}</h3>
-   <p class="meta">${esc(item.title)} · ${bytes(item.size)} · guardado neste computador</p>
+   <p class="meta">${esc(item.title)} · ${bytes(item.size)} · ${item.original_mode?"usando o arquivo onde ele está (sem cópia)":"guardado neste computador"}</p>
+   ${item.original_mode?`<p class="meta">Original em: ${esc(item.original_path||"")} · economizando ${bytes(item.original_saved_bytes||item.size)} de disco</p>${item.original_available?"":`<p class="meta" style="color:var(--bad,#e66)"><b>Arquivo original não encontrado</b> — ele foi movido ou apagado, então este item está indisponível pra rede. Aponte de novo ou duplique pro DB.</p>`}<div class="card-actions" style="max-width:520px"><button data-original-repoint="${item.content_hash}" type="button">Apontar de novo</button><button data-original-duplicate="${item.content_hash}" type="button">Duplicar pro DB agora</button></div>`:""}
    ${item.description?`<p>${esc(item.description)}</p>`:""}
    <div>${starsHtml(item)} <span class="meta">${item.rating_count?item.rating_average.toFixed(1).replace(".",",")+" · "+item.rating_count+" avaliação(ões)":"Sem avaliações ainda"}</span></div>
    ${rateHtml(item)}
@@ -1249,6 +1263,7 @@ function drawStatus(){
  $("#ramFill").style.width=s.process_ram_bytes==null?"0%":Math.min(100,s.process_ram_bytes/(512*1024*1024)*100)+"%";
  $("#diskValue").textContent=bytes(s.disk_used_bytes);
  $("#diskHint").textContent=(s.disk_limit_bytes?("de até "+bytes(s.disk_limit_bytes)+" que você permitiu"):"sem limite definido por você")+(s.disk_free_bytes!=null?(" · "+bytes(s.disk_free_bytes)+" livres no disco"):"");
+ const oh=$("#originalHint");if(oh)oh.textContent=s.original_items?("Usando o arquivo onde ele está: "+s.original_items+" item(ns), economizando "+bytes(s.original_saved_bytes||0)+" de disco (não conta no limite)."+(s.original_unavailable?" "+s.original_unavailable+" indisponível(is): arquivo movido/apagado — aponte de novo na Biblioteca.":"")):"";
  $("#diskFill").style.width=s.disk_limit_bytes?Math.min(100,s.disk_used_bytes/s.disk_limit_bytes*100)+"%":"8%";
  if(s.disk_over_limit)notice("O espaço usado passou do limite que você escolheu. Aumente o limite ou apague arquivos antigos da pasta data.","bad");
  const now=Date.now(),elapsed=(now-lastUpload.at)/1000;
@@ -1624,7 +1639,20 @@ $("#editMetaSave").onclick=async()=>{
 
 // Adicionar arquivo (arrastar ou escolher), um de cada vez, com progresso real.
 const drop=$("#dropZone"),input=$("#fileInput");
-$("#chooseFile").onclick=()=>input.click();
+const addMode=()=>document.querySelector('input[name="addMode"]:checked')?.value||"duplicate";
+document.querySelectorAll('input[name="addMode"]').forEach(r=>r.onchange=()=>{
+ $("#addModeHint").textContent=addMode()==="original"?"No modo original, use os botões Escolher arquivo/pasta (o programa abre o seletor do sistema pra saber onde o arquivo mora). Arrastar pra cá continua duplicando.":"";
+});
+async function addOriginal(kind){
+ try{
+  notice("Escolha no seletor do sistema…","");
+  const r=await localPost("/local/v1/original/add",{kind});
+  toast("“"+r.title+"” entrou usando o arquivo onde ele está ✓");
+  if(r.content_hash)await applyPendingMeta(r.content_hash).catch(e=>notice("O item entrou, mas a capa não: "+e.message,"bad"));
+  refresh();
+ }catch(e){notice("Não consegui adicionar: "+e.message,"bad")}
+}
+$("#chooseFile").onclick=()=>{if(addMode()==="original")addOriginal("file");else input.click()};
 input.onchange=()=>{if(input.files.length){suggestCategoryFor(input.files[0].name);uploadFiles([...input.files])}input.value=""};
 ["dragenter","dragover"].forEach(ev=>drop.addEventListener(ev,e=>{e.preventDefault();drop.classList.add("over")}));
 ["dragleave","drop"].forEach(ev=>drop.addEventListener(ev,e=>{e.preventDefault();drop.classList.remove("over")}));
@@ -1785,7 +1813,7 @@ async function entriesFromDrop(dataTransfer){
  return {name:root,entries:entries.filter(e=>e.path)};
 }
 const folderInput=$("#folderInput");
-$("#chooseFolder").onclick=()=>folderInput.click();
+$("#chooseFolder").onclick=()=>{if(addMode()==="original")addOriginal("folder");else folderInput.click()};
 folderInput.onchange=()=>{
  const folder=entriesFromFileList(folderInput.files);
  folderInput.value="";

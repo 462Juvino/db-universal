@@ -583,6 +583,15 @@ struct CatalogItem {
     publisher_level: u64,
     #[serde(default)]
     publisher_avatar_url: Option<String>,
+    // "Usar o arquivo onde ele está": sem cópia no DB, lê do original.
+    #[serde(default)]
+    original_mode: bool,
+    #[serde(default)]
+    original_path: String,
+    #[serde(default)]
+    original_available: bool,
+    #[serde(default)]
+    original_saved_bytes: u64,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
@@ -799,13 +808,38 @@ struct LocalStatus {
     relay_state: String,
     #[serde(default)]
     network_hint: String,
+    // Itens servidos do arquivo original (sem cópia): quantos, quanto
+    // espaço isso economiza e quantos estão indisponíveis (movidos).
+    #[serde(default)]
+    original_items: usize,
+    #[serde(default)]
+    original_saved_bytes: u64,
+    #[serde(default)]
+    original_unavailable: usize,
 }
+
+/// Fonte original de um item "usar onde ele está": o DB guarda só o
+/// caminho + manifesto; os pedaços são lidos do arquivo/pasta original
+/// conferindo o hash. Nunca viaja pra rede (caminho é dado local).
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+struct OriginalSource {
+    version: String,
+    path: String,
+    kind: String, // "file" | "folder"
+    size: u64,
+    #[serde(default)]
+    folder_index: Option<FolderIndex>,
+    added_at: u64,
+}
+
+const ORIGINAL_SOURCE_FILE: &str = "original.json";
 
 #[derive(Clone)]
 struct SharedPackage {
     directory: PathBuf,
     manifest: Manifest,
     availability: Availability,
+    original: Option<OriginalSource>,
 }
 
 /// Avaliação de um arquivo, assinada pela identidade de quem avaliou.
@@ -3014,6 +3048,43 @@ fn pick_folder_native() -> Option<PathBuf> {
     }
 }
 
+/// Seletor de arquivo do sistema (o navegador não entrega o caminho;
+/// pro modo "usar o original" quem escolhe é o programa).
+fn pick_file_native() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let script = "Add-Type -AssemblyName System.Windows.Forms; \
+            $d = New-Object System.Windows.Forms.OpenFileDialog; \
+            $d.Title = 'Escolha o arquivo pra usar onde ele está'; \
+            if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName }";
+        let output = hidden_command("powershell")
+            .args(["-NoProfile", "-STA", "-Command", script])
+            .output()
+            .ok()?;
+        let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if text.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(text))
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        for (program, args) in [
+            ("zenity", vec!["--file-selection"]),
+            ("kdialog", vec!["--getopenfilename"]),
+        ] {
+            if let Ok(output) = std::process::Command::new(program).args(&args).output() {
+                let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                if output.status.success() && !text.is_empty() {
+                    return Some(PathBuf::from(text));
+                }
+            }
+        }
+        None
+    }
+}
+
 /// Extrai o executável de dentro do pacote da release (zip no Windows,
 /// tar.gz no Linux). Só aceita o arquivo com o nome esperado.
 fn extract_program_from_archive(archive: &[u8], os: &str) -> Result<Vec<u8>> {
@@ -3180,10 +3251,13 @@ fn download_update_package(
     Ok(bytes)
 }
 
-/// Prepara a troca do executável: grava o programa novo ao lado, cria o
-/// ajudante que espera este processo fechar, troca o arquivo, reabre e
-/// limpa. A pasta data/ não é tocada. Se a troca falhar, o ajudante
-/// restaura o executável antigo.
+/// Troca o executável SEM ajudante .bat/.sh (bug real v0.5.3: caminho
+/// com espaço "DB Universal" quebrou as aspas do cmd /C, o ajudante
+/// nunca rodou e o programa ficou fechado). Windows e Linux permitem
+/// renomear o executável em uso: antigo vira reserva, novo entra no
+/// lugar e é aberto esperando a porta liberar. Qualquer falha desfaz
+/// a troca e devolve erro — quem chamou NÃO fecha o programa, então a
+/// versão que estava funcionando continua aberta.
 fn stage_program_swap(new_program: &[u8], target_exe: &Path, restart: bool) -> Result<()> {
     let dir = target_exe
         .parent()
@@ -3206,87 +3280,54 @@ fn stage_program_swap(new_program: &[u8], target_exe: &Path, restart: bool) -> R
     } else {
         ".db-universal-antigo"
     });
-    if cfg!(windows) {
-        let helper = dir.join(".db-universal-atualizar.bat");
-        let script = format!(
-            "@echo off\r\n\
-             setlocal\r\n\
-             set /a tentativas=0\r\n\
-             :espera\r\n\
-             move /y \"{target}\" \"{old}\" >nul 2>&1\r\n\
-             if not errorlevel 1 goto troca\r\n\
-             set /a tentativas+=1\r\n\
-             if %tentativas% GEQ 60 goto desiste\r\n\
-             timeout /t 1 /nobreak >nul\r\n\
-             goto espera\r\n\
-             :troca\r\n\
-             move /y \"{staged}\" \"{target}\" >nul 2>&1\r\n\
-             if errorlevel 1 (\r\n\
-               move /y \"{old}\" \"{target}\" >nul 2>&1\r\n\
-               goto fim\r\n\
-             )\r\n\
-             del /q \"{old}\" >nul 2>&1\r\n\
-             {start}\r\n\
-             goto fim\r\n\
-             :desiste\r\n\
-             del /q \"{staged}\" >nul 2>&1\r\n\
-             :fim\r\n\
-             del /q \"%~f0\" >nul 2>&1\r\n\
-             exit /b 0\r\n",
-            target = target_exe.display(),
-            old = old.display(),
-            staged = staged.display(),
-            start = if restart {
-                format!("start \"\" \"{}\"", target_exe.display())
-            } else {
-                "rem sem reabrir (teste)".to_string()
-            },
-        );
-        fs::write(&helper, script)?;
-        // Sem janela: nada de CMD aberto (nem minimizado) sobrando
-        // depois da atualização — relato real do Rafael na v0.5.2.
-        hidden_command("cmd")
-            .args(["/C", &helper.display().to_string()])
-            .spawn()
-            .context("não consegui iniciar o ajudante de atualização")?;
-    } else {
-        let helper = dir.join(".db-universal-atualizar.sh");
-        let script = format!(
-            "#!/bin/sh\n\
-             tentativas=0\n\
-             while [ $tentativas -lt 60 ]; do\n\
-               if mv -f \"{target}\" \"{old}\" 2>/dev/null; then break; fi\n\
-               tentativas=$((tentativas+1)); sleep 1\n\
-             done\n\
-             if mv -f \"{staged}\" \"{target}\" 2>/dev/null; then\n\
-               chmod +x \"{target}\" 2>/dev/null\n\
-               rm -f \"{old}\"\n\
-               {start}\n\
-             else\n\
-               mv -f \"{old}\" \"{target}\" 2>/dev/null\n\
-             fi\n\
-             rm -f \"$0\"\n",
-            target = target_exe.display(),
-            old = old.display(),
-            staged = staged.display(),
-            start = if restart {
-                format!("nohup \"{}\" >/dev/null 2>&1 &", target_exe.display())
-            } else {
-                "# sem reabrir (teste)".to_string()
-            },
-        );
-        fs::write(&helper, script)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&helper, fs::Permissions::from_mode(0o755));
+    let _ = fs::remove_file(&old);
+    // Renomeia o programa em uso pra reserva (permitido nos dois sistemas).
+    fs::rename(target_exe, &old).with_context(|| {
+        format!(
+            "não consegui preparar a troca em {}; sua versão atual continua aberta",
+            dir.display()
+        )
+    })?;
+    let rollback = |reason: String| -> anyhow::Error {
+        let _ = fs::remove_file(target_exe);
+        let _ = fs::rename(&old, target_exe);
+        anyhow::anyhow!("{reason}; desfiz a troca e sua versão atual continua aberta")
+    };
+    if let Err(error) = fs::rename(&staged, target_exe) {
+        return Err(rollback(format!(
+            "não consegui colocar a versão nova no lugar: {error}"
+        )));
+    }
+    if restart {
+        // Abre a versão nova já; ela espera a porta da antiga liberar
+        // (DB_UNIVERSAL_WAIT_PORT_FREE) antes de subir a loja. Se nem
+        // abrir, desfaz tudo e a antiga segue rodando.
+        let spawned = hidden_command(&target_exe.display().to_string())
+            .env("DB_UNIVERSAL_WAIT_PORT_FREE", "1")
+            .current_dir(&dir)
+            .spawn();
+        if let Err(error) = spawned {
+            return Err(rollback(format!("a versão nova não abriu: {error}")));
         }
-        std::process::Command::new("sh")
-            .arg(&helper)
-            .spawn()
-            .context("não consegui iniciar o ajudante de atualização")?;
     }
     Ok(())
+}
+
+/// Na abertura, limpa a reserva da atualização anterior (o exe antigo
+/// já não está rodando) e qualquer ajudante .bat/.sh esquecido.
+fn cleanup_update_leftovers() {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for name in [
+                ".db-universal-antigo.exe",
+                ".db-universal-antigo",
+                ".db-universal-atualizar.bat",
+                ".db-universal-atualizar.sh",
+            ] {
+                let _ = fs::remove_file(dir.join(name));
+            }
+        }
+    }
 }
 
 /// Um clique em "Atualizar agora": confere, baixa, confere integridade,
@@ -3480,6 +3521,7 @@ impl LocalControl {
                 ensure_default_bootstrap(rendezvous_servers, &default_rendezvous_servers());
         }
         let mut packages = vec![SharedPackage {
+            original: load_original_source(package),
             directory: package.to_path_buf(),
             manifest,
             availability,
@@ -3508,6 +3550,7 @@ impl LocalControl {
                 let availability = load_or_create_availability(&directory, &manifest)
                     .unwrap_or_else(|_| availability_from_manifest(&manifest));
                 packages.push(SharedPackage {
+                    original: load_original_source(&directory),
                     directory,
                     manifest,
                     availability,
@@ -4304,6 +4347,7 @@ impl LocalControl {
                 directory: final_package,
                 manifest: existing.clone(),
                 availability: availability.clone(),
+                original: None,
             });
             if let Ok(mut auto) = self.auto_replicas.lock() {
                 auto.insert(manifest.content_hash.clone());
@@ -4352,6 +4396,7 @@ impl LocalControl {
             directory: final_package,
             manifest: manifest.clone(),
             availability,
+            original: None,
         });
         if let Ok(mut auto) = self.auto_replicas.lock() {
             auto.insert(manifest.content_hash.clone());
@@ -4571,7 +4616,31 @@ impl LocalControl {
                 .lock()
                 .map(|value| value.clone())
                 .unwrap_or_default(),
+            original_items: self.original_stats().0,
+            original_saved_bytes: self.original_stats().1,
+            original_unavailable: self.original_stats().2,
         }
+    }
+
+    /// (itens no original, bytes economizados, indisponíveis)
+    fn original_stats(&self) -> (usize, u64, usize) {
+        let packages = self.packages.lock().map(|p| p.clone()).unwrap_or_default();
+        let mut items = 0;
+        let mut saved = 0_u64;
+        let mut unavailable = 0;
+        for package in packages.iter().filter(|p| p.original.is_some()) {
+            items += 1;
+            saved += package.manifest.size;
+            if !package
+                .original
+                .as_ref()
+                .map(original_is_present)
+                .unwrap_or(false)
+            {
+                unavailable += 1;
+            }
+        }
+        (items, saved, unavailable)
     }
 
     fn catalog_items(&self) -> Vec<CatalogItem> {
@@ -4596,8 +4665,10 @@ impl LocalControl {
                     .filter(|package| package.manifest.kind != "cover")
                     .filter(|package| !hidden.contains(&package.manifest.content_hash))
                     .map(|package| {
+                        let mut package = package.clone();
+                        refresh_package_availability(&mut package);
                         catalog_item(
-                            package,
+                            &package,
                             &stats,
                             &self.public_key,
                             metas.get(&package.manifest.content_hash),
@@ -5405,15 +5476,7 @@ impl LocalControl {
         let package = self.package_for_hash(Some(&avatar_hash))?;
         let mut bytes = Vec::new();
         for index in 0..package.manifest.chunks {
-            bytes.extend_from_slice(
-                &fs::read(
-                    package
-                        .directory
-                        .join("chunks")
-                        .join(format!("{index:08}.chunk")),
-                )
-                .ok()?,
-            );
+            bytes.extend_from_slice(&read_package_chunk(&package, index).ok()?);
             if bytes.len() > COVER_MAX_BYTES {
                 return None;
             }
@@ -6043,6 +6106,199 @@ impl LocalControl {
         }
     }
 
+    /// "Usar o arquivo onde ele está": registra caminho + manifesto,
+    /// sem copiar nenhum pedaço pro DB.
+    fn add_original(&self, path: &Path) -> Result<serde_json::Value> {
+        let absolute = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()?.join(path)
+        };
+        let name = absolute
+            .file_name()
+            .and_then(|x| x.to_str())
+            .unwrap_or("arquivo")
+            .to_string();
+        let (manifest, source) = if absolute.is_dir() {
+            let (index, reader, _total) = folder_archive_reader(&absolute, &name)?;
+            let manifest = manifest_from_reader(name.clone(), "folder", reader)?;
+            let source = OriginalSource {
+                version: "db-original/1".into(),
+                path: absolute.display().to_string(),
+                kind: "folder".into(),
+                size: manifest.size,
+                folder_index: Some(index),
+                added_at: now_secs(),
+            };
+            (manifest, source)
+        } else if absolute.is_file() {
+            let manifest = manifest_from_reader(name.clone(), "", File::open(&absolute)?)?;
+            if manifest.size == 0 {
+                bail!("arquivo vazio");
+            }
+            let source = OriginalSource {
+                version: "db-original/1".into(),
+                path: absolute.display().to_string(),
+                kind: "file".into(),
+                size: manifest.size,
+                folder_index: None,
+                added_at: now_secs(),
+            };
+            (manifest, source)
+        } else {
+            bail!("não achei esse arquivo ou pasta: {}", absolute.display());
+        };
+        validate_manifest(&manifest)?;
+        let library = self.data_directory.join("library");
+        fs::create_dir_all(&library)?;
+        let directory = library.join(&manifest.content_hash);
+        fs::create_dir_all(&directory)?;
+        let already_duplicated = directory.join("chunks").join("00000000.chunk").exists();
+        write_json_atomic(&manifest, &directory.join("manifest.json"))?;
+        let mut package = SharedPackage {
+            directory: directory.clone(),
+            manifest: manifest.clone(),
+            availability: availability_from_manifest(&manifest),
+            original: if already_duplicated {
+                None
+            } else {
+                Some(source.clone())
+            },
+        };
+        if !already_duplicated {
+            write_json_atomic(&source, &directory.join(ORIGINAL_SOURCE_FILE))?;
+        }
+        refresh_package_availability(&mut package);
+        write_json_atomic(&package.availability, &directory.join("availability.json"))?;
+        self.replace_package(package);
+        Ok(serde_json::json!({
+            "ok": true,
+            "title": manifest.name,
+            "kind": if manifest.kind.is_empty() { "file" } else { &manifest.kind },
+            "size": manifest.size,
+            "content_hash": manifest.content_hash,
+            "original_mode": !already_duplicated,
+            "original_path": source.path,
+            "already_duplicated": already_duplicated,
+        }))
+    }
+
+    fn replace_package(&self, package: SharedPackage) {
+        if let Ok(mut packages) = self.packages.lock() {
+            if let Some(existing) = packages
+                .iter_mut()
+                .find(|item| item.manifest.content_hash == package.manifest.content_hash)
+            {
+                *existing = package;
+                return;
+            }
+            packages.push(package);
+        }
+    }
+
+    /// Arquivo movido: aponta pro lugar novo, conferindo que é o mesmo
+    /// conteúdo (hash igual) antes de aceitar.
+    fn repoint_original(&self, content_hash: &str, path: &Path) -> Result<serde_json::Value> {
+        let package = self
+            .package_for_hash(Some(content_hash))
+            .context("item não encontrado neste computador")?;
+        if package.original.is_none() {
+            bail!("este item já está duplicado no DB; não precisa apontar");
+        }
+        let absolute = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()?.join(path)
+        };
+        let name = package.manifest.name.clone();
+        let (manifest, mut source) = if package.manifest.kind == "folder" {
+            if !absolute.is_dir() {
+                bail!("isso não é uma pasta: {}", absolute.display());
+            }
+            let (index, reader, _total) = folder_archive_reader(&absolute, &name)?;
+            let manifest = manifest_from_reader(name, "folder", reader)?;
+            (
+                manifest,
+                OriginalSource {
+                    version: "db-original/1".into(),
+                    path: absolute.display().to_string(),
+                    kind: "folder".into(),
+                    size: package.manifest.size,
+                    folder_index: Some(index),
+                    added_at: now_secs(),
+                },
+            )
+        } else {
+            if !absolute.is_file() {
+                bail!("isso não é um arquivo: {}", absolute.display());
+            }
+            let manifest = manifest_from_reader(name, "", File::open(&absolute)?)?;
+            (
+                manifest,
+                OriginalSource {
+                    version: "db-original/1".into(),
+                    path: absolute.display().to_string(),
+                    kind: "file".into(),
+                    size: package.manifest.size,
+                    folder_index: None,
+                    added_at: now_secs(),
+                },
+            )
+        };
+        if manifest.content_hash != content_hash {
+            bail!("esse arquivo é diferente do item (o conteúdo não confere); confira se escolheu o arquivo certo");
+        }
+        source.size = manifest.size;
+        write_json_atomic(&source, &package.directory.join(ORIGINAL_SOURCE_FILE))?;
+        let mut updated = package;
+        updated.original = Some(source.clone());
+        refresh_package_availability(&mut updated);
+        write_json_atomic(
+            &updated.availability,
+            &updated.directory.join("availability.json"),
+        )?;
+        self.replace_package(updated);
+        Ok(serde_json::json!({
+            "ok": true, "content_hash": content_hash,
+            "original_path": source.path, "original_available": true,
+        }))
+    }
+
+    /// "Duplicar pro DB agora": copia os pedaços do original pra dentro
+    /// do DB (conferindo hash) e aposenta o modo original.
+    fn duplicate_original(&self, content_hash: &str) -> Result<serde_json::Value> {
+        let package = self
+            .package_for_hash(Some(content_hash))
+            .context("item não encontrado neste computador")?;
+        let Some(source) = package.original.clone() else {
+            bail!("este item já está duplicado no DB");
+        };
+        if !original_is_present(&source) {
+            bail!("o arquivo original não está no lugar apontado ({}); aponte de novo antes de duplicar", source.path);
+        }
+        if let Some((_, message)) = upload_space_check(self, package.manifest.size) {
+            bail!("{message}");
+        }
+        let chunks_dir = package.directory.join("chunks");
+        fs::create_dir_all(&chunks_dir)?;
+        for index in 0..package.manifest.chunks {
+            let data = read_package_chunk(&package, index)?;
+            fs::write(chunks_dir.join(format!("{index:08}.chunk")), &data)?;
+        }
+        let _ = fs::remove_file(package.directory.join(ORIGINAL_SOURCE_FILE));
+        let mut updated = package;
+        updated.original = None;
+        updated.availability = availability_from_manifest(&updated.manifest);
+        write_json_atomic(
+            &updated.availability,
+            &updated.directory.join("availability.json"),
+        )?;
+        self.replace_package(updated);
+        Ok(serde_json::json!({
+            "ok": true, "content_hash": content_hash, "original_mode": false,
+        }))
+    }
+
     fn package_for_hash(&self, content_hash: Option<&str>) -> Option<SharedPackage> {
         let hidden = self.tombstoned_hashes();
         let packages = self.packages.lock().ok()?;
@@ -6055,6 +6311,10 @@ impl LocalControl {
                     .iter()
                     .find(|item| item.manifest.content_hash == hash)
                     .cloned()
+                    .map(|mut package| {
+                        refresh_package_availability(&mut package);
+                        package
+                    })
             }
             None => packages
                 .iter()
@@ -6146,6 +6406,7 @@ impl LocalControl {
                 directory: final_package,
                 manifest,
                 availability,
+                original: None,
             });
         }
         Ok(cover_hash)
@@ -6350,15 +6611,7 @@ impl LocalControl {
         let cover_package = self.package_for_hash(Some(&cover_hash))?;
         let mut bytes = Vec::new();
         for index in 0..cover_package.manifest.chunks {
-            bytes.extend_from_slice(
-                &fs::read(
-                    cover_package
-                        .directory
-                        .join("chunks")
-                        .join(format!("{index:08}.chunk")),
-                )
-                .ok()?,
-            );
+            bytes.extend_from_slice(&read_package_chunk(&cover_package, index).ok()?);
             if bytes.len() > COVER_MAX_BYTES {
                 return None;
             }
@@ -6467,6 +6720,22 @@ fn catalog_item(
         publisher_nick: String::new(),
         publisher_level: 1,
         publisher_avatar_url: None,
+        original_mode: package.original.is_some(),
+        original_path: package
+            .original
+            .as_ref()
+            .map(|source| source.path.clone())
+            .unwrap_or_default(),
+        original_available: package
+            .original
+            .as_ref()
+            .map(original_is_present)
+            .unwrap_or(false),
+        original_saved_bytes: if package.original.is_some() {
+            package.manifest.size
+        } else {
+            0
+        },
     }
 }
 
@@ -6547,6 +6816,10 @@ fn remote_catalog_item(
         publisher_nick: String::new(),
         publisher_level: 1,
         publisher_avatar_url: None,
+        original_mode: false,
+        original_path: String::new(),
+        original_available: false,
+        original_saved_bytes: 0,
     }
 }
 
@@ -15338,6 +15611,14 @@ fn load_or_create_availability(package: &Path, manifest: &Manifest) -> Result<Av
 }
 
 fn compute_availability(package: &Path, manifest: &Manifest) -> Availability {
+    if let Some(source) = load_original_source(package) {
+        if !package.join("chunks").join("00000000.chunk").exists() {
+            return Availability {
+                available: vec![original_is_present(&source); manifest.chunks],
+                ..availability_from_manifest(manifest)
+            };
+        }
+    }
     let available = (0..manifest.chunks)
         .map(|index| {
             fs::read(package.join("chunks").join(format!("{index:08}.chunk")))
@@ -15812,6 +16093,167 @@ fn pack(input: &Path, output: &Path) -> Result<()> {
     let file =
         File::open(input).with_context(|| format!("não foi possível ler {}", input.display()))?;
     pack_reader(name, "", file, output)
+}
+
+fn load_original_source(directory: &Path) -> Option<OriginalSource> {
+    let record: OriginalSource =
+        serde_json::from_slice(&fs::read(directory.join(ORIGINAL_SOURCE_FILE)).ok()?).ok()?;
+    if record.version != "db-original/1" || record.path.trim().is_empty() {
+        return None;
+    }
+    Some(record)
+}
+
+/// O original ainda está onde foi apontado, com o tamanho certo?
+/// (Hash de verdade é conferido a cada pedaço servido.)
+fn original_is_present(source: &OriginalSource) -> bool {
+    let root = Path::new(&source.path);
+    if source.kind == "folder" {
+        let Some(index) = &source.folder_index else {
+            return false;
+        };
+        if !root.is_dir() {
+            return false;
+        }
+        return index.entries.iter().all(|entry| {
+            let target = root.join(&entry.path);
+            if entry.kind == "dir" {
+                target.is_dir()
+            } else {
+                fs::metadata(&target).map(|m| m.len()).unwrap_or(u64::MAX) == entry.size
+            }
+        });
+    }
+    fs::metadata(root)
+        .map(|m| m.is_file() && m.len() == source.size)
+        .unwrap_or(false)
+}
+
+fn refresh_package_availability(package: &mut SharedPackage) {
+    if let Some(source) = &package.original {
+        let present = original_is_present(source);
+        package.availability.available = vec![present; package.manifest.chunks];
+        package.availability.updated_at = now_secs();
+    }
+}
+
+/// Manifesto de um fluxo sem gravar pedaço nenhum (modo original).
+fn manifest_from_reader<R: Read>(name: String, kind: &str, mut file: R) -> Result<Manifest> {
+    let mut content_hasher = Sha256::new();
+    let mut chunk_hashes: Vec<[u8; 32]> = Vec::new();
+    let mut size = 0_u64;
+    let mut buffer = vec![0_u8; CHUNK_SIZE];
+    loop {
+        let mut filled = 0;
+        while filled < CHUNK_SIZE {
+            let read = file.read(&mut buffer[filled..])?;
+            if read == 0 {
+                break;
+            }
+            filled += read;
+        }
+        if filled == 0 {
+            break;
+        }
+        content_hasher.update(&buffer[..filled]);
+        chunk_hashes.push(hash(&buffer[..filled]));
+        size += filled as u64;
+        if filled < CHUNK_SIZE {
+            break;
+        }
+    }
+    Ok(Manifest {
+        kind: kind.to_string(),
+        name,
+        size,
+        chunk_size: CHUNK_SIZE,
+        chunks: chunk_hashes.len(),
+        content_hash: hex_hash(content_hasher.finalize().into()),
+        chunk_hashes: chunk_hashes.iter().copied().map(hex_hash).collect(),
+        merkle_root: hex_hash(merkle_root(chunk_hashes)),
+    })
+}
+
+/// Cabeçalho virtual da pasta (mesmo formato do pacote duplicado).
+fn folder_header_bytes(index: &FolderIndex) -> Result<Vec<u8>> {
+    let header_json = serde_json::to_vec(index)?;
+    let mut header = Vec::with_capacity(FOLDER_MAGIC.len() + 8 + header_json.len());
+    header.extend_from_slice(FOLDER_MAGIC);
+    header.extend_from_slice(&(header_json.len() as u64).to_be_bytes());
+    header.extend_from_slice(&header_json);
+    if header.len() % CHUNK_SIZE != 0 {
+        header.resize(header.len().div_ceil(CHUNK_SIZE) * CHUNK_SIZE, 0);
+    }
+    Ok(header)
+}
+
+/// Lê um pedaço do pacote: do disco do DB se duplicado, ou direto do
+/// arquivo/pasta original (sem cópia), sempre conferindo o hash.
+fn read_package_chunk(package: &SharedPackage, index: usize) -> Result<Vec<u8>> {
+    if index >= package.manifest.chunks {
+        bail!("pedaço fora do item");
+    }
+    let chunk_file = package
+        .directory
+        .join("chunks")
+        .join(format!("{index:08}.chunk"));
+    let data = if chunk_file.exists() {
+        fs::read(&chunk_file)?
+    } else if let Some(source) = &package.original {
+        let start = index as u64 * package.manifest.chunk_size as u64;
+        let wanted =
+            (package.manifest.size - start).min(package.manifest.chunk_size as u64) as usize;
+        let mut data = vec![0_u8; wanted];
+        if source.kind == "folder" {
+            let folder_index = source
+                .folder_index
+                .as_ref()
+                .context("pasta original sem índice guardado")?;
+            let header = folder_header_bytes(folder_index)?;
+            let header_len = header.len() as u64;
+            // Trecho no cabeçalho virtual.
+            if start < header_len {
+                let from = start as usize;
+                let take = wanted.min(header.len() - from);
+                data[..take].copy_from_slice(&header[from..from + take]);
+            }
+            // Trecho no payload: cada arquivo mora no seu offset.
+            let payload_start = start.max(header_len);
+            let payload_end = start + wanted as u64;
+            if payload_end > header_len {
+                for entry in folder_index.entries.iter().filter(|e| e.kind == "file") {
+                    let entry_start = header_len + entry.offset;
+                    let entry_end = entry_start + entry.size;
+                    let overlap_start = payload_start.max(entry_start);
+                    let overlap_end = payload_end.min(entry_end);
+                    if overlap_start >= overlap_end {
+                        continue;
+                    }
+                    let path = Path::new(&source.path).join(&entry.path);
+                    let mut file = File::open(&path).with_context(|| {
+                        format!("arquivo original não encontrado: {}", path.display())
+                    })?;
+                    file.seek(SeekFrom::Start(overlap_start - entry_start))?;
+                    let at = (overlap_start - start) as usize;
+                    let len = (overlap_end - overlap_start) as usize;
+                    file.read_exact(&mut data[at..at + len])?;
+                }
+            }
+            data
+        } else {
+            let mut file = File::open(&source.path)
+                .with_context(|| format!("arquivo original não encontrado: {}", source.path))?;
+            file.seek(SeekFrom::Start(start))?;
+            file.read_exact(&mut data)?;
+            data
+        }
+    } else {
+        fs::read(&chunk_file)?
+    };
+    if hex_hash(hash(&data)) != package.manifest.chunk_hashes[index] {
+        bail!("o arquivo original mudou desde que entrou no DB (pedaço não confere); aponte de novo ou duplique pro DB");
+    }
+    Ok(data)
 }
 
 fn pack_reader<R: Read>(name: String, kind: &str, mut file: R, output: &Path) -> Result<()> {
@@ -17655,12 +18097,7 @@ fn serve_p2p_connection(
                 end_p2p_transfer(&mut registry, &session_id);
                 bail!("chunk P2P solicitado não pertence ao manifesto");
             }
-            let data = fs::read(
-                selected
-                    .directory
-                    .join("chunks")
-                    .join(format!("{:08}.chunk", request.chunk_index)),
-            )?;
+            let data = read_package_chunk(&selected, request.chunk_index)?;
             control
                 .uploaded_bytes
                 .fetch_add(data.len() as u64, Ordering::Relaxed);
@@ -18089,6 +18526,7 @@ fn handle_upload_finish(
                 directory: final_package,
                 manifest: manifest.clone(),
                 availability,
+                original: None,
             });
             return Ok(serde_json::json!({
                 "ok": true,
@@ -18131,6 +18569,7 @@ fn handle_upload_finish(
             directory: final_package,
             manifest: manifest.clone(),
             availability,
+            original: None,
         });
         Ok(serde_json::json!({
             "ok": true,
@@ -18285,6 +18724,7 @@ fn handle_local_upload(
             directory: final_package,
             manifest: manifest.clone(),
             availability,
+            original: None,
         });
         Ok(serde_json::json!({
             "ok": true,
@@ -19631,6 +20071,101 @@ fn serve_connection(
                     origin,
                 ),
             },
+            ("POST", "/local/v1/original/add") => {
+                let length = content_length.unwrap_or(0) as usize;
+                let body = read_exact_body(&mut stream, &initial_body, length, 16 * 1024)?;
+                #[derive(Deserialize)]
+                struct OriginalAdd {
+                    #[serde(default)]
+                    path: String,
+                    #[serde(default)]
+                    kind: String,
+                }
+                let outcome = serde_json::from_slice::<OriginalAdd>(&body)
+                    .map_err(|_| anyhow::anyhow!("pedido inválido"))
+                    .and_then(|request| {
+                        let path = if request.path.trim().is_empty() {
+                            // Sem caminho: seletor do sistema (o navegador
+                            // não entrega o caminho do arquivo).
+                            let picked = if request.kind == "folder" {
+                                pick_folder_native()
+                            } else {
+                                pick_file_native()
+                            };
+                            picked.context("nenhum arquivo escolhido")?
+                        } else {
+                            PathBuf::from(request.path.trim())
+                        };
+                        control.add_original(&path)
+                    });
+                match outcome {
+                    Ok(value) => local_json(&mut stream, value, origin),
+                    Err(error) => local_error(
+                        &mut stream,
+                        "400 Bad Request",
+                        &format!("{error:#}"),
+                        origin,
+                    ),
+                }
+            }
+            ("POST", "/local/v1/original/repoint") => {
+                let length = content_length.unwrap_or(0) as usize;
+                let body = read_exact_body(&mut stream, &initial_body, length, 16 * 1024)?;
+                #[derive(Deserialize)]
+                struct OriginalRepoint {
+                    content_hash: String,
+                    #[serde(default)]
+                    path: String,
+                }
+                let outcome = serde_json::from_slice::<OriginalRepoint>(&body)
+                    .map_err(|_| anyhow::anyhow!("pedido inválido"))
+                    .and_then(|request| {
+                        let path = if request.path.trim().is_empty() {
+                            let is_folder = control
+                                .package_for_hash(Some(&request.content_hash))
+                                .map(|package| package.manifest.kind == "folder")
+                                .unwrap_or(false);
+                            let picked = if is_folder {
+                                pick_folder_native()
+                            } else {
+                                pick_file_native()
+                            };
+                            picked.context("nenhum arquivo escolhido")?
+                        } else {
+                            PathBuf::from(request.path.trim())
+                        };
+                        control.repoint_original(&request.content_hash, &path)
+                    });
+                match outcome {
+                    Ok(value) => local_json(&mut stream, value, origin),
+                    Err(error) => local_error(
+                        &mut stream,
+                        "400 Bad Request",
+                        &format!("{error:#}"),
+                        origin,
+                    ),
+                }
+            }
+            ("POST", "/local/v1/original/duplicate") => {
+                let length = content_length.unwrap_or(0) as usize;
+                let body = read_exact_body(&mut stream, &initial_body, length, 16 * 1024)?;
+                #[derive(Deserialize)]
+                struct OriginalDuplicate {
+                    content_hash: String,
+                }
+                let outcome = serde_json::from_slice::<OriginalDuplicate>(&body)
+                    .map_err(|_| anyhow::anyhow!("pedido inválido"))
+                    .and_then(|request| control.duplicate_original(&request.content_hash));
+                match outcome {
+                    Ok(value) => local_json(&mut stream, value, origin),
+                    Err(error) => local_error(
+                        &mut stream,
+                        "400 Bad Request",
+                        &format!("{error:#}"),
+                        origin,
+                    ),
+                }
+            }
             ("GET", "/local/v1/storage") => local_json(&mut stream, storage_info(), origin),
             ("POST", "/local/v1/storage/pick") => {
                 // Seletor do sistema pode demorar (usuário escolhendo).
@@ -20063,12 +20598,7 @@ fn serve_connection(
                 );
             }
         }
-        let data = fs::read(
-            selected
-                .directory
-                .join("chunks")
-                .join(format!("{index:08}.chunk")),
-        )?;
+        let data = read_package_chunk(&selected, index)?;
         control
             .uploaded_bytes
             .fetch_add(data.len() as u64, Ordering::Relaxed);
@@ -24494,7 +25024,23 @@ fn open_app() -> Result<()> {
         std::io::stdout().flush()?;
     }
 
+    cleanup_update_leftovers();
     let mut root = app_root_directory()?;
+
+    // Vindo de atualização: a versão antiga ainda está fechando; espera
+    // a porta liberar em vez de só abrir a loja dela e sair.
+    if std::env::var_os("DB_UNIVERSAL_WAIT_PORT_FREE").is_some() {
+        let first = std::env::var("DB_UNIVERSAL_PORT")
+            .ok()
+            .and_then(|value| value.parse::<u16>().ok())
+            .unwrap_or(7000);
+        for _ in 0..100 {
+            if !(first..first.saturating_add(10)).any(db_universal_already_open) {
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(300));
+        }
+    }
 
     // Já tem um DB Universal aberto? Só abre a loja dele de novo.
     let first_port = std::env::var("DB_UNIVERSAL_PORT")
@@ -28013,6 +28559,90 @@ mod tests {
     }
 
     #[test]
+    fn original_mode_serves_without_copy_move_repoint_duplicate() {
+        let root = std::env::temp_dir().join(format!(
+            "db-original-test-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let package = root.join("data").join("package");
+        fs::create_dir_all(package.join("chunks")).unwrap();
+        let manifest = manifest_from_bytes("base.bin".into(), &[1_u8; 16]);
+        let control = LocalControl::new(
+            &package,
+            manifest,
+            availability_from_manifest(&manifest_from_bytes("base.bin".into(), &[1_u8; 16])),
+            None,
+            "node-teste",
+            &"22".repeat(32),
+        );
+        // Arquivo original fora do DB, maior que um pedaço.
+        let outside = root.join("meus jogos");
+        fs::create_dir_all(&outside).unwrap();
+        let original_file = outside.join("jogo.sfc");
+        let content: Vec<u8> = (0..(CHUNK_SIZE + 123)).map(|i| (i % 251) as u8).collect();
+        fs::write(&original_file, &content).unwrap();
+        let added = control.add_original(&original_file).unwrap();
+        assert_eq!(added["original_mode"], true);
+        let hash = added["content_hash"].as_str().unwrap().to_string();
+        let pkg = control.package_for_hash(Some(&hash)).unwrap();
+        assert!(pkg.original.is_some());
+        // Sem cópia: nenhum pedaço gravado no DB.
+        assert!(!pkg.directory.join("chunks").join("00000000.chunk").exists());
+        // Serve do original conferindo hash.
+        assert_eq!(read_package_chunk(&pkg, 0).unwrap(), &content[..CHUNK_SIZE]);
+        assert_eq!(read_package_chunk(&pkg, 1).unwrap(), &content[CHUNK_SIZE..]);
+        let status = control.status();
+        assert_eq!(status.original_items, 1);
+        assert_eq!(status.original_saved_bytes, content.len() as u64);
+        assert_eq!(status.original_unavailable, 0);
+        // Moveu: indisponível, catálogo avisa.
+        let moved = outside.join("jogo-movido.sfc");
+        fs::rename(&original_file, &moved).unwrap();
+        let pkg = control.package_for_hash(Some(&hash)).unwrap();
+        assert!(pkg.availability.available.iter().all(|item| !item));
+        assert_eq!(control.status().original_unavailable, 1);
+        assert!(read_package_chunk(&pkg, 0).is_err());
+        // Apontar arquivo diferente é recusado; o certo volta.
+        let other = outside.join("outro.sfc");
+        fs::write(&other, b"diferente").unwrap();
+        assert!(control.repoint_original(&hash, &other).is_err());
+        control.repoint_original(&hash, &moved).unwrap();
+        let pkg = control.package_for_hash(Some(&hash)).unwrap();
+        assert!(pkg.availability.available.iter().all(|item| *item));
+        // Duplicar depois: pedaços entram, modo original aposenta,
+        // apagar o original não derruba mais o item.
+        control.duplicate_original(&hash).unwrap();
+        let pkg = control.package_for_hash(Some(&hash)).unwrap();
+        assert!(pkg.original.is_none());
+        fs::remove_file(&moved).unwrap();
+        assert_eq!(read_package_chunk(&pkg, 1).unwrap(), &content[CHUNK_SIZE..]);
+        assert_eq!(control.status().original_items, 0);
+
+        // Pasta no original: pedaço do cabeçalho e dos arquivos.
+        let folder = root.join("pasta jogo");
+        fs::create_dir_all(folder.join("sub")).unwrap();
+        fs::write(folder.join("a.txt"), b"ola").unwrap();
+        fs::write(folder.join("sub/b.txt"), vec![9_u8; 5000]).unwrap();
+        let added = control.add_original(&folder).unwrap();
+        assert_eq!(added["kind"], "folder");
+        let fhash = added["content_hash"].as_str().unwrap().to_string();
+        let fpkg = control.package_for_hash(Some(&fhash)).unwrap();
+        assert!(!fpkg
+            .directory
+            .join("chunks")
+            .join("00000000.chunk")
+            .exists());
+        let mut joined = Vec::new();
+        for index in 0..fpkg.manifest.chunks {
+            joined.extend_from_slice(&read_package_chunk(&fpkg, index).unwrap());
+        }
+        assert_eq!(hex_hash(crate::hash(&joined)), fhash);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn ratings_are_signed_replaceable_and_averaged() {
         let root = std::env::temp_dir().join(format!(
             "db-rating-test-{}-{}",
@@ -30582,7 +31212,7 @@ mod tests {
 
     #[test]
     fn update_version_parse_compare_and_info() {
-        assert_eq!(APP_VERSION, "0.5.2");
+        assert_eq!(APP_VERSION, "0.5.4");
         assert_eq!(parse_version("0.3.0"), Some((0, 3, 0)));
         assert_eq!(parse_version("v0.4.0"), Some((0, 4, 0)));
         assert_eq!(parse_version("lixo"), None);
@@ -30765,7 +31395,10 @@ mod tests {
 
     #[test]
     fn staged_swap_replaces_program_and_keeps_data() {
-        let base = std::env::temp_dir().join(format!("db-swap-test-{}", now_secs()));
+        // Caminho COM ESPAÇOS, igual ao PC do Rafael
+        // (AppData\Local\DB Universal): a troca é síncrona, sem .bat.
+        let base = std::env::temp_dir().join(format!("db swap test {}", now_secs()));
+        let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(base.join("data")).unwrap();
         fs::write(base.join("data/master-identity.vault"), b"cofre").unwrap();
         let exe_name = if cfg!(windows) {
@@ -30776,24 +31409,31 @@ mod tests {
         let target = base.join(exe_name);
         fs::write(&target, b"programa-antigo").unwrap();
         stage_program_swap(b"programa-novo", &target, false).unwrap();
-        // O ajudante roda em segundo plano: espera a troca acontecer.
-        let mut swapped = false;
-        for _ in 0..100 {
-            if fs::read(&target)
-                .map(|bytes| bytes == b"programa-novo")
-                .unwrap_or(false)
-            {
-                swapped = true;
-                break;
-            }
-            thread::sleep(std::time::Duration::from_millis(100));
-        }
-        assert!(swapped, "ajudante não trocou o programa");
+        assert_eq!(fs::read(&target).unwrap(), b"programa-novo");
+        // Reserva do antigo fica até a próxima abertura limpar.
+        let old_name = if cfg!(windows) {
+            ".db-universal-antigo.exe"
+        } else {
+            ".db-universal-antigo"
+        };
+        assert_eq!(fs::read(base.join(old_name)).unwrap(), b"programa-antigo");
+        assert!(!base.join(".db-universal-atualizar.bat").exists());
         assert_eq!(
             fs::read(base.join("data/master-identity.vault")).unwrap(),
             b"cofre"
         );
         fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn staged_swap_failure_keeps_old_program() {
+        // Pasta inexistente: erro claro e nada é tocado (quem chamou
+        // não fecha o programa, então a versão atual segue aberta).
+        let target = std::env::temp_dir()
+            .join("db swap inexistente xyz")
+            .join("DB Universal.exe");
+        assert!(stage_program_swap(b"novo", &target, false).is_err());
+        assert!(!target.exists());
     }
 
     #[test]

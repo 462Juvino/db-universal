@@ -1,5 +1,30 @@
 # DB Universal — Status de Continuidade
 
+## 2026-12-18 — v0.5.4 (não publicada)
+- URGENTE corrigido: atualização v0.5.2→v0.5.3 quebrou no PC do Rafael
+  (CMD "Não é possível encontrar o arquivo em lotes", loja fora do ar).
+  Causa: ajudante .bat chamado via cmd /C com caminho com espaço
+  ("DB Universal") — aspas quebradas, ajudante nunca rodou e o programa
+  fechou mesmo assim. Correção: troca síncrona sem .bat/.sh (renomeia o
+  exe em uso pra reserva, novo entra, abre esperando a porta liberar);
+  qualquer falha desfaz a troca e o programa NÃO fecha. Reserva e
+  ajudantes esquecidos são limpos na abertura. Teste com caminho com
+  espaços + rollback.
+- Opção ao subir item: "Duplicar pro DB" ou "Usar o arquivo onde ele
+  está" (sem cópia, estilo torrent; seletor nativo porque o navegador
+  não entrega caminho; arrastar continua duplicando). Original registra
+  caminho+manifesto (original.json, nunca viaja pra rede), serve
+  pedaços lendo da fonte conferindo hash; pasta idem (índice guardado).
+  Movido/apagado → indisponível com aviso na Biblioteca + "Apontar de
+  novo" (confere hash) + "Duplicar pro DB agora". Biblioteca/Meu PC
+  mostram originais e espaço economizado; limite de disco não conta
+  originais. Testes: cargo 103/103, test_original.sh ORIGINAL_OK,
+  UPDATE_STORAGE_OK, APP_OPEN_OK.
+- Próxima release precisa ser v0.5.4. Windows real (renomear exe em
+  uso, seletor nativo) só se prova no PC do Rafael. Pra ele AGORA:
+  reabrir o DB Universal.exe que já está na pasta (a conta está intacta
+  em AppData\Local\DB Universal) e atualizar quando a v0.5.4 sair.
+
 Data: 2026-10-17
 
 ## Pronto e validado
