@@ -415,6 +415,13 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0d1015;border:1px so
 .update-banner{display:flex;align-items:center;gap:12px;flex-wrap:wrap;flex:none;
  padding:9px 16px;background:#17301f;border-bottom:1px solid #245233;font-size:13px}
 .update-banner a{font-weight:700}
+.backup-banner{display:flex;align-items:center;gap:14px;flex-wrap:wrap;flex:none;
+ padding:16px 20px;background:#3a2410;border-bottom:2px solid #b87718;font-size:15px}
+.backup-banner strong{font-size:17px}
+.backup-banner .grow{flex:1;min-width:280px}
+.backup-banner input{padding:10px 12px;border-radius:8px;border:1px solid var(--line);
+ background:var(--panel);color:var(--text);min-width:220px}
+.backup-banner .primary{padding:12px 20px;font-size:15px;font-weight:700}
 .update-banner .ghost{margin-left:auto}
 .nav-badge{margin-left:auto;background:var(--accent);color:#fff;border-radius:99px;
  min-width:20px;height:20px;padding:0 6px;display:inline-grid;place-items:center;
@@ -500,6 +507,15 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0d1015;border:1px so
    <button type="button" class="primary" id="updateNowBtn">Atualizar agora</button>
    <a id="updateBannerLink" href="#" target="_blank" rel="noopener">baixar manualmente</a>
    <button type="button" class="ghost" id="updateBannerClose" aria-label="Fechar aviso de atualização">Fechar</button>
+  </div>
+  <div class="backup-banner" id="backupBanner" hidden role="alert">
+   <div class="grow"><strong>Sua conta mora neste PC, num arquivo-cofre chamado <code>master-identity.vault</code></strong> (fica dentro da pasta <code>data</code> do programa).<br>
+   Se apagar esse arquivo ou o PC quebrar, sem cópia <b>já era</b>: ninguém recupera sua conta, créditos e conquistas.
+   A <b>senha sozinha não recupera nada</b> sem o arquivo — e o arquivo sem a senha também não abre.
+   O botão ao lado gera a <b>cópia desse cofre</b> pra você guardar no <b>Google Drive</b>, num <b>pendrive</b> ou em outro disco — leva 10 segundos.</div>
+   <input id="backupBannerPassword" type="password" placeholder="Senha master (mínimo 12 caracteres)" aria-label="Senha master da cópia da conta" autocomplete="new-password">
+   <button type="button" class="primary" id="backupBannerBtn">Guardar cópia da minha conta</button>
+   <button type="button" class="ghost" id="backupBannerDone">Já guardei</button>
   </div>
   <section class="screen active" id="loja" data-screen="loja"><div class="screen-inner">
    <div class="notice" id="notice" role="status"></div>
@@ -689,7 +705,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0d1015;border:1px so
   <section class="screen" id="conta" data-screen="conta"><div class="screen-inner"><div class="settings"><div class="screen-head"><div><h2>Minha conta</h2><p>Sua conta mora neste computador, protegida pela sua senha master. Não há servidor com cadastro.</p></div></div>
     <div class="panel">
       <h3 style="margin-top:0">Guardar cópia da minha conta</h3>
-      <p>Baixe um arquivo cifrado com sua conta, nick e ajustes. Guarde ele e a senha master em lugares seguros: <b>esqueceu a senha e perdeu o arquivo = perdeu a conta</b> — ninguém consegue recuperar, nem o criador do DB.</p>
+      <p>Sua conta mora neste PC, num <b>arquivo-cofre chamado <code>master-identity.vault</code></b>, dentro da pasta <code>data</code> do programa. <b>Apagar esse arquivo = perder a conta.</b> O botão abaixo gera uma <b>cópia cifrada desse cofre</b> (com nick e ajustes) pra guardar no <b>Google Drive</b>, num <b>pendrive</b> ou em outro disco. Guarde a cópia e a senha master em lugares seguros: a <b>senha sozinha não recupera nada</b> sem o arquivo, e o arquivo sem a senha também não abre — ninguém consegue recuperar, nem o criador do DB.</p>
       <form id="backupForm" style="display:flex;gap:8px;flex-wrap:wrap">
         <input id="backupPassword" type="password" placeholder="Senha master (mínimo 12 caracteres)" aria-label="Senha master do backup" autocomplete="new-password" style="flex:1;min-width:240px">
         <button class="primary" type="submit">Baixar cópia da minha conta</button>
@@ -1334,20 +1350,43 @@ $("#replicaRun").onclick=async()=>{
   toast(r.report.copied?("Guardei "+r.report.copied+" cópia(s) nova(s) e ganhei "+r.report.credits+" crédito(s) ✓"):"Nada precisando de cópia agora, ou sem espaço/consentimento.")}
  catch(e){notice("Não consegui procurar cópias: "+e.message,"bad")}
 };
+async function downloadAccountBackup(password){
+ const r=await localPost("/local/v1/identity-backup",{password});
+ const blob=new Blob([JSON.stringify(r.backup,null,2)],{type:"application/json"});
+ const url=URL.createObjectURL(blob);const a=document.createElement("a");
+ a.href=url;a.download=r.filename||"db-universal-minha-conta.json";
+ document.body.appendChild(a);a.click();a.remove();
+ setTimeout(()=>URL.revokeObjectURL(url),60000);
+ if(localStatus)localStatus.account_backup_done=true;
+ drawBackupBanner();
+ notice("Cópia do cofre baixada (db-universal-minha-conta.json)! Agora suba esse arquivo no Google Drive ou copie pra um pendrive/outro disco — fora deste PC. A senha sozinha não recupera nada sem ele, então guarde a senha master junto, em lugar seguro.","");
+ toast("Cópia da conta guardada ✓");
+}
 $("#backupForm").onsubmit=async e=>{
  e.preventDefault();
  const password=$("#backupPassword").value;
  if(password.length<12){notice("A senha master precisa de pelo menos 12 caracteres.","bad");return}
- try{
-  const r=await localPost("/local/v1/identity-backup",{password});
-  $("#backupPassword").value="";
-  const blob=new Blob([JSON.stringify(r.backup,null,2)],{type:"application/json"});
-  const url=URL.createObjectURL(blob);const a=document.createElement("a");
-  a.href=url;a.download=r.filename||"db-universal-minha-conta.json";
-  document.body.appendChild(a);a.click();a.remove();
-  setTimeout(()=>URL.revokeObjectURL(url),60000);
-  notice(r.warning,"");
- }catch(err){notice("Não consegui gerar a cópia da conta: "+err.message,"bad")}
+ try{await downloadAccountBackup(password);$("#backupPassword").value=""}
+ catch(err){notice("Não consegui gerar a cópia da conta: "+err.message,"bad")}
+};
+// Aviso grande de backup: aparece 1x por abertura até gerar a cópia.
+// "Já guardei" dispensa nesta abertura; na próxima lembra de novo se
+// a cópia nunca foi gerada pelo programa.
+let backupBannerDismissed=false;
+function drawBackupBanner(){
+ const banner=$("#backupBanner");if(!banner)return;
+ const show=!!localStatus&&localStatus.account_backup_done===false&&!backupBannerDismissed;
+ banner.hidden=!show;
+}
+$("#backupBannerBtn").onclick=async()=>{
+ const password=$("#backupBannerPassword").value;
+ if(password.length<12){notice("Digite sua senha master (mínimo 12 caracteres) pra gerar a cópia.","bad");$("#backupBannerPassword").focus();return}
+ try{await downloadAccountBackup(password);$("#backupBannerPassword").value=""}
+ catch(err){notice("Não consegui gerar a cópia da conta: "+err.message,"bad")}
+};
+$("#backupBannerDone").onclick=()=>{
+ backupBannerDismissed=true;drawBackupBanner();
+ toast("Tudo bem — se ainda não guardou fora deste PC, o aviso volta na próxima abertura.");
 };
 $("#restoreForm").onsubmit=async e=>{
  e.preventDefault();
@@ -1416,7 +1455,7 @@ async function refresh(showError=false){
   adminData=admin;drawAdmin();loadReplication();loadPro();
   items=Array.isArray(catalog.items)?catalog.items:[];localStatus=status;
   if(community)communityData=community;
-  draw();drawStatus();drawCommunity();hideNotice();
+  draw();drawStatus();drawCommunity();drawBackupBanner();hideNotice();
   if(credits){
    $("#creditBalance").textContent=credits.balance;
    if(credits.pro){proData=credits.pro;drawPro()}

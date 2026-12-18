@@ -1,3 +1,8 @@
+// No Windows, abertura por duplo clique NÃO mostra janela preta de CMD:
+// o programa abre a própria janela gráfica (login) e depois a loja.
+// Com argumentos (uso técnico), main() reconecta no console do pai.
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+
 use anyhow::{bail, Context, Result};
 use argon2::Argon2;
 use chacha20poly1305::{
@@ -685,6 +690,11 @@ struct LocalSettings {
     replica_consent: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     replica_limit_bytes: Option<u64>,
+    // Já gerou a cópia da conta (backup cifrado) alguma vez? Sem isso,
+    // a tela avisa em destaque a cada abertura (1x) até fazer: conta
+    // mora neste PC, apagou/quebrou sem cópia = já era.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    account_backup_done: Option<bool>,
 }
 
 /// Lista de servidores de encontro vigente fora da tela (CLI/download):
@@ -733,6 +743,8 @@ struct LocalStatus {
     // Sincronização com a rede em linguagem simples pra tela.
     sync_state: String,
     last_sync_at: Option<u64>,
+    // False = nunca gerou cópia da conta: tela mostra o aviso grande.
+    account_backup_done: bool,
 }
 
 #[derive(Clone)]
@@ -2706,6 +2718,16 @@ fn move_data_safely(from_root: &Path, to_root: &Path) -> Result<()> {
                 }
             }
             if to_data.exists() {
+                // Pasta data vazia no destino (criada na abertura):
+                // remove pra conta antiga entrar sem atrito.
+                let empty = fs::read_dir(&to_data)
+                    .map(|mut entries| entries.next().is_none())
+                    .unwrap_or(false);
+                if empty {
+                    fs::remove_dir(&to_data)?;
+                }
+            }
+            if to_data.exists() {
                 // Destino sem conta mas com restos: guarda em vez de apagar.
                 let backup = to_root.join("data-reserva-antiga");
                 if !backup.exists() {
@@ -3200,6 +3222,7 @@ struct LocalControl {
     community: Mutex<CommunityStore>,
     follows_path: PathBuf,
     follows: Mutex<FollowStore>,
+    account_backup_done: AtomicBool,
 }
 
 /// Meta de cópias na rede: item raro mira 3 computadores guardando;
@@ -3268,6 +3291,10 @@ impl LocalControl {
             .as_ref()
             .and_then(|settings| settings.replica_limit_bytes)
             .unwrap_or(0);
+        let account_backup_done = saved_settings
+            .as_ref()
+            .and_then(|settings| settings.account_backup_done)
+            .unwrap_or(false);
         let rendezvous_servers = saved_settings
             .and_then(|settings| settings.rendezvous_servers)
             .filter(|servers| !servers.is_empty())
@@ -3538,6 +3565,7 @@ impl LocalControl {
             community: Mutex::new(community),
             follows_path,
             follows: Mutex::new(follows),
+            account_backup_done: AtomicBool::new(account_backup_done),
         })
     }
 
@@ -3566,6 +3594,7 @@ impl LocalControl {
                 chat_nick: self.chat_nick(),
                 replica_consent: self.replica_consent(),
                 replica_limit_bytes: self.replica_limit(),
+                account_backup_done: Some(self.account_backup_done()),
             },
             &self.settings_path,
         )?;
@@ -3613,6 +3642,7 @@ impl LocalControl {
                 chat_nick: self.chat_nick(),
                 replica_consent: self.replica_consent(),
                 replica_limit_bytes: self.replica_limit(),
+                account_backup_done: Some(self.account_backup_done()),
             },
             &self.settings_path,
         )?;
@@ -3703,6 +3733,7 @@ impl LocalControl {
                 chat_nick: self.chat_nick(),
                 replica_consent: self.replica_consent(),
                 replica_limit_bytes: self.replica_limit(),
+                account_backup_done: Some(self.account_backup_done()),
             },
             &self.settings_path,
         )?;
@@ -3766,6 +3797,7 @@ impl LocalControl {
                 chat_nick: self.chat_nick(),
                 replica_consent: Some(consent),
                 replica_limit_bytes: limit,
+                account_backup_done: Some(self.account_backup_done()),
             },
             &self.settings_path,
         )?;
@@ -4215,7 +4247,22 @@ impl LocalControl {
             chat_nick: self.chat_nick(),
             replica_consent: self.replica_consent(),
             replica_limit_bytes: self.replica_limit(),
+            account_backup_done: Some(self.account_backup_done()),
         }
+    }
+
+    fn account_backup_done(&self) -> bool {
+        self.account_backup_done.load(Ordering::Relaxed)
+    }
+
+    /// Marca que a cópia da conta foi gerada e guarda nos ajustes:
+    /// o aviso grande some e não volta.
+    fn mark_account_backup_done(&self) {
+        self.account_backup_done.store(true, Ordering::Relaxed);
+        if let Some(parent) = self.settings_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = write_json_atomic(&self.current_settings(), &self.settings_path);
     }
 
     /// "Guardar cópia da minha conta": arquivo cifrado com a senha
@@ -4227,12 +4274,14 @@ impl LocalControl {
             secret: secret.to_string(),
             public_key: self.public_key.clone(),
         };
-        make_account_backup(
+        let backup = make_account_backup(
             &identity,
             self.chat_nick(),
             self.current_settings(),
             password,
-        )
+        )?;
+        self.mark_account_backup_done();
+        Ok(backup)
     }
 
     /// Restaura a conta do backup neste PC. Conta existente nunca é
@@ -4261,7 +4310,10 @@ impl LocalControl {
         if let Some(parent) = self.settings_path.parent() {
             fs::create_dir_all(parent)?;
         }
-        write_json_atomic(&payload.settings, &self.settings_path)?;
+        let mut restored_settings = payload.settings.clone();
+        restored_settings.account_backup_done = Some(true);
+        write_json_atomic(&restored_settings, &self.settings_path)?;
+        self.account_backup_done.store(true, Ordering::Relaxed);
         Ok(payload)
     }
 
@@ -4294,6 +4346,7 @@ impl LocalControl {
                 0 => None,
                 value => Some(value),
             },
+            account_backup_done: self.account_backup_done(),
         }
     }
 
@@ -8519,9 +8572,67 @@ fn ask_password(label: &str) -> Result<String> {
 }
 
 fn read_identity_vault(path: &Path) -> Result<NodeIdentity> {
-    let vault: IdentityVault = serde_json::from_slice(&fs::read(path)?)?;
     let password = ask_password(PASSWORD_LABEL_EXISTING)?;
-    decrypt_identity_vault(&vault, &password)
+    unlock_identity_vault(path, &password)
+}
+
+/// Abre o cofre com a senha informada (janela gráfica ou console).
+fn unlock_identity_vault(path: &Path, password: &str) -> Result<NodeIdentity> {
+    let vault: IdentityVault = serde_json::from_slice(&fs::read(path)?)?;
+    decrypt_identity_vault(&vault, password)
+}
+
+/// Regras da senha nova, em linguagem simples (tela gráfica e console).
+fn validate_new_password(password: &str, confirmation: &str) -> std::result::Result<(), String> {
+    if password.chars().count() < 12 {
+        return Err("Senha muito curta: use pelo menos 12 caracteres.".to_string());
+    }
+    if password != confirmation {
+        return Err("As senhas não conferem: digite a mesma senha nas duas vezes.".to_string());
+    }
+    Ok(())
+}
+
+/// Cria a conta com a senha informada. NUNCA sobrescreve um cofre
+/// existente: se já há conta ali, recusa e a conta antiga fica intacta.
+fn create_identity_vault(output: &Path, password: &str) -> Result<NodeIdentity> {
+    if output.exists() {
+        bail!(
+            "já existe uma conta aqui ({}); nada foi sobrescrito",
+            output.display()
+        );
+    }
+    if password.chars().count() < 12 {
+        bail!("senha muito curta: use pelo menos 12 caracteres");
+    }
+    let mut secret = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut secret);
+    let signing_key = SigningKey::from_bytes(&secret);
+    let public_key = signing_key.verifying_key().to_bytes();
+    let identity = NodeIdentity {
+        node_id: hex_hash(hash(&public_key)),
+        secret: hex::encode(secret),
+        public_key: hex::encode(public_key),
+    };
+    let vault = encrypt_identity_vault(&identity, password)?;
+    if let Some(parent) = output.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    // create_new de verdade: nem corrida entre dois cliques sobrescreve.
+    let bytes = serde_json::to_vec_pretty(&vault)?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(output)
+        .with_context(|| {
+            format!(
+                "já existe uma conta aqui ({}); nada foi sobrescrito",
+                output.display()
+            )
+        })?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    Ok(identity)
 }
 
 fn identity_secure_init(output: &Path) -> Result<NodeIdentity> {
@@ -8534,22 +8645,12 @@ fn identity_secure_init(output: &Path) -> Result<NodeIdentity> {
         bail!("senha muito curta: use pelo menos 12 caracteres");
     }
     let confirmation = ask_password(PASSWORD_LABEL_CONFIRM)?;
-    if password != confirmation {
+    if let Err(message) = validate_new_password(&password, &confirmation) {
         password.zeroize();
-        bail!("as senhas não conferem: digite a mesma senha nas duas vezes");
+        bail!("{message}");
     }
-    let mut secret = [0u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut secret);
-    let signing_key = SigningKey::from_bytes(&secret);
-    let public_key = signing_key.verifying_key().to_bytes();
-    let identity = NodeIdentity {
-        node_id: hex_hash(hash(&public_key)),
-        secret: hex::encode(secret),
-        public_key: hex::encode(public_key),
-    };
-    let vault = encrypt_identity_vault(&identity, &password)?;
+    let identity = create_identity_vault(output, &password)?;
     password.zeroize();
-    write_json_atomic(&vault, output)?;
     println!("Conta criada! A senha não fica salva em lugar nenhum — guarde bem.");
     Ok(identity)
 }
@@ -11016,6 +11117,7 @@ impl LocalControl {
                 chat_nick: Some(clean.clone()),
                 replica_consent: self.replica_consent(),
                 replica_limit_bytes: self.replica_limit(),
+                account_backup_done: Some(self.account_backup_done()),
             },
             &self.settings_path,
         )?;
@@ -20743,24 +20845,1454 @@ fn challenge_verify(
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Conta antiga nunca se perde + tela de entrada sem CMD.
+//
+// Bug real (Rafael, Windows v0.5.0): ele já tinha conta (com o jogo
+// 3 Ninjas) na pasta da versão anterior em Downloads, extraiu a versão
+// nova em outra pasta, o lugar fixo estava vazio e o programa pediu
+// CRIAR senha nova — como se ele nunca tivesse conta. Correção: antes
+// de criar conta, procurar contas existentes nos lugares prováveis
+// (pastas irmãs db-universal* ao lado do exe e em Downloads/Documentos/
+// Área de Trabalho — só marcadores, sem varrer o disco) e oferecer
+// "Achamos sua conta antiga — usar ela?" com um clique. Criar conta
+// nova continua possível, com aviso e botão de procurar de novo, e
+// nunca sobrescreve conta existente.
+//
+// No Windows a entrada é uma janela gráfica própria (logo, campo de
+// senha com olhinho, botões) — nada de janela preta assustando leigo.
+// Linux/console mantém o fluxo de terminal com as mesmas ofertas.
+// ---------------------------------------------------------------------------
+
+/// Uma conta já existente encontrada no PC (só leitura de marcadores).
+#[derive(Debug, Clone)]
+struct FoundAccount {
+    /// Pasta raiz da conta (contém data/master-identity.vault).
+    root: PathBuf,
+    vault: PathBuf,
+    modified: Option<std::time::SystemTime>,
+    nick: Option<String>,
+}
+
+impl FoundAccount {
+    fn describe(&self) -> String {
+        match &self.nick {
+            Some(nick) if !nick.trim().is_empty() => {
+                format!("conta de \"{}\" em {}", nick.trim(), self.root.display())
+            }
+            _ => format!("conta em {}", self.root.display()),
+        }
+    }
+}
+
+/// Se `root` guarda uma conta de verdade, devolve o marcador dela.
+/// Só lê o cofre (formato) e o nick dos ajustes — não abre nada.
+fn account_marker(root: &Path) -> Option<FoundAccount> {
+    let vault = root.join("data/master-identity.vault");
+    let bytes = fs::read(&vault).ok()?;
+    if bytes.len() > 1024 * 1024 {
+        return None;
+    }
+    let parsed: IdentityVault = serde_json::from_slice(&bytes).ok()?;
+    if parsed.version != IDENTITY_VAULT_VERSION
+        || parsed.salt.is_empty()
+        || parsed.nonce.is_empty()
+        || parsed.ciphertext.is_empty()
+    {
+        return None;
+    }
+    let nick = fs::read(root.join("data").join(LOCAL_SETTINGS_FILE))
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<LocalSettings>(&raw).ok())
+        .and_then(|settings| settings.chat_nick)
+        .filter(|nick| !nick.trim().is_empty());
+    let modified = fs::metadata(&vault).and_then(|meta| meta.modified()).ok();
+    Some(FoundAccount {
+        root: root.to_path_buf(),
+        vault,
+        modified,
+        nick,
+    })
+}
+
+fn looks_like_db_universal_folder(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    lower.starts_with("db-universal")
+        || lower.starts_with("db universal")
+        || lower.starts_with("db_universal")
+}
+
+/// Pastas-base onde procurar contas antigas (limitado, sem varrer disco).
+fn account_search_bases(exe_dir: Option<&Path>) -> Vec<PathBuf> {
+    if let Some(dirs) = std::env::var_os("DB_UNIVERSAL_SEARCH_DIRS") {
+        return std::env::split_paths(&dirs).collect();
+    }
+    // Ambiente de teste (raiz forçada): não vasculhar o PC de verdade.
+    if std::env::var_os("DB_UNIVERSAL_HOME").is_some() {
+        return Vec::new();
+    }
+    let mut bases = Vec::new();
+    if let Some(exe_dir) = exe_dir {
+        if let Some(parent) = exe_dir.parent() {
+            bases.push(parent.to_path_buf());
+        }
+        bases.push(exe_dir.to_path_buf());
+    }
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from);
+    if let Some(home) = home {
+        for name in [
+            "Downloads",
+            "Desktop",
+            "Área de Trabalho",
+            "Documents",
+            "Documentos",
+            "OneDrive/Downloads",
+            "OneDrive/Desktop",
+            "OneDrive/Documents",
+        ] {
+            bases.push(home.join(name));
+        }
+        bases.push(home);
+    }
+    bases
+}
+
+/// Procura contas existentes nas bases: a própria base, pastas filhas
+/// com cara de DB Universal e um nível abaixo delas (ZIP extraído
+/// dentro de pasta). Exclui a raiz atual. Mais recente primeiro.
+fn find_existing_accounts_in(bases: &[PathBuf], exclude_root: &Path) -> Vec<FoundAccount> {
+    let exclude = fs::canonicalize(exclude_root).unwrap_or_else(|_| exclude_root.to_path_buf());
+    let mut seen: Vec<PathBuf> = Vec::new();
+    let mut found = Vec::new();
+    let mut consider = |root: &Path, found: &mut Vec<FoundAccount>| {
+        let Some(account) = account_marker(root) else {
+            return;
+        };
+        let canonical_root =
+            fs::canonicalize(&account.root).unwrap_or_else(|_| account.root.clone());
+        if canonical_root == exclude {
+            return;
+        }
+        let canonical_vault =
+            fs::canonicalize(&account.vault).unwrap_or_else(|_| account.vault.clone());
+        if seen.contains(&canonical_vault) {
+            return;
+        }
+        seen.push(canonical_vault);
+        found.push(account);
+    };
+    for base in bases {
+        consider(base, &mut found);
+        let Ok(entries) = fs::read_dir(base) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if !kind.is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !looks_like_db_universal_folder(&name) {
+                continue;
+            }
+            consider(&entry.path(), &mut found);
+            // Um nível abaixo: extração dentro de extração.
+            if let Ok(children) = fs::read_dir(entry.path()) {
+                for child in children.flatten() {
+                    if child.file_type().map(|k| k.is_dir()).unwrap_or(false) {
+                        consider(&child.path(), &mut found);
+                    }
+                }
+            }
+        }
+    }
+    found.sort_by(|a, b| b.modified.cmp(&a.modified));
+    found.truncate(8);
+    found
+}
+
+fn find_existing_accounts(exclude_root: &Path) -> Vec<FoundAccount> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.to_path_buf()));
+    let bases = account_search_bases(exe_dir.as_deref());
+    find_existing_accounts_in(&bases, exclude_root)
+}
+
+/// Traz a conta antiga pro lugar atual: copia, confere, origem vira
+/// reserva. Recusa se o destino já tem conta (nunca sobrescreve).
+fn adopt_found_account(found: &FoundAccount, root: &Path) -> Result<()> {
+    if root.join("data/master-identity.vault").exists() {
+        bail!("já existe uma conta no lugar atual; nada foi sobrescrito");
+    }
+    move_data_safely(&found.root, root)
+}
+
+/// Conta numa pasta escolhida à mão: aceita a raiz da conta ou a pasta
+/// data/ dela.
+fn account_in_picked_folder(folder: &Path) -> Option<FoundAccount> {
+    account_marker(folder).or_else(|| folder.parent().and_then(account_marker))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoginMode {
+    Unlock,
+    Create,
+    FoundOffer,
+}
+
+#[derive(Debug)]
+enum LoginAction {
+    Unlock(String),
+    Create(String),
+    UseFound(usize),
+    CreateNewInstead,
+    SearchAgain,
+    PickedFolder(PathBuf),
+    Cancel,
+}
+
+struct LoginScreen {
+    mode: LoginMode,
+    found: Vec<FoundAccount>,
+    message: Option<String>,
+}
+
+/// Mostra a tela de entrada: janela gráfica no Windows, console nos
+/// outros casos (ou com DB_UNIVERSAL_CONSOLE=1, pra suporte/teste).
+fn show_login_screen(screen: &LoginScreen) -> Result<LoginAction> {
+    #[cfg(windows)]
+    {
+        if std::env::var_os("DB_UNIVERSAL_CONSOLE").is_none() {
+            return gui::show_login(screen);
+        }
+    }
+    show_login_console(screen)
+}
+
+fn read_console_line() -> Result<String> {
+    let mut line = String::new();
+    if std::io::stdin().read_line(&mut line)? == 0 {
+        bail!("abertura cancelada");
+    }
+    Ok(line.trim().to_string())
+}
+
+fn show_login_console(screen: &LoginScreen) -> Result<LoginAction> {
+    println!();
+    if let Some(message) = &screen.message {
+        println!("{message}");
+        println!();
+    }
+    match screen.mode {
+        LoginMode::Unlock => {
+            println!("Bem-vindo de volta!");
+            let password = ask_password(PASSWORD_LABEL_EXISTING)?;
+            Ok(LoginAction::Unlock(password))
+        }
+        LoginMode::FoundOffer => {
+            println!("Achamos sua conta antiga neste computador:");
+            for (index, account) in screen.found.iter().enumerate() {
+                println!("  {}. {}", index + 1, account.describe());
+            }
+            println!();
+            println!("Usar essa conta? Aperte Enter para usar a primeira,");
+            println!("digite o número de outra, N para criar conta nova,");
+            println!("ou P para procurar de novo:");
+            print!("> ");
+            std::io::stdout().flush()?;
+            let answer = read_console_line()?;
+            let lower = answer.to_lowercase();
+            if lower == "n" {
+                return Ok(LoginAction::CreateNewInstead);
+            }
+            if lower == "p" {
+                return Ok(LoginAction::SearchAgain);
+            }
+            if answer.is_empty() {
+                return Ok(LoginAction::UseFound(0));
+            }
+            match answer.parse::<usize>() {
+                Ok(number) if number >= 1 && number <= screen.found.len() => {
+                    Ok(LoginAction::UseFound(number - 1))
+                }
+                _ => Ok(LoginAction::SearchAgain),
+            }
+        }
+        LoginMode::Create => {
+            println!("Nenhuma conta encontrada neste computador ainda.");
+            println!("Se você JÁ TEM conta do DB Universal, não crie outra:");
+            println!("digite P para procurar de novo no PC, C para informar");
+            println!("a pasta da conta antiga, ou só Enter para criar conta nova:");
+            print!("> ");
+            std::io::stdout().flush()?;
+            let answer = read_console_line()?;
+            match answer.to_lowercase().as_str() {
+                "p" => return Ok(LoginAction::SearchAgain),
+                "c" => {
+                    println!("Cole o caminho da pasta da conta antiga e aperte Enter:");
+                    print!("> ");
+                    std::io::stdout().flush()?;
+                    let path = read_console_line()?;
+                    return Ok(LoginAction::PickedFolder(PathBuf::from(path)));
+                }
+                _ => {}
+            }
+            println!();
+            println!("Crie sua senha master (mínimo 12 caracteres).");
+            println!("É ela que protege sua conta — guarde bem, sem ela não dá pra recuperar.");
+            std::io::stdout().flush()?;
+            let password = ask_password(PASSWORD_LABEL_NEW)?;
+            let confirmation = ask_password(PASSWORD_LABEL_CONFIRM)?;
+            if let Err(message) = validate_new_password(&password, &confirmation) {
+                // Volta pra tela de criação com o aviso (sem criar nada).
+                let retry = LoginScreen {
+                    mode: LoginMode::Create,
+                    found: Vec::new(),
+                    message: Some(message),
+                };
+                return show_login_console(&retry);
+            }
+            Ok(LoginAction::Create(password))
+        }
+    }
+}
+
+/// Janela gráfica própria do Windows (sem CMD, sem dependência nova):
+/// Win32 direto, exe continua único e grátis. Login com logo, campo
+/// de senha com olhinho e botões em português simples; depois da
+/// entrada, ícone na bandeja (abrir a loja / sair) enquanto serve.
+#[cfg(windows)]
+mod gui {
+    use super::*;
+    use std::ffi::c_void;
+
+    type Hwnd = *mut c_void;
+    type Hinstance = *mut c_void;
+    type Wparam = usize;
+    type Lparam = isize;
+    type Lresult = isize;
+    type WndProc = extern "system" fn(Hwnd, u32, Wparam, Lparam) -> Lresult;
+
+    const WS_CHILD: u32 = 0x4000_0000;
+    const WS_VISIBLE: u32 = 0x1000_0000;
+    const WS_TABSTOP: u32 = 0x0001_0000;
+    const WS_BORDER: u32 = 0x0080_0000;
+    const WS_CAPTION: u32 = 0x00C0_0000;
+    const WS_SYSMENU: u32 = 0x0008_0000;
+    const WS_MINIMIZEBOX: u32 = 0x0002_0000;
+    const WS_VSCROLL: u32 = 0x0020_0000;
+    const SS_CENTER: u32 = 0x0001;
+    const SS_ICON: u32 = 0x0003;
+    const SS_REALSIZEIMAGE: u32 = 0x0800;
+    const ES_PASSWORD: u32 = 0x0020;
+    const ES_AUTOHSCROLL: u32 = 0x0080;
+    const BS_DEFPUSHBUTTON: u32 = 0x0001;
+    const LBS_NOTIFY: u32 = 0x0001;
+    const LBS_NOINTEGRALHEIGHT: u32 = 0x0100;
+    const WM_DESTROY: u32 = 0x0002;
+    const WM_CLOSE: u32 = 0x0010;
+    const WM_KEYDOWN: u32 = 0x0100;
+    const WM_COMMAND: u32 = 0x0111;
+    const WM_CTLCOLORSTATIC: u32 = 0x0138;
+    const WM_CTLCOLOREDIT: u32 = 0x0133;
+    const WM_CTLCOLORLISTBOX: u32 = 0x0134;
+    const WM_ERASEBKGND: u32 = 0x0014;
+    const WM_SETICON: u32 = 0x0080;
+    const WM_SETFONT: u32 = 0x0030;
+    const WM_APP: u32 = 0x8000;
+    const WM_RBUTTONUP: u32 = 0x0205;
+    const WM_LBUTTONDBLCLK: u32 = 0x0203;
+    const STM_SETICON: u32 = 0x0170;
+    const EM_SETPASSWORDCHAR: u32 = 0x00CC;
+    const LB_ADDSTRING: u32 = 0x0180;
+    const LB_SETCURSEL: u32 = 0x0186;
+    const LB_GETCURSEL: u32 = 0x0188;
+    const LBN_DBLCLK: u32 = 2;
+    const VK_RETURN: usize = 0x0D;
+    const SW_SHOW: i32 = 5;
+    const SW_SHOWNORMAL: i32 = 1;
+    const ID_PRIMARY: usize = 101;
+    const ID_EYE: usize = 102;
+    const ID_SEARCH: usize = 103;
+    const ID_PICK: usize = 104;
+    const ID_CREATE_INSTEAD: usize = 105;
+    const ID_LIST: usize = 106;
+    const TRAY_CALLBACK: u32 = WM_APP + 7;
+    const ID_TRAY_OPEN: usize = 201;
+    const ID_TRAY_EXIT: usize = 202;
+
+    #[repr(C)]
+    struct WndClassW {
+        style: u32,
+        lpfn_wnd_proc: Option<WndProc>,
+        cb_cls_extra: i32,
+        cb_wnd_extra: i32,
+        h_instance: Hinstance,
+        h_icon: *mut c_void,
+        h_cursor: *mut c_void,
+        hbr_background: *mut c_void,
+        lpsz_menu_name: *const u16,
+        lpsz_class_name: *const u16,
+    }
+
+    #[repr(C)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+
+    #[repr(C)]
+    struct Msg {
+        hwnd: Hwnd,
+        message: u32,
+        w_param: Wparam,
+        l_param: Lparam,
+        time: u32,
+        pt: Point,
+        l_private: u32,
+    }
+
+    #[repr(C)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    #[repr(C)]
+    struct BrowseInfoW {
+        hwnd_owner: Hwnd,
+        pidl_root: *mut c_void,
+        psz_display_name: *mut u16,
+        lpsz_title: *const u16,
+        ul_flags: u32,
+        lpfn: Option<extern "system" fn(Hwnd, u32, Lparam, Lparam) -> i32>,
+        l_param: Lparam,
+        i_image: i32,
+    }
+
+    #[repr(C)]
+    struct NotifyIconDataW {
+        cb_size: u32,
+        hwnd: Hwnd,
+        uid: u32,
+        u_flags: u32,
+        u_callback_message: u32,
+        h_icon: *mut c_void,
+        sz_tip: [u16; 128],
+        dw_state: u32,
+        dw_state_mask: u32,
+        sz_info: [u16; 256],
+        u_timeout_or_version: u32,
+        sz_info_title: [u16; 64],
+        dw_info_flags: u32,
+        guid_item: [u8; 16],
+        h_balloon_icon: *mut c_void,
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn RegisterClassW(class: *const WndClassW) -> u16;
+        fn CreateWindowExW(
+            ex_style: u32,
+            class_name: *const u16,
+            window_name: *const u16,
+            style: u32,
+            x: i32,
+            y: i32,
+            width: i32,
+            height: i32,
+            parent: Hwnd,
+            menu: *mut c_void,
+            instance: Hinstance,
+            param: *mut c_void,
+        ) -> Hwnd;
+        fn DefWindowProcW(hwnd: Hwnd, msg: u32, w: Wparam, l: Lparam) -> Lresult;
+        fn DestroyWindow(hwnd: Hwnd) -> i32;
+        fn ShowWindow(hwnd: Hwnd, cmd: i32) -> i32;
+        fn UpdateWindow(hwnd: Hwnd) -> i32;
+        fn GetMessageW(msg: *mut Msg, hwnd: Hwnd, min: u32, max: u32) -> i32;
+        fn TranslateMessage(msg: *const Msg) -> i32;
+        fn DispatchMessageW(msg: *const Msg) -> Lresult;
+        fn PostQuitMessage(code: i32);
+        fn SetWindowTextW(hwnd: Hwnd, text: *const u16) -> i32;
+        fn GetWindowTextW(hwnd: Hwnd, buffer: *mut u16, max: i32) -> i32;
+        fn SendMessageW(hwnd: Hwnd, msg: u32, w: Wparam, l: Lparam) -> Lresult;
+        fn SetFocus(hwnd: Hwnd) -> Hwnd;
+        fn GetFocus() -> Hwnd;
+        fn LoadIconW(instance: Hinstance, name: *const u16) -> *mut c_void;
+        fn LoadCursorW(instance: Hinstance, name: *const u16) -> *mut c_void;
+        fn MessageBoxW(hwnd: Hwnd, text: *const u16, caption: *const u16, kind: u32) -> i32;
+        fn GetSystemMetrics(index: i32) -> i32;
+        fn InvalidateRect(hwnd: Hwnd, rect: *const Rect, erase: i32) -> i32;
+        fn CreatePopupMenu() -> *mut c_void;
+        fn AppendMenuW(menu: *mut c_void, flags: u32, id: usize, text: *const u16) -> i32;
+        fn TrackPopupMenu(
+            menu: *mut c_void,
+            flags: u32,
+            x: i32,
+            y: i32,
+            reserved: i32,
+            hwnd: Hwnd,
+            rect: *const Rect,
+        ) -> i32;
+        fn DestroyMenu(menu: *mut c_void) -> i32;
+        fn GetCursorPos(point: *mut Point) -> i32;
+        fn SetForegroundWindow(hwnd: Hwnd) -> i32;
+        fn FillRect(hdc: *mut c_void, rect: *const Rect, brush: *mut c_void) -> i32;
+        fn GetClientRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
+        fn SetProcessDPIAware() -> i32;
+    }
+
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn CreateSolidBrush(color: u32) -> *mut c_void;
+        fn CreateFontW(
+            height: i32,
+            width: i32,
+            escapement: i32,
+            orientation: i32,
+            weight: i32,
+            italic: u32,
+            underline: u32,
+            strike_out: u32,
+            char_set: u32,
+            out_precision: u32,
+            clip_precision: u32,
+            quality: u32,
+            pitch_and_family: u32,
+            face: *const u16,
+        ) -> *mut c_void;
+        fn SetTextColor(hdc: *mut c_void, color: u32) -> u32;
+        fn SetBkColor(hdc: *mut c_void, color: u32) -> u32;
+        fn SetBkMode(hdc: *mut c_void, mode: i32) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> Hinstance;
+        fn AttachConsole(process_id: u32) -> i32;
+        fn SetConsoleOutputCP(code_page: u32) -> i32;
+    }
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: Hwnd,
+            operation: *const u16,
+            file: *const u16,
+            parameters: *const u16,
+            directory: *const u16,
+            show: i32,
+        ) -> *mut c_void;
+        fn SHBrowseForFolderW(info: *mut BrowseInfoW) -> *mut c_void;
+        fn SHGetPathFromIDListW(pidl: *const c_void, path: *mut u16) -> i32;
+        fn Shell_NotifyIconW(message: u32, data: *mut NotifyIconDataW) -> i32;
+    }
+
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoInitializeEx(reserved: *mut c_void, coinit: u32) -> i32;
+        fn CoTaskMemFree(memory: *mut c_void);
+    }
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    const COLOR_BG: u32 = 0x0024_1C18; // grafite azulado (BGR)
+    const COLOR_PANEL: u32 = 0x0032_2A24;
+    const COLOR_TEXT: u32 = 0x00F2_F0EC;
+    const COLOR_ERROR: u32 = 0x0078_78FF;
+
+    struct GuiState {
+        mode: LoginMode,
+        result: Option<LoginAction>,
+        hwnd: isize,
+        edit_password: isize,
+        edit_confirm: isize,
+        list: isize,
+        error_label: isize,
+        eye_button: isize,
+        show_password: bool,
+        bg_brush: isize,
+        panel_brush: isize,
+    }
+
+    static GUI: Mutex<Option<GuiState>> = Mutex::new(None);
+    static TRAY_URL: Mutex<Option<String>> = Mutex::new(None);
+
+    pub fn attach_parent_console() {
+        unsafe {
+            // ATTACH_PARENT_PROCESS = -1: uso técnico com argumentos
+            // continua falando no terminal de quem chamou.
+            AttachConsole(u32::MAX);
+            SetConsoleOutputCP(65001);
+        }
+    }
+
+    pub fn show_error(title: &str, message: &str) {
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                wide(message).as_ptr(),
+                wide(title).as_ptr(),
+                0x10, // MB_ICONERROR
+            );
+        }
+    }
+
+    pub fn open_url(url: &str) {
+        unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                wide("open").as_ptr(),
+                wide(url).as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            );
+        }
+    }
+
+    fn app_icon() -> *mut c_void {
+        unsafe {
+            let instance = GetModuleHandleW(std::ptr::null());
+            // Ícone embutido pelo winresource (primeiro recurso).
+            let icon = LoadIconW(instance, 1usize as *const u16);
+            if !icon.is_null() {
+                return icon;
+            }
+            LoadIconW(std::ptr::null_mut(), 32512usize as *const u16)
+        }
+    }
+
+    fn make_font(size: i32, bold: bool) -> *mut c_void {
+        unsafe {
+            CreateFontW(
+                -size,
+                0,
+                0,
+                0,
+                if bold { 700 } else { 400 },
+                0,
+                0,
+                0,
+                1,
+                0,
+                0,
+                5,
+                0,
+                wide("Segoe UI").as_ptr(),
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn control(
+        parent: Hwnd,
+        class: &str,
+        text: &str,
+        style: u32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        id: usize,
+        font: *mut c_void,
+    ) -> Hwnd {
+        unsafe {
+            let hwnd = CreateWindowExW(
+                0,
+                wide(class).as_ptr(),
+                wide(text).as_ptr(),
+                WS_CHILD | WS_VISIBLE | style,
+                x,
+                y,
+                width,
+                height,
+                parent,
+                id as *mut c_void,
+                GetModuleHandleW(std::ptr::null()),
+                std::ptr::null_mut(),
+            );
+            if !hwnd.is_null() && !font.is_null() {
+                SendMessageW(hwnd, WM_SETFONT, font as Wparam, 1);
+            }
+            hwnd
+        }
+    }
+
+    fn edit_text(hwnd: isize) -> String {
+        if hwnd == 0 {
+            return String::new();
+        }
+        unsafe {
+            let mut buffer = vec![0u16; 1024];
+            let length = GetWindowTextW(hwnd as Hwnd, buffer.as_mut_ptr(), buffer.len() as i32);
+            if length <= 0 {
+                return String::new();
+            }
+            String::from_utf16_lossy(&buffer[..length as usize])
+        }
+    }
+
+    fn set_error(message: &str) {
+        let label = {
+            let guard = GUI.lock().unwrap();
+            guard.as_ref().map(|state| state.error_label).unwrap_or(0)
+        };
+        if label != 0 {
+            unsafe {
+                SetWindowTextW(label as Hwnd, wide(message).as_ptr());
+                InvalidateRect(label as Hwnd, std::ptr::null(), 1);
+            }
+        }
+    }
+
+    fn finish(action: LoginAction) {
+        let hwnd = {
+            let mut guard = GUI.lock().unwrap();
+            match guard.as_mut() {
+                Some(state) => {
+                    if state.result.is_none() {
+                        state.result = Some(action);
+                    }
+                    state.hwnd
+                }
+                None => 0,
+            }
+        };
+        if hwnd != 0 {
+            unsafe {
+                DestroyWindow(hwnd as Hwnd);
+            }
+        }
+    }
+
+    fn primary_clicked() {
+        let (mode, edit_password, edit_confirm, list) = {
+            let guard = GUI.lock().unwrap();
+            match guard.as_ref() {
+                Some(state) => (
+                    state.mode,
+                    state.edit_password,
+                    state.edit_confirm,
+                    state.list,
+                ),
+                None => return,
+            }
+        };
+        match mode {
+            LoginMode::Unlock => {
+                let password = edit_text(edit_password);
+                if password.is_empty() {
+                    set_error("Digite sua senha pra entrar.");
+                    return;
+                }
+                finish(LoginAction::Unlock(password));
+            }
+            LoginMode::Create => {
+                let password = edit_text(edit_password);
+                let confirmation = edit_text(edit_confirm);
+                if let Err(message) = validate_new_password(&password, &confirmation) {
+                    set_error(&message);
+                    return;
+                }
+                finish(LoginAction::Create(password));
+            }
+            LoginMode::FoundOffer => {
+                let selected = if list != 0 {
+                    unsafe { SendMessageW(list as Hwnd, LB_GETCURSEL, 0, 0) }
+                } else {
+                    0
+                };
+                let index = if selected < 0 { 0 } else { selected as usize };
+                finish(LoginAction::UseFound(index));
+            }
+        }
+    }
+
+    fn pick_folder(owner: Hwnd) -> Option<PathBuf> {
+        unsafe {
+            CoInitializeEx(std::ptr::null_mut(), 2);
+            let mut display = vec![0u16; 260];
+            let title = wide("Escolha a pasta da sua conta antiga do DB Universal");
+            let mut info = BrowseInfoW {
+                hwnd_owner: owner,
+                pidl_root: std::ptr::null_mut(),
+                psz_display_name: display.as_mut_ptr(),
+                lpsz_title: title.as_ptr(),
+                // BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE | BIF_EDITBOX
+                ul_flags: 0x0001 | 0x0040 | 0x0010,
+                lpfn: None,
+                l_param: 0,
+                i_image: 0,
+            };
+            let pidl = SHBrowseForFolderW(&mut info);
+            if pidl.is_null() {
+                return None;
+            }
+            let mut path = vec![0u16; 32768];
+            let ok = SHGetPathFromIDListW(pidl, path.as_mut_ptr());
+            CoTaskMemFree(pidl);
+            if ok == 0 {
+                return None;
+            }
+            let end = path.iter().position(|c| *c == 0).unwrap_or(path.len());
+            Some(PathBuf::from(String::from_utf16_lossy(&path[..end])))
+        }
+    }
+
+    extern "system" fn login_wnd_proc(
+        hwnd: Hwnd,
+        msg: u32,
+        w_param: Wparam,
+        l_param: Lparam,
+    ) -> Lresult {
+        unsafe {
+            match msg {
+                WM_ERASEBKGND => {
+                    let brush = {
+                        let guard = GUI.lock().unwrap();
+                        guard.as_ref().map(|s| s.bg_brush).unwrap_or(0)
+                    };
+                    let mut rect = Rect {
+                        left: 0,
+                        top: 0,
+                        right: 0,
+                        bottom: 0,
+                    };
+                    GetClientRect(hwnd, &mut rect);
+                    FillRect(w_param as *mut c_void, &rect, brush as *mut c_void);
+                    1
+                }
+                WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+                    let (bg, panel, error_label) = {
+                        let guard = GUI.lock().unwrap();
+                        match guard.as_ref() {
+                            Some(s) => (s.bg_brush, s.panel_brush, s.error_label),
+                            None => (0, 0, 0),
+                        }
+                    };
+                    let hdc = w_param as *mut c_void;
+                    SetBkMode(hdc, 1); // TRANSPARENT
+                    if l_param == error_label {
+                        SetTextColor(hdc, COLOR_ERROR);
+                    } else {
+                        SetTextColor(hdc, COLOR_TEXT);
+                    }
+                    if msg == WM_CTLCOLORSTATIC {
+                        SetBkColor(hdc, COLOR_BG);
+                        bg as Lresult
+                    } else {
+                        SetBkColor(hdc, COLOR_PANEL);
+                        panel as Lresult
+                    }
+                }
+                WM_COMMAND => {
+                    let id = w_param & 0xFFFF;
+                    let notify = (w_param >> 16) as u32;
+                    match id {
+                        ID_PRIMARY => primary_clicked(),
+                        ID_EYE => {
+                            let (show, edit, confirm, eye) = {
+                                let mut guard = GUI.lock().unwrap();
+                                match guard.as_mut() {
+                                    Some(state) => {
+                                        state.show_password = !state.show_password;
+                                        (
+                                            state.show_password,
+                                            state.edit_password,
+                                            state.edit_confirm,
+                                            state.eye_button,
+                                        )
+                                    }
+                                    None => (false, 0, 0, 0),
+                                }
+                            };
+                            let mask: Wparam = if show { 0 } else { 0x25CF };
+                            for field in [edit, confirm] {
+                                if field != 0 {
+                                    SendMessageW(field as Hwnd, EM_SETPASSWORDCHAR, mask, 0);
+                                    InvalidateRect(field as Hwnd, std::ptr::null(), 1);
+                                }
+                            }
+                            if eye != 0 {
+                                SetWindowTextW(
+                                    eye as Hwnd,
+                                    wide(if show { "Esconder" } else { "Mostrar" }).as_ptr(),
+                                );
+                            }
+                        }
+                        ID_SEARCH => finish(LoginAction::SearchAgain),
+                        ID_CREATE_INSTEAD => finish(LoginAction::CreateNewInstead),
+                        ID_PICK => {
+                            if let Some(folder) = pick_folder(hwnd) {
+                                finish(LoginAction::PickedFolder(folder));
+                            }
+                        }
+                        ID_LIST if notify == LBN_DBLCLK => primary_clicked(),
+                        _ => {}
+                    }
+                    0
+                }
+                WM_CLOSE => {
+                    finish(LoginAction::Cancel);
+                    0
+                }
+                WM_DESTROY => {
+                    PostQuitMessage(0);
+                    0
+                }
+                _ => DefWindowProcW(hwnd, msg, w_param, l_param),
+            }
+        }
+    }
+
+    pub fn show_login(screen: &LoginScreen) -> Result<LoginAction> {
+        unsafe {
+            SetProcessDPIAware();
+            let instance = GetModuleHandleW(std::ptr::null());
+            let class_name = wide("DBUniversalLogin");
+            let class = WndClassW {
+                style: 0,
+                lpfn_wnd_proc: Some(login_wnd_proc),
+                cb_cls_extra: 0,
+                cb_wnd_extra: 0,
+                h_instance: instance,
+                h_icon: app_icon(),
+                h_cursor: LoadCursorW(std::ptr::null_mut(), 32512usize as *const u16),
+                hbr_background: CreateSolidBrush(COLOR_BG),
+                lpsz_menu_name: std::ptr::null(),
+                lpsz_class_name: class_name.as_ptr(),
+            };
+            RegisterClassW(&class); // já registrada em reabertura: ok
+
+            let width = 560;
+            let height = 620;
+            let x = (GetSystemMetrics(0) - width) / 2;
+            let y = (GetSystemMetrics(1) - height) / 2;
+            let hwnd = CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                wide("DB Universal").as_ptr(),
+                WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+                x.max(0),
+                y.max(0),
+                width,
+                height,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                instance,
+                std::ptr::null_mut(),
+            );
+            if hwnd.is_null() {
+                bail!("não consegui abrir a janela do DB Universal");
+            }
+            let icon = app_icon();
+            SendMessageW(hwnd, WM_SETICON, 0, icon as Lparam);
+            SendMessageW(hwnd, WM_SETICON, 1, icon as Lparam);
+
+            let font_title = make_font(30, true);
+            let font_heading = make_font(19, true);
+            let font_body = make_font(16, false);
+            let font_small = make_font(14, false);
+            let margin = 36;
+            let content = width - margin * 2;
+            let mut top = 28;
+
+            // Logo + nome.
+            let logo = control(
+                hwnd,
+                "STATIC",
+                "",
+                SS_ICON | SS_REALSIZEIMAGE,
+                margin,
+                top,
+                56,
+                56,
+                0,
+                font_body,
+            );
+            SendMessageW(logo, STM_SETICON, icon as Wparam, 0);
+            control(
+                hwnd,
+                "STATIC",
+                "DB Universal",
+                0,
+                margin + 70,
+                top + 2,
+                content - 70,
+                38,
+                0,
+                font_title,
+            );
+            control(
+                hwnd,
+                "STATIC",
+                "Seus arquivos guardados, sem complicação.",
+                0,
+                margin + 70,
+                top + 42,
+                content - 70,
+                22,
+                0,
+                font_small,
+            );
+            top += 86;
+
+            let heading = match screen.mode {
+                LoginMode::Unlock => "Bem-vindo de volta!",
+                LoginMode::Create => "Criar sua conta",
+                LoginMode::FoundOffer => "Achamos sua conta antiga!",
+            };
+            control(
+                hwnd,
+                "STATIC",
+                heading,
+                0,
+                margin,
+                top,
+                content,
+                28,
+                0,
+                font_heading,
+            );
+            top += 38;
+
+            let intro = match screen.mode {
+                LoginMode::Unlock => "Digite sua senha master pra abrir sua loja.".to_string(),
+                LoginMode::Create => "A senha master protege sua conta. Guarde bem: sem ela, \
+                     ninguém consegue recuperar seus arquivos."
+                    .to_string(),
+                LoginMode::FoundOffer => "Você já tem uma conta neste computador. Usar ela mantém \
+                     seus arquivos, créditos e conquistas — nada se perde."
+                    .to_string(),
+            };
+            control(
+                hwnd, "STATIC", &intro, 0, margin, top, content, 44, 0, font_body,
+            );
+            top += 52;
+
+            let error_label = control(
+                hwnd,
+                "STATIC",
+                screen.message.as_deref().unwrap_or(""),
+                0,
+                margin,
+                top,
+                content,
+                44,
+                0,
+                font_body,
+            );
+            top += 50;
+
+            let mut edit_password = 0isize;
+            let mut edit_confirm = 0isize;
+            let mut list = 0isize;
+            let mut eye_button = 0isize;
+
+            match screen.mode {
+                LoginMode::Unlock | LoginMode::Create => {
+                    let label = if screen.mode == LoginMode::Unlock {
+                        "Sua senha master:"
+                    } else {
+                        "Crie sua senha master (mínimo 12 caracteres):"
+                    };
+                    control(
+                        hwnd, "STATIC", label, 0, margin, top, content, 22, 0, font_body,
+                    );
+                    top += 26;
+                    let field = control(
+                        hwnd,
+                        "EDIT",
+                        "",
+                        WS_BORDER | WS_TABSTOP | ES_PASSWORD | ES_AUTOHSCROLL,
+                        margin,
+                        top,
+                        content - 116,
+                        36,
+                        0,
+                        font_body,
+                    );
+                    edit_password = field as isize;
+                    eye_button = control(
+                        hwnd,
+                        "BUTTON",
+                        "Mostrar",
+                        WS_TABSTOP,
+                        margin + content - 106,
+                        top,
+                        106,
+                        36,
+                        ID_EYE,
+                        font_body,
+                    ) as isize;
+                    top += 50;
+                    if screen.mode == LoginMode::Create {
+                        control(
+                            hwnd,
+                            "STATIC",
+                            "Repita a mesma senha:",
+                            0,
+                            margin,
+                            top,
+                            content,
+                            22,
+                            0,
+                            font_body,
+                        );
+                        top += 26;
+                        edit_confirm = control(
+                            hwnd,
+                            "EDIT",
+                            "",
+                            WS_BORDER | WS_TABSTOP | ES_PASSWORD | ES_AUTOHSCROLL,
+                            margin,
+                            top,
+                            content - 116,
+                            36,
+                            0,
+                            font_body,
+                        ) as isize;
+                        top += 50;
+                    }
+                }
+                LoginMode::FoundOffer => {
+                    let listbox = control(
+                        hwnd,
+                        "LISTBOX",
+                        "",
+                        WS_BORDER | WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
+                        margin,
+                        top,
+                        content,
+                        110,
+                        ID_LIST,
+                        font_body,
+                    );
+                    list = listbox as isize;
+                    for account in &screen.found {
+                        SendMessageW(
+                            listbox,
+                            LB_ADDSTRING,
+                            0,
+                            wide(&account.describe()).as_ptr() as Lparam,
+                        );
+                    }
+                    SendMessageW(listbox, LB_SETCURSEL, 0, 0);
+                    top += 126;
+                }
+            }
+
+            let primary_text = match screen.mode {
+                LoginMode::Unlock => "Entrar",
+                LoginMode::Create => "Criar conta",
+                LoginMode::FoundOffer => "Usar esta conta",
+            };
+            control(
+                hwnd,
+                "BUTTON",
+                primary_text,
+                WS_TABSTOP | BS_DEFPUSHBUTTON,
+                margin,
+                top,
+                content,
+                46,
+                ID_PRIMARY,
+                font_heading,
+            );
+            top += 60;
+
+            match screen.mode {
+                LoginMode::Create => {
+                    control(
+                        hwnd,
+                        "BUTTON",
+                        "Já tenho conta, procurar no PC",
+                        WS_TABSTOP,
+                        margin,
+                        top,
+                        content,
+                        40,
+                        ID_SEARCH,
+                        font_body,
+                    );
+                    top += 50;
+                    control(
+                        hwnd,
+                        "BUTTON",
+                        "Escolher a pasta da minha conta antiga",
+                        WS_TABSTOP,
+                        margin,
+                        top,
+                        content,
+                        40,
+                        ID_PICK,
+                        font_body,
+                    );
+                }
+                LoginMode::FoundOffer => {
+                    control(
+                        hwnd,
+                        "BUTTON",
+                        "Não é minha, criar conta nova",
+                        WS_TABSTOP,
+                        margin,
+                        top,
+                        content,
+                        40,
+                        ID_CREATE_INSTEAD,
+                        font_body,
+                    );
+                    top += 50;
+                    control(
+                        hwnd,
+                        "BUTTON",
+                        "Procurar de novo",
+                        WS_TABSTOP,
+                        margin,
+                        top,
+                        content,
+                        40,
+                        ID_SEARCH,
+                        font_body,
+                    );
+                }
+                LoginMode::Unlock => {
+                    control(
+                        hwnd,
+                        "STATIC",
+                        "Esqueceu a senha? Sem ela não dá pra abrir a conta — \
+                         é a proteção dos seus arquivos. Se guardou a cópia \
+                         da conta, restaure pela loja depois de entrar.",
+                        SS_CENTER,
+                        margin,
+                        top,
+                        content,
+                        66,
+                        0,
+                        font_small,
+                    );
+                }
+            }
+
+            {
+                let mut guard = GUI.lock().unwrap();
+                *guard = Some(GuiState {
+                    mode: screen.mode,
+                    result: None,
+                    hwnd: hwnd as isize,
+                    edit_password,
+                    edit_confirm,
+                    list,
+                    error_label: error_label as isize,
+                    eye_button,
+                    show_password: false,
+                    bg_brush: CreateSolidBrush(COLOR_BG) as isize,
+                    panel_brush: CreateSolidBrush(COLOR_PANEL) as isize,
+                });
+            }
+
+            ShowWindow(hwnd, SW_SHOW);
+            UpdateWindow(hwnd);
+            SetForegroundWindow(hwnd);
+            if edit_password != 0 {
+                SetFocus(edit_password as Hwnd);
+            }
+
+            let mut msg = Msg {
+                hwnd: std::ptr::null_mut(),
+                message: 0,
+                w_param: 0,
+                l_param: 0,
+                time: 0,
+                pt: Point { x: 0, y: 0 },
+                l_private: 0,
+            };
+            loop {
+                let got = GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0);
+                if got <= 0 {
+                    break;
+                }
+                if msg.message == WM_KEYDOWN && msg.w_param == VK_RETURN {
+                    let focus = GetFocus() as isize;
+                    let (pw, confirm, lst) = {
+                        let guard = GUI.lock().unwrap();
+                        match guard.as_ref() {
+                            Some(s) => (s.edit_password, s.edit_confirm, s.list),
+                            None => (0, 0, 0),
+                        }
+                    };
+                    if focus != 0 && (focus == pw || focus == confirm || focus == lst) {
+                        primary_clicked();
+                        continue;
+                    }
+                }
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+
+            let result = {
+                let mut guard = GUI.lock().unwrap();
+                guard.take().and_then(|state| state.result)
+            };
+            Ok(result.unwrap_or(LoginAction::Cancel))
+        }
+    }
+
+    extern "system" fn tray_wnd_proc(
+        hwnd: Hwnd,
+        msg: u32,
+        w_param: Wparam,
+        l_param: Lparam,
+    ) -> Lresult {
+        unsafe {
+            match msg {
+                TRAY_CALLBACK => {
+                    let event = (l_param & 0xFFFF) as u32;
+                    if event == WM_LBUTTONDBLCLK {
+                        if let Some(url) = TRAY_URL.lock().unwrap().clone() {
+                            open_url(&url);
+                        }
+                    } else if event == WM_RBUTTONUP {
+                        let menu = CreatePopupMenu();
+                        AppendMenuW(menu, 0, ID_TRAY_OPEN, wide("Abrir a loja").as_ptr());
+                        AppendMenuW(menu, 0, ID_TRAY_EXIT, wide("Sair do DB Universal").as_ptr());
+                        let mut point = Point { x: 0, y: 0 };
+                        GetCursorPos(&mut point);
+                        SetForegroundWindow(hwnd);
+                        TrackPopupMenu(menu, 0x0002, point.x, point.y, 0, hwnd, std::ptr::null());
+                        DestroyMenu(menu);
+                    }
+                    0
+                }
+                WM_COMMAND => {
+                    match w_param & 0xFFFF {
+                        ID_TRAY_OPEN => {
+                            if let Some(url) = TRAY_URL.lock().unwrap().clone() {
+                                open_url(&url);
+                            }
+                        }
+                        ID_TRAY_EXIT => {
+                            let mut data: NotifyIconDataW = std::mem::zeroed();
+                            data.cb_size = std::mem::size_of::<NotifyIconDataW>() as u32;
+                            data.hwnd = hwnd;
+                            data.uid = 1;
+                            Shell_NotifyIconW(2, &mut data); // NIM_DELETE
+                            std::process::exit(0);
+                        }
+                        _ => {}
+                    }
+                    0
+                }
+                WM_DESTROY => {
+                    PostQuitMessage(0);
+                    0
+                }
+                _ => DefWindowProcW(hwnd, msg, w_param, l_param),
+            }
+        }
+    }
+
+    /// Ícone na bandeja enquanto o programa serve a loja: sem janela
+    /// preta, o leigo fecha pelo botão direito no ícone.
+    pub fn start_tray(url: String) {
+        *TRAY_URL.lock().unwrap() = Some(url);
+        thread::spawn(|| unsafe {
+            SetProcessDPIAware();
+            let instance = GetModuleHandleW(std::ptr::null());
+            let class_name = wide("DBUniversalTray");
+            let class = WndClassW {
+                style: 0,
+                lpfn_wnd_proc: Some(tray_wnd_proc),
+                cb_cls_extra: 0,
+                cb_wnd_extra: 0,
+                h_instance: instance,
+                h_icon: app_icon(),
+                h_cursor: LoadCursorW(std::ptr::null_mut(), 32512usize as *const u16),
+                hbr_background: std::ptr::null_mut(),
+                lpsz_menu_name: std::ptr::null(),
+                lpsz_class_name: class_name.as_ptr(),
+            };
+            RegisterClassW(&class);
+            let hwnd = CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                wide("DB Universal").as_ptr(),
+                WS_CAPTION,
+                0,
+                0,
+                0,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                instance,
+                std::ptr::null_mut(),
+            );
+            if hwnd.is_null() {
+                return;
+            }
+            let mut data: NotifyIconDataW = std::mem::zeroed();
+            data.cb_size = std::mem::size_of::<NotifyIconDataW>() as u32;
+            data.hwnd = hwnd;
+            data.uid = 1;
+            // NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_INFO
+            data.u_flags = 0x0001 | 0x0002 | 0x0004 | 0x0010;
+            data.u_callback_message = TRAY_CALLBACK;
+            data.h_icon = app_icon();
+            let tip = wide("DB Universal — botão direito pra abrir a loja ou sair");
+            data.sz_tip[..tip.len().min(127)].copy_from_slice(&tip[..tip.len().min(127)]);
+            let info = wide("Sua loja está aberta no navegador. Pra fechar o programa, botão direito neste ícone e Sair.");
+            data.sz_info[..info.len().min(255)].copy_from_slice(&info[..info.len().min(255)]);
+            let title = wide("DB Universal aberto");
+            data.sz_info_title[..title.len().min(63)]
+                .copy_from_slice(&title[..title.len().min(63)]);
+            data.dw_info_flags = 1; // NIIF_INFO
+            Shell_NotifyIconW(0, &mut data); // NIM_ADD
+
+            let mut msg = Msg {
+                hwnd: std::ptr::null_mut(),
+                message: 0,
+                w_param: 0,
+                l_param: 0,
+                time: 0,
+                pt: Point { x: 0, y: 0 },
+                l_private: 0,
+            };
+            while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        });
+    }
+}
+
 /// Abertura de leigo: duplo clique no executável, sem argumentos.
 /// Sobe o servidor local, cria o que falta e abre a loja no navegador.
 fn open_app() -> Result<()> {
-    println!();
-    println!("========================================");
-    println!("  DB Universal — seus arquivos guardados");
-    println!("========================================");
-    println!();
-    println!("Preparando tudo, um instante...");
-    std::io::stdout().flush()?;
+    // No Windows, nada de janela preta: a entrada é a janela gráfica.
+    // O banner abaixo só aparece no console (Linux/suporte).
+    #[cfg(not(windows))]
+    {
+        println!();
+        println!("========================================");
+        println!("  DB Universal — seus arquivos guardados");
+        println!("========================================");
+        println!();
+        println!("Preparando tudo, um instante...");
+        std::io::stdout().flush()?;
+    }
 
-    let root = app_root_directory()?;
-    std::env::set_var("DB_UNIVERSAL_ROOT", &root);
-    std::env::set_current_dir(&root)
-        .with_context(|| format!("não consegui usar a pasta {}", root.display()))?;
-    let data = root.join("data");
-    fs::create_dir_all(&data)
-        .with_context(|| format!("não consegui criar a pasta de dados {}", data.display()))?;
+    let mut root = app_root_directory()?;
 
     // Já tem um DB Universal aberto? Só abre a loja dele de novo.
     let first_port = std::env::var("DB_UNIVERSAL_PORT")
@@ -20776,9 +22308,209 @@ fn open_app() -> Result<()> {
         }
     }
 
+    // Entrada: conta existente abre com a senha; sem conta no lugar
+    // atual, procura conta antiga no PC e oferece usar ela ANTES de
+    // criar qualquer conta nova (bug v0.5.0: conta do Rafael ficou na
+    // pasta da versão anterior e o programa pediu criar senha nova).
+    let mut message: Option<String> = None;
+    let mut declined_found = false;
+    let mut created_new = false;
+    let identity = loop {
+        let vault = root.join("data/master-identity.vault");
+        if vault.exists() {
+            let screen = LoginScreen {
+                mode: LoginMode::Unlock,
+                found: Vec::new(),
+                message: message.take(),
+            };
+            match show_login_screen(&screen)? {
+                LoginAction::Unlock(mut password) => {
+                    match unlock_identity_vault(&vault, &password) {
+                        Ok(identity) => {
+                            password.zeroize();
+                            break identity;
+                        }
+                        Err(_) => {
+                            password.zeroize();
+                            message = Some("Senha incorreta. Confira e tente de novo.".to_string());
+                            continue;
+                        }
+                    }
+                }
+                LoginAction::Cancel => bail!("abertura cancelada"),
+                _ => continue,
+            }
+        }
+
+        // Sem conta no lugar atual: procura antes de criar.
+        let found = if declined_found {
+            Vec::new()
+        } else {
+            find_existing_accounts(&root)
+        };
+        if !found.is_empty() {
+            let screen = LoginScreen {
+                mode: LoginMode::FoundOffer,
+                found: found.clone(),
+                message: message.take(),
+            };
+            match show_login_screen(&screen)? {
+                LoginAction::UseFound(index) => {
+                    let Some(account) = found.get(index).or_else(|| found.first()) else {
+                        continue;
+                    };
+                    match adopt_found_account(account, &root) {
+                        Ok(()) => {
+                            println!(
+                                "Conta antiga trazida de {} e conferida. A cópia antiga ficou como reserva.",
+                                account.root.display()
+                            );
+                            message = Some(format!(
+                                "Achamos sua conta antiga em {} e trouxemos pra cá. Digite sua senha de sempre.",
+                                account.root.display()
+                            ));
+                        }
+                        Err(error) => {
+                            // Não deu pra copiar: abre direto da pasta
+                            // antiga, sem perder nem sobrescrever nada.
+                            println!(
+                                "Não consegui copiar a conta antiga ({error:#}). Vou abrir direto da pasta dela."
+                            );
+                            root = account.root.clone();
+                            message = Some(
+                                "Abrindo direto da pasta da sua conta antiga. Digite sua senha de sempre."
+                                    .to_string(),
+                            );
+                        }
+                    }
+                    continue;
+                }
+                LoginAction::CreateNewInstead => {
+                    declined_found = true;
+                    message = Some(
+                        "Tudo bem: criando conta nova. A conta antiga continua guardada onde estava."
+                            .to_string(),
+                    );
+                    continue;
+                }
+                LoginAction::SearchAgain => {
+                    message = Some("Procurando de novo...".to_string());
+                    continue;
+                }
+                LoginAction::PickedFolder(folder) => {
+                    match account_in_picked_folder(&folder) {
+                        Some(account) => match adopt_found_account(&account, &root) {
+                            Ok(()) => {
+                                message = Some(
+                                    "Conta antiga trazida e conferida. Digite sua senha de sempre."
+                                        .to_string(),
+                                );
+                            }
+                            Err(_) => {
+                                root = account.root.clone();
+                                message = Some(
+                                    "Abrindo direto da pasta da sua conta antiga. Digite sua senha de sempre."
+                                        .to_string(),
+                                );
+                            }
+                        },
+                        None => {
+                            message = Some(format!(
+                                "Não achei conta do DB Universal em {}. Confira a pasta e tente de novo.",
+                                folder.display()
+                            ));
+                        }
+                    }
+                    continue;
+                }
+                LoginAction::Cancel => bail!("abertura cancelada"),
+                _ => continue,
+            }
+        }
+
+        // Nenhuma conta achada (ou usuário recusou a antiga): criar,
+        // com aviso e caminho pra procurar de novo na própria tela.
+        let screen = LoginScreen {
+            mode: LoginMode::Create,
+            found: Vec::new(),
+            message: message.take(),
+        };
+        match show_login_screen(&screen)? {
+            LoginAction::Create(mut password) => {
+                let vault = root.join("data/master-identity.vault");
+                match create_identity_vault(&vault, &password) {
+                    Ok(identity) => {
+                        password.zeroize();
+                        created_new = true;
+                        println!(
+                            "Conta criada! A senha não fica salva em lugar nenhum — guarde bem."
+                        );
+                        break identity;
+                    }
+                    Err(error) => {
+                        password.zeroize();
+                        // Ex.: conta apareceu no meio do caminho.
+                        // Nunca sobrescreve: volta pra tela certa.
+                        message = Some(format!("{error:#}"));
+                        continue;
+                    }
+                }
+            }
+            LoginAction::SearchAgain => {
+                declined_found = false;
+                if find_existing_accounts(&root).is_empty() {
+                    message = Some(
+                        "Procurei de novo e não achei conta antiga neste computador. \
+                         Se ela está em outra pasta, use \"Escolher a pasta da minha conta antiga\"."
+                            .to_string(),
+                    );
+                }
+                continue;
+            }
+            LoginAction::PickedFolder(folder) => {
+                match account_in_picked_folder(&folder) {
+                    Some(account) => match adopt_found_account(&account, &root) {
+                        Ok(()) => {
+                            message = Some(
+                                "Conta antiga trazida e conferida. Digite sua senha de sempre."
+                                    .to_string(),
+                            );
+                        }
+                        Err(_) => {
+                            root = account.root.clone();
+                            message = Some(
+                                "Abrindo direto da pasta da sua conta antiga. Digite sua senha de sempre."
+                                    .to_string(),
+                            );
+                        }
+                    },
+                    None => {
+                        message = Some(format!(
+                            "Não achei conta do DB Universal em {}. Confira a pasta e tente de novo.",
+                            folder.display()
+                        ));
+                    }
+                }
+                continue;
+            }
+            LoginAction::Cancel => bail!("abertura cancelada"),
+            _ => continue,
+        }
+    };
+
+    std::env::set_var("DB_UNIVERSAL_ROOT", &root);
+    std::env::set_current_dir(&root)
+        .with_context(|| format!("não consegui usar a pasta {}", root.display()))?;
+    let data = root.join("data");
+    fs::create_dir_all(&data)
+        .with_context(|| format!("não consegui criar a pasta de dados {}", data.display()))?;
+    let vault = data.join("master-identity.vault");
+
     let package = data.join("package");
     if !package.join("manifest.json").exists() {
-        println!("Primeira vez por aqui? Vamos deixar tudo pronto.");
+        if created_new {
+            println!("Primeira vez por aqui? Vamos deixar tudo pronto.");
+        }
         let welcome = data.join("Bem-vindo ao DB Universal.txt");
         fs::write(
             &welcome,
@@ -20787,36 +22519,6 @@ fn open_app() -> Result<()> {
         pack(&welcome, &package)?;
         let _ = fs::remove_file(&welcome);
     }
-
-    let vault = data.join("master-identity.vault");
-    let identity = if !vault.exists() {
-        println!();
-        println!("Crie sua senha master (mínimo 12 caracteres).");
-        println!("É ela que protege sua conta — guarde bem, sem ela não dá pra recuperar.");
-        std::io::stdout().flush()?;
-        loop {
-            match identity_secure_init(&vault) {
-                Ok(identity) => break identity,
-                Err(error) => {
-                    println!("{error:#}. Vamos tentar de novo.");
-                    std::io::stdout().flush()?;
-                }
-            }
-        }
-    } else {
-        println!();
-        println!("Bem-vindo de volta!");
-        std::io::stdout().flush()?;
-        loop {
-            match read_identity_vault(&vault) {
-                Ok(identity) => break identity,
-                Err(_) => {
-                    println!("Senha incorreta. Confira e tente de novo.");
-                    std::io::stdout().flush()?;
-                }
-            }
-        }
-    };
     println!("Senha certa! Abrindo sua loja no navegador...");
     std::io::stdout().flush()?;
 
@@ -20844,8 +22546,17 @@ fn open_app() -> Result<()> {
     println!();
     println!("Sua loja: {url}");
     println!("Se não abrir sozinha, copie esse endereço e cole no navegador.");
+    #[cfg(windows)]
+    println!(
+        "Para fechar o programa, botão direito no ícone do DB Universal perto do relógio e Sair."
+    );
+    #[cfg(not(windows))]
     println!("Para fechar o programa, feche esta janela.");
     println!();
+    #[cfg(windows)]
+    if std::env::var_os("DB_UNIVERSAL_CONSOLE").is_none() {
+        gui::start_tray(url.clone());
+    }
     if std::env::var_os("DB_UNIVERSAL_NO_BROWSER").is_none() {
         let url = url.clone();
         thread::spawn(move || {
@@ -20959,11 +22670,14 @@ fn db_universal_already_open(port: u16) -> bool {
 }
 
 fn open_in_browser(url: &str) {
-    let result = if cfg!(windows) {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .spawn()
-    } else if cfg!(target_os = "macos") {
+    // Windows: ShellExecute direto, sem piscar janela de CMD.
+    #[cfg(windows)]
+    {
+        gui::open_url(url);
+        return;
+    }
+    #[allow(unreachable_code)]
+    let result = if cfg!(target_os = "macos") {
         std::process::Command::new("open").arg(url).spawn()
     } else {
         std::process::Command::new("xdg-open").arg(url).spawn()
@@ -20975,7 +22689,27 @@ fn open_in_browser(url: &str) {
 
 fn main() {
     let no_args = std::env::args_os().len() <= 1;
+    // Windows sem console (subsistema windows): uso técnico com
+    // argumentos reconecta no terminal de quem chamou; abertura de
+    // leigo mostra erro em janela gráfica, nunca só no console.
+    #[cfg(windows)]
+    if !no_args {
+        gui::attach_parent_console();
+    }
     if let Err(error) = run() {
+        #[cfg(windows)]
+        if no_args && std::env::var_os("DB_UNIVERSAL_CONSOLE").is_none() {
+            if format!("{error:#}").contains("abertura cancelada") {
+                return;
+            }
+            gui::show_error(
+                "DB Universal",
+                &format!(
+                    "Ops! O DB Universal não conseguiu abrir.\n\nMotivo: {error:#}\n\nO que fazer:\n- Confira se você extraiu o ZIP inteiro para uma pasta (não abra de dentro do ZIP).\n- Feche outras cópias do DB Universal e tente de novo.\n- Se continuar, copie esta mensagem e peça ajuda a quem te passou o programa."
+                ),
+            );
+            std::process::exit(1);
+        }
         eprintln!();
         eprintln!("Ops! O DB Universal não conseguiu abrir.");
         eprintln!("Motivo: {error:#}");
@@ -25542,13 +27276,22 @@ mod tests {
             .unwrap();
         *control.chat_nick.lock().unwrap() = Some("rafael".into());
 
-        // Senha curta não exporta; senha certa exporta cifrado.
+        // Sem cópia gerada, o aviso grande aparece (estado no status).
+        assert!(!control.status().account_backup_done);
+        // Senha curta não exporta nem dispensa o aviso.
         assert!(control
             .export_account_backup(&identity.secret, "curta")
             .is_err());
+        assert!(!control.status().account_backup_done);
         let backup = control
             .export_account_backup(&identity.secret, "senha-master-forte")
             .unwrap();
+        // Depois de gerar a cópia, o aviso some e fica guardado nos
+        // ajustes (não volta na próxima abertura).
+        assert!(control.status().account_backup_done);
+        let saved: LocalSettings =
+            serde_json::from_slice(&fs::read(&control.settings_path).unwrap()).unwrap();
+        assert_eq!(saved.account_backup_done, Some(true));
         let serialized = serde_json::to_string(&backup).unwrap();
         assert!(!serialized.contains(&identity.secret));
         assert!(!serialized.contains("rafael"));
@@ -25581,6 +27324,8 @@ mod tests {
         fresh
             .restore_account_backup(&backup, "senha-master-forte", true)
             .unwrap();
+        // Quem restaurou tem o arquivo de cópia: sem aviso.
+        assert!(fresh.status().account_backup_done);
         fs::remove_dir_all(root).unwrap();
     }
     #[test]
@@ -26315,7 +28060,7 @@ mod tests {
 
     #[test]
     fn update_version_parse_compare_and_info() {
-        assert_eq!(APP_VERSION, "0.5.0");
+        assert_eq!(APP_VERSION, "0.5.1");
         assert_eq!(parse_version("0.3.0"), Some((0, 3, 0)));
         assert_eq!(parse_version("v0.4.0"), Some((0, 4, 0)));
         assert_eq!(parse_version("lixo"), None);
@@ -26546,5 +28291,81 @@ mod tests {
         )
         .unwrap();
         assert!(future.requests.is_empty());
+    }
+
+    #[test]
+    fn finds_old_account_in_sibling_folder_and_adopts_without_overwriting() {
+        // Cenário do Rafael: conta na pasta da versão anterior em
+        // Downloads, versão nova extraída em outra pasta, lugar atual
+        // vazio. A procura tem que achar a conta antiga e oferecer.
+        let base = std::env::temp_dir().join(format!(
+            "db-universal-discovery-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let downloads = base.join("Downloads");
+        let old_root = downloads.join("db-universal-windows-x64");
+        let old_vault = old_root.join("data/master-identity.vault");
+        create_identity_vault(&old_vault, "senha-antiga-do-rafael").unwrap();
+        fs::write(
+            old_root.join("data/local-settings.json"),
+            r#"{"chat_nick":"rafael"}"#,
+        )
+        .unwrap();
+        // Pasta sem cara de DB Universal com cofre: não entra na oferta.
+        let unrelated = downloads.join("fotos-da-familia");
+        create_identity_vault(
+            &unrelated.join("data/master-identity.vault"),
+            "senha-de-outra-coisa",
+        )
+        .unwrap();
+        // Lugar atual (fixo) vazio.
+        let current = base.join("fixo");
+        fs::create_dir_all(current.join("data")).unwrap();
+
+        let found = find_existing_accounts_in(std::slice::from_ref(&downloads), &current);
+        assert_eq!(found.len(), 1, "só a conta antiga db-universal*");
+        assert_eq!(found[0].root, old_root);
+        assert_eq!(found[0].nick.as_deref(), Some("rafael"));
+
+        // Adotar copia e confere; origem fica como reserva intacta.
+        let vault_bytes = fs::read(&old_vault).unwrap();
+        adopt_found_account(&found[0], &current).unwrap();
+        assert_eq!(
+            fs::read(current.join("data/master-identity.vault")).unwrap(),
+            vault_bytes
+        );
+        assert_eq!(fs::read(&old_vault).unwrap(), vault_bytes);
+        // A senha de sempre abre a conta trazida.
+        assert!(unlock_identity_vault(
+            &current.join("data/master-identity.vault"),
+            "senha-antiga-do-rafael"
+        )
+        .is_ok());
+
+        // Com conta no lugar atual, adotar de novo é recusado e nada
+        // é sobrescrito; criar conta por cima também é recusado.
+        assert!(adopt_found_account(&found[0], &current).is_err());
+        assert!(create_identity_vault(
+            &current.join("data/master-identity.vault"),
+            "senha-nova-qualquer-123"
+        )
+        .is_err());
+        assert_eq!(
+            fs::read(current.join("data/master-identity.vault")).unwrap(),
+            vault_bytes
+        );
+        // A raiz atual não se oferece pra si mesma.
+        assert!(find_existing_accounts_in(&[base.clone()], &current)
+            .iter()
+            .all(|account| account.root != current));
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn new_password_validation_is_plain_language() {
+        assert!(validate_new_password("curta", "curta").is_err());
+        assert!(validate_new_password("senha-longa-o-bastante", "outra-senha-longa").is_err());
+        assert!(validate_new_password("senha-longa-o-bastante", "senha-longa-o-bastante").is_ok());
     }
 }
