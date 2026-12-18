@@ -999,6 +999,10 @@ struct LocalStatus {
     // Abrir quando o PC liga (ligado por padrão; tela Meu PC desliga).
     #[serde(default = "default_true")]
     autostart: bool,
+    // Versão do programa, visível no rodapé/topo da tela (Rafael
+    // perguntou onde vê — antes só em Minha conta).
+    #[serde(default)]
+    app_version: String,
 }
 
 fn default_true() -> bool {
@@ -4750,6 +4754,7 @@ struct LocalControl {
     p2p_port: AtomicU64,
     p2p_public_address: Mutex<String>,
     relay_registered: Mutex<Vec<String>>,
+    wss_relay_registered: Mutex<Vec<String>>,
     // Candidates que este PC anuncia agora (pra pedir furo coordenado).
     own_candidates: Mutex<Vec<String>>,
     network_hint: Mutex<String>,
@@ -5122,6 +5127,7 @@ impl LocalControl {
             p2p_port: AtomicU64::new(7001),
             p2p_public_address: Mutex::new(String::new()),
             relay_registered: Mutex::new(Vec::new()),
+            wss_relay_registered: Mutex::new(Vec::new()),
             own_candidates: Mutex::new(Vec::new()),
             reachability_state: Mutex::new("procurando".into()),
             reachability_detail: Mutex::new(
@@ -6120,7 +6126,12 @@ impl LocalControl {
                     .relay_registered
                     .lock()
                     .map(|relays| relays.len())
-                    .unwrap_or(0);
+                    .unwrap_or(0)
+                    + self
+                        .wss_relay_registered
+                        .lock()
+                        .map(|relays| relays.len())
+                        .unwrap_or(0);
                 if count > 0 {
                     format!("caminho reserva ligado ({count} ajudante(s))")
                 } else {
@@ -6146,6 +6157,7 @@ impl LocalControl {
             original_saved_bytes,
             original_unavailable,
             autostart: self.autostart_enabled(),
+            app_version: APP_VERSION.into(),
         }
     }
 
@@ -10604,19 +10616,23 @@ fn rendezvous_query_all(
             // mostrou), depois os candidatos que o próprio nó declarou.
             let mut addresses = vec![peer.observed.clone()];
             addresses.extend(peer.announcement.candidates.iter().map(|candidate| {
-                relay_candidate_address(candidate, &peer.announcement.node_id)
+                wss_candidate_address(candidate, &peer.announcement.node_id)
+                    .or_else(|| relay_candidate_address(candidate, &peer.announcement.node_id))
                     .unwrap_or_else(|| candidate.clone())
             }));
             for address in addresses {
-                if (parse_peer(&address).is_err() && parse_relay_address(&address).is_none())
+                if (parse_peer(&address).is_err()
+                    && parse_relay_address(&address).is_none()
+                    && parse_wss_address(&address).is_none())
                     || address.starts_with("0.0.0.0:")
-                    || !candidate_is_usable(
-                        address
-                            .strip_prefix("relay://")
-                            .and_then(|rest| rest.rsplit_once('/'))
-                            .map(|(relay, _)| relay)
-                            .unwrap_or(&address),
-                    )
+                    || !(parse_wss_address(&address).is_some()
+                        || candidate_is_usable(
+                            address
+                                .strip_prefix("relay://")
+                                .and_then(|rest| rest.rsplit_once('/'))
+                                .map(|(relay, _)| relay)
+                                .unwrap_or(&address),
+                        ))
                     || peers.iter().any(|known: &KnownPeer| {
                         known.address == address && known.node_id == peer.announcement.node_id
                     })
@@ -10829,6 +10845,255 @@ fn stun_probe(local_port: u16) -> (Option<std::net::SocketAddr>, String) {
     (None, reason.into())
 }
 
+/// Servidores STUN que respondem sobre TCP (gratuitos, sem conta).
+/// O caso real do Rafael: UDP barrado, então o STUN clássico não
+/// responde e o programa chutava IP público + porta local (7001) —
+/// mas o roteador dele não preserva a porta, o candidate anunciado
+/// estava errado e a sonda do outro lado dava timeout. STUN sobre
+/// TCP sai da MESMA porta local de pares e devolve a porta mapeada
+/// REAL que o mundo vê pra conexões TCP deste PC.
+const DEFAULT_TCP_STUN_SERVERS: &[&str] = &[
+    "turn.cloudflare.com:3478",
+    "stun.nextcloud.com:3478",
+    "global.stun.twilio.com:3478",
+    "stun.l.google.com:19302",
+];
+
+fn tcp_stun_servers() -> Vec<String> {
+    match std::env::var("DB_UNIVERSAL_TCP_STUN_SERVERS") {
+        Ok(value) if value.trim() == "off" || value.trim().is_empty() => Vec::new(),
+        Ok(value) => value
+            .split(',')
+            .map(|item| item.trim().to_string())
+            .filter(|item| !item.is_empty())
+            .take(6)
+            .collect(),
+        Err(_) => DEFAULT_TCP_STUN_SERVERS
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+    }
+}
+
+/// Uma pergunta STUN sobre TCP saindo da porta local de pares.
+/// Devolve (endereço mapeado visto pelo servidor, saiu da porta
+/// fixa?). Se a porta fixa não abrir (Windows segurando), tenta
+/// porta qualquer só pra diagnóstico — esse mapeamento NÃO serve
+/// de candidate, porque é de outra porta local.
+fn tcp_stun_exchange(server: &str, local_port: u16) -> Option<(std::net::SocketAddr, bool)> {
+    use std::net::ToSocketAddrs;
+    let (host, port) = parse_peer(server).ok()?;
+    let address = (host.as_str(), port)
+        .to_socket_addrs()
+        .ok()?
+        .find(|addr| addr.is_ipv4())?;
+    for attempt_port in [local_port, 0] {
+        let socket = (|| -> Result<Socket> {
+            let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
+            socket.set_reuse_address(true)?;
+            #[cfg(unix)]
+            socket.set_reuse_port(true)?;
+            socket.bind(&std::net::SocketAddr::from(([0, 0, 0, 0], attempt_port)).into())?;
+            Ok(socket)
+        })();
+        let Ok(socket) = socket else { continue };
+        if socket
+            .connect_timeout(&address.into(), std::time::Duration::from_millis(2500))
+            .is_err()
+        {
+            continue;
+        }
+        let mut stream: TcpStream = socket.into();
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(2500)));
+        let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(2500)));
+        let mut transaction = [0_u8; 12];
+        rand::thread_rng().fill_bytes(&mut transaction);
+        if stream
+            .write_all(&stun_binding_request(&transaction))
+            .is_err()
+        {
+            continue;
+        }
+        // Resposta STUN sobre TCP: cabeçalho de 20 bytes + atributos.
+        let mut header = [0_u8; 20];
+        if stream.read_exact(&mut header).is_err() {
+            continue;
+        }
+        let length = u16::from_be_bytes([header[2], header[3]]) as usize;
+        if length > 1024 {
+            continue;
+        }
+        let mut packet = header.to_vec();
+        packet.resize(20 + length, 0);
+        if stream.read_exact(&mut packet[20..]).is_err() {
+            continue;
+        }
+        if let Some(observed) = parse_stun_response(&packet, &transaction) {
+            return Some((observed, attempt_port == local_port && local_port != 0));
+        }
+    }
+    None
+}
+
+/// Diagnóstico do NAT deste PC, em linguagem simples pra tela.
+#[derive(Debug, Clone)]
+struct NatDiagnosis {
+    /// "preservada" | "fixa" | "simetrico" | "desconhecido"
+    kind: &'static str,
+    /// Endereço mapeado real (IP público + porta que o mundo vê),
+    /// quando descoberto saindo da porta de pares.
+    mapped: Option<std::net::SocketAddr>,
+    /// Frase simples pra tela Meu PC.
+    detail: String,
+}
+
+/// Classifica o NAT a partir dos mapeamentos vistos por servidores
+/// diferentes, todos saindo da mesma porta local:
+/// - mesma porta mapeada = a do PC: roteador preserva a porta;
+/// - mesma porta mapeada, diferente da local: porta trocada mas
+///   fixa — anunciar a real resolve (era o caso do Rafael);
+/// - porta muda por destino: NAT simétrico — furo precisa de
+///   previsão de porta e o ajudante vira caminho importante.
+fn classify_nat(local_port: u16, mapped: &[std::net::SocketAddr]) -> NatDiagnosis {
+    let Some(first) = mapped.first().copied() else {
+        return NatDiagnosis {
+            kind: "desconhecido",
+            mapped: None,
+            detail: "ainda não descobri como seu roteador apresenta este PC pra internet".into(),
+        };
+    };
+    if mapped.iter().all(|addr| addr.port() == first.port()) {
+        if first.port() == local_port {
+            NatDiagnosis {
+                kind: "preservada",
+                mapped: Some(first),
+                detail: "seu roteador mantém a mesma porta pra internet (caminho fácil)".into(),
+            }
+        } else {
+            NatDiagnosis {
+                kind: "fixa",
+                mapped: Some(first),
+                detail: format!(
+                    "seu roteador troca a porta deste PC pra {} na internet — o programa já anuncia essa porta real, você não precisa fazer nada",
+                    first.port()
+                ),
+            }
+        }
+    } else {
+        let sequential = mapped.windows(2).all(|pair| {
+            let delta = pair[1].port() as i32 - pair[0].port() as i32;
+            (1..=16).contains(&delta)
+        });
+        NatDiagnosis {
+            kind: "simetrico",
+            mapped: Some(first),
+            detail: if sequential {
+                "seu roteador muda a porta a cada conversa, mas em sequência — o programa tenta prever a próxima porta e também procura um ajudante reserva".into()
+            } else {
+                "seu roteador muda a porta a cada conversa (NAT simétrico) — o furo direto é difícil e o ajudante reserva é o caminho mais confiável".into()
+            },
+        }
+    }
+}
+
+/// Descobre o endereço mapeado real: STUN sobre TCP em até dois
+/// servidores (pra classificar o NAT), saindo da porta de pares.
+/// Endereço manual do dono (env) continua valendo como está.
+fn discover_nat(local_port: u16) -> NatDiagnosis {
+    if let Ok(value) = std::env::var("DB_UNIVERSAL_PUBLIC_ADDRESS") {
+        if let Ok(address) = value.trim().parse::<std::net::SocketAddr>() {
+            return NatDiagnosis {
+                kind: "fixa",
+                mapped: Some(address),
+                detail: "endereço público configurado na mão".into(),
+            };
+        }
+    }
+    let mut mapped: Vec<std::net::SocketAddr> = Vec::new();
+    let mut attempts = 0;
+    for server in tcp_stun_servers() {
+        if mapped.len() >= 2 || attempts >= 3 {
+            break;
+        }
+        attempts += 1;
+        if let Some((observed, fixed_port)) = tcp_stun_exchange(&server, local_port) {
+            if fixed_port && matches!(observed.ip(), std::net::IpAddr::V4(ip) if ipv4_is_public(ip))
+            {
+                mapped.push(observed);
+            }
+        }
+    }
+    classify_nat(local_port, &mapped)
+}
+
+/// Portas previstas pra NAT simétrico sequencial: a próxima conversa
+/// costuma cair nas portas seguintes à anunciada.
+fn predicted_ports(port: u16) -> Vec<u16> {
+    (1..=4_u16)
+        .filter_map(|delta| port.checked_add(delta))
+        .collect()
+}
+
+/// Candidates previstos a partir de um candidate público IPv4:
+/// mesmo IP, portas seguintes. Só pra furo (tentativa de conexão
+/// no protocolo do DB, que confere assinatura) — nunca vira
+/// anúncio nem destino de download sem o aperto de mão assinado.
+fn predicted_candidates(address: &str) -> Vec<String> {
+    let Ok((host, port)) = parse_peer(address) else {
+        return Vec::new();
+    };
+    let Ok(ip) = host.parse::<std::net::Ipv4Addr>() else {
+        return Vec::new();
+    };
+    if !ipv4_is_public(ip) {
+        return Vec::new();
+    }
+    predicted_ports(port)
+        .into_iter()
+        .map(|predicted| format!("{ip}:{predicted}"))
+        .collect()
+}
+
+/// Candidate IPv6 global (sem NAT): se a conexão tem IPv6 de
+/// verdade, o mundo fala direto com este PC por ele. Só anuncia
+/// endereço global — link-local/ULA/loopback nunca.
+fn ipv6_global_candidate(port: u16) -> Option<String> {
+    if let Ok(value) = std::env::var("DB_UNIVERSAL_IPV6_ADDRESS") {
+        if value.trim() == "off" {
+            return None;
+        }
+        if let Ok(ip) = value.trim().parse::<std::net::Ipv6Addr>() {
+            if ipv6_is_global(ip) || ip.is_loopback() {
+                return Some(format!("[{ip}]:{port}"));
+            }
+        }
+        return None;
+    }
+    let socket = UdpSocket::bind("[::]:0").ok()?;
+    // Só escolhe a rota; nenhum pacote é enviado.
+    socket.connect("[2606:4700:4700::1111]:53").ok()?;
+    let ip = match socket.local_addr().ok()?.ip() {
+        std::net::IpAddr::V6(ip) => ip,
+        _ => return None,
+    };
+    if ipv6_is_global(ip) {
+        Some(format!("[{ip}]:{port}"))
+    } else {
+        None
+    }
+}
+
+fn ipv6_is_global(ip: std::net::Ipv6Addr) -> bool {
+    !ip.is_loopback()
+        && !ip.is_unspecified()
+        && !ip.is_unicast_link_local()
+        && !ip.is_multicast()
+        // ULA fc00::/7 é rede de casa, não internet.
+        && (ip.segments()[0] & 0xfe00) != 0xfc00
+        // Documentação 2001:db8::/32 nunca é endereço real.
+        && !(ip.segments()[0] == 0x2001 && ip.segments()[1] == 0x0db8)
+}
+
 /// IP público via HTTPS (reserva quando o STUN/UDP está barrado).
 /// Serviços gratuitos que só devolvem o IP de quem pergunta; a
 /// resposta é conferida (IP literal público, corpo minúsculo) antes
@@ -10927,10 +11192,14 @@ fn candidate_is_usable(address: &str) -> bool {
     // Só IP literal (hostname pode resolver pra dentro), nunca
     // loopback/link-local/multicast; IP privado só na mesma rede
     // de casa (/24) deste PC, onde par de LAN é legítimo.
+    if address.starts_with("wss:") {
+        return wss_candidate_is_usable(address);
+    }
     let target = address.strip_prefix("relay:").unwrap_or(address);
     let Ok((host, _)) = parse_peer(target) else {
         return false;
     };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
     let Ok(ip) = host.parse::<std::net::IpAddr>() else {
         return false;
     };
@@ -10953,7 +11222,7 @@ fn candidate_is_usable(address: &str) -> bool {
             }
             true
         }
-        std::net::IpAddr::V6(v6) => !v6.is_unicast_link_local(),
+        std::net::IpAddr::V6(v6) => ipv6_is_global(v6),
     }
 }
 
@@ -10966,6 +11235,16 @@ fn build_candidates(
     public_observed: Option<std::net::SocketAddr>,
     p2p_port: u16,
     relay_addresses: &[String],
+) -> Vec<String> {
+    build_candidates_ext(mapped, public_observed, p2p_port, relay_addresses, &[])
+}
+
+fn build_candidates_ext(
+    mapped: Option<std::net::SocketAddr>,
+    public_observed: Option<std::net::SocketAddr>,
+    p2p_port: u16,
+    relay_addresses: &[String],
+    extra_candidates: &[String],
 ) -> Vec<String> {
     let mut candidates: Vec<String> = Vec::new();
     // Mapeado/observado entram na lista e o filtro candidate_is_usable
@@ -10986,6 +11265,11 @@ fn build_candidates(
     }
     if let Some(lan) = lan_address(p2p_port) {
         candidates.push(lan);
+    }
+    // IPv6 global e relay WSS entram como extras já formatados;
+    // o filtro abaixo confere cada um (WSS só host conhecido).
+    for extra in extra_candidates.iter().take(3) {
+        candidates.push(extra.clone());
     }
     for relay in relay_addresses.iter().take(2) {
         candidates.push(format!("relay:{relay}"));
@@ -11017,6 +11301,7 @@ fn parse_relay_address(address: &str) -> Option<(String, String)> {
 /// a janela do furo é os dois tentando ao mesmo tempo.
 fn connect_peer_direct(host: &str, port: u16) -> Result<TcpStream> {
     use std::net::ToSocketAddrs;
+    let host = host.trim_start_matches('[').trim_end_matches(']');
     let address = (host, port)
         .to_socket_addrs()?
         .next()
@@ -11033,32 +11318,9 @@ fn connect_peer_direct(host: &str, port: u16) -> Result<TcpStream> {
     let mut last_error = None;
     for attempt in 0..5 {
         udp_punch(&format!("{host}:{port}"));
-        let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
-        socket.set_reuse_address(true)?;
-        #[cfg(unix)]
-        socket.set_reuse_port(true)?;
-        let bound = socket
-            .bind(&std::net::SocketAddr::from(([0, 0, 0, 0], local_port)).into())
-            .is_ok();
-        let result = if bound {
-            socket.connect_timeout(&address.into(), std::time::Duration::from_millis(1800))
-        } else {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::AddrInUse,
-                "porta local ocupada",
-            ))
-        };
-        match result {
-            Ok(()) => return Ok(socket.into()),
+        match connect_from_p2p_port(address, local_port, 1800) {
+            Ok(stream) => return Ok(stream),
             Err(error) => {
-                if !bound {
-                    // Sem origem fixa ainda vale tentar do jeito comum.
-                    if let Ok(stream) =
-                        TcpStream::connect_timeout(&address, std::time::Duration::from_secs(3))
-                    {
-                        return Ok(stream);
-                    }
-                }
                 last_error = Some(error);
                 if attempt < 4 {
                     thread::sleep(std::time::Duration::from_millis(500));
@@ -11072,6 +11334,55 @@ fn connect_peer_direct(host: &str, port: u16) -> Result<TcpStream> {
     .context(
         "não consegui falar direto com esse computador (pode ser o roteador/NAT dos dois lados)",
     )
+}
+
+/// Uma tentativa TCP saindo da porta de pares (origem fixa é o que
+/// abre o NAT). Sem origem fixa ainda vale tentar do jeito comum.
+fn connect_from_p2p_port(
+    address: std::net::SocketAddr,
+    local_port: u16,
+    timeout_ms: u64,
+) -> Result<TcpStream> {
+    let domain = if address.is_ipv6() {
+        Domain::IPV6
+    } else {
+        Domain::IPV4
+    };
+    let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+    socket.set_reuse_address(true)?;
+    #[cfg(unix)]
+    socket.set_reuse_port(true)?;
+    let bind_address: std::net::SocketAddr = if address.is_ipv6() {
+        (std::net::Ipv6Addr::UNSPECIFIED, local_port).into()
+    } else {
+        ([0, 0, 0, 0], local_port).into()
+    };
+    if socket.bind(&bind_address.into()).is_err() {
+        let stream =
+            TcpStream::connect_timeout(&address, std::time::Duration::from_millis(timeout_ms))?;
+        return Ok(stream);
+    }
+    socket.connect_timeout(
+        &address.into(),
+        std::time::Duration::from_millis(timeout_ms),
+    )?;
+    Ok(socket.into())
+}
+
+/// Tentativa rápida única (furo/previsão): não segura a thread.
+fn connect_peer_quick(host: &str, port: u16) -> Result<TcpStream> {
+    use std::net::ToSocketAddrs;
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let address = (host, port)
+        .to_socket_addrs()?
+        .next()
+        .context("computador não encontrado")?;
+    let local_port = P2P_LOCAL_PORT.load(Ordering::Relaxed) as u16;
+    if local_port == 0 || address.ip().is_loopback() {
+        let stream = TcpStream::connect_timeout(&address, std::time::Duration::from_millis(900))?;
+        return Ok(stream);
+    }
+    connect_from_p2p_port(address, local_port, 900)
 }
 
 // --- Abrir caminho no roteador: UPnP IGD + NAT-PMP/PCP ----------------
@@ -11824,6 +12135,29 @@ fn reachability_verdict(
     stun_detail: &str,
     relay_count: usize,
 ) -> (String, String) {
+    reachability_verdict_nat(
+        mapped,
+        mapped_detail,
+        stun_observed,
+        stun_detail,
+        relay_count,
+        "",
+    )
+}
+
+fn reachability_verdict_nat(
+    mapped: Option<std::net::SocketAddr>,
+    mapped_detail: &str,
+    stun_observed: Option<std::net::SocketAddr>,
+    stun_detail: &str,
+    relay_count: usize,
+    nat_detail: &str,
+) -> (String, String) {
+    let nat_note = if nat_detail.is_empty() {
+        String::new()
+    } else {
+        format!(" Diagnóstico do seu roteador: {nat_detail}.")
+    };
     if let Some(external) = mapped {
         if let std::net::IpAddr::V4(ip) = external.ip() {
             if ipv4_is_cgnat(ip) || ip.is_private() {
@@ -11835,7 +12169,7 @@ fn reachability_verdict(
                 return (
                     if relay_count > 0 { "relay" } else { "casa" }.into(),
                     format!(
-                        "Sua operadora coloca vários clientes atrás do mesmo endereço (CGNAT), então o mundo não chega direto neste PC.{relay_note} Você não precisa mexer em nada."
+                        "Sua operadora coloca vários clientes atrás do mesmo endereço (CGNAT), então o mundo não chega direto neste PC.{relay_note} Você não precisa mexer em nada.{nat_note}"
                     ),
                 );
             }
@@ -11853,7 +12187,7 @@ fn reachability_verdict(
                 return (
                     "furo".into(),
                     format!(
-                        "Seu endereço na internet é {observed}. Você não precisa mexer no roteador: quando outro computador aparecer, o programa fura caminho sozinho dos dois lados ao mesmo tempo{}.",
+                        "Seu endereço na internet é {observed}. Você não precisa mexer no roteador: quando outro computador aparecer, o programa fura caminho sozinho dos dois lados ao mesmo tempo{}.{nat_note}",
                         if relay_count > 0 {
                             ", e se o furo não abrir, usa o ajudante reserva"
                         } else {
@@ -11867,7 +12201,7 @@ fn reachability_verdict(
     if relay_count > 0 {
         return (
             "relay".into(),
-            "O mundo fala com você pelo ajudante reserva, sem você mexer em nada. O programa também continua tentando o caminho direto sozinho.".into(),
+            format!("O mundo fala com você pelo ajudante reserva, sem você mexer em nada. O programa também continua tentando o caminho direto sozinho.{nat_note}"),
         );
     }
     (
@@ -12214,14 +12548,18 @@ fn relay_connect(relay: &str, target_node_id: &str) -> Result<TcpStream> {
     Ok(stream)
 }
 
-/// Conecta num endereço de par: direto (host:porta) ou via relay
-/// (relay://host:porta/node_id).
-fn connect_peer_address(address: &str) -> Result<TcpStream> {
+/// Conecta num endereço de par: direto (host:porta), via relay de
+/// super peer (relay://host:porta/node_id) ou via relay WSS/443
+/// (wss://host/node_id, reserva que atravessa qualquer NAT).
+fn connect_peer_address(address: &str) -> Result<PeerStream> {
+    if let Some((host, target)) = parse_wss_address(address) {
+        return wss_relay_connect(&host, &target);
+    }
     if let Some((relay, target)) = parse_relay_address(address) {
-        return relay_connect(&relay, &target);
+        return Ok(PeerStream::Tcp(relay_connect(&relay, &target)?));
     }
     let (host, port) = parse_peer(address)?;
-    connect_peer_direct(&host, port)
+    Ok(PeerStream::Tcp(connect_peer_direct(&host, port)?))
 }
 
 /// Mantém registro num relay: quando alguém chama, abre o caminho de
@@ -12349,6 +12687,524 @@ fn relay_register_loop(relay: String, identity: NodeIdentity, control: Arc<Local
 /// Quantos servidores de encontro a rede quer online, conforme o tamanho.
 /// Pouca gente: poucos bastam. Muita gente: mais, pra dividir a carga e
 /// cobrir regiões — mas sem todo mundo virar servidor à toa.
+// ---------------------------------------------------------------------------
+// Relay WSS/443: caminho reserva que atravessa qualquer NAT.
+//
+// Direto/furo depende do roteador; relay de super peer depende de um
+// ajudante alcançável online. O relay WSS é um servidorzinho na
+// porta 443 (WebSocket sobre TLS): os dois PCs CONECTAM PRA FORA
+// nele — nenhuma porta precisa abrir em casa, funciona atrás de
+// NAT simétrico, CGNAT e firewall que só deixa HTTPS sair. Ele só
+// repassa bytes; as assinaturas de ponta a ponta continuam sendo
+// conferidas pelos nós, então o relay não consegue forjar nada.
+//
+// Onde roda de graça: Cloudflare Workers + Durable Objects no plano
+// Free (sem cartão; código em relay-cloudflare/ neste repo). O
+// plano grátis tem teto diário — por isso o relay é RESERVA (só
+// quando direto e super peer falham), com teto de bytes por sessão
+// dos dois lados. Sem relay configurado, nada muda: a lista padrão
+// fica vazia até o dono publicar o Worker e o endereço entrar aqui
+// (ou em DB_UNIVERSAL_WSS_RELAYS). Candidate wss: de anúncio alheio
+// só vale se o host estiver NESTA lista — anúncio forjado não faz
+// este PC conectar em servidor qualquer (anti-SSRF).
+// ---------------------------------------------------------------------------
+
+const DEFAULT_WSS_RELAYS: &[&str] = &[];
+/// Teto de bytes por sessão de relay WSS (plano grátis é finito;
+/// arquivo gigante vai pelo direto/super peer, não pelo reserva).
+const WSS_RELAY_SESSION_MAX_BYTES: u64 = 512 * 1024 * 1024;
+const WSS_RELAY_FRAME_BYTES: usize = 64 * 1024;
+
+fn wss_relay_hosts() -> Vec<String> {
+    match std::env::var("DB_UNIVERSAL_WSS_RELAYS") {
+        Ok(value) if value.trim() == "off" || value.trim().is_empty() => Vec::new(),
+        Ok(value) => value
+            .split(',')
+            .map(|item| {
+                item.trim()
+                    .trim_start_matches("wss://")
+                    .trim_start_matches("ws://")
+                    .trim_end_matches('/')
+                    .to_string()
+            })
+            .filter(|item| !item.is_empty() && !item.contains('/'))
+            .take(4)
+            .collect(),
+        Err(_) => DEFAULT_WSS_RELAYS.iter().map(|s| s.to_string()).collect(),
+    }
+}
+
+/// Candidate "wss:<host>" só é utilizável se o host for um relay
+/// conhecido deste PC (configurado pelo dono/programa).
+fn wss_candidate_is_usable(address: &str) -> bool {
+    let Some(host) = address.strip_prefix("wss:") else {
+        return false;
+    };
+    !host.is_empty() && !host.contains('/') && wss_relay_hosts().iter().any(|known| known == host)
+}
+
+/// Candidate de relay WSS vira endereço interno com o dono:
+/// "wss:<host>" + node_id -> "wss://<host>/<node_id>".
+fn wss_candidate_address(candidate: &str, node_id: &str) -> Option<String> {
+    if !wss_candidate_is_usable(candidate) {
+        return None;
+    }
+    let host = candidate.strip_prefix("wss:")?;
+    Some(format!("wss://{host}/{node_id}"))
+}
+
+fn parse_wss_address(address: &str) -> Option<(String, String)> {
+    let rest = address.strip_prefix("wss://")?;
+    let (host, node_id) = rest.rsplit_once('/')?;
+    if !wss_relay_hosts().iter().any(|known| known == host) {
+        return None;
+    }
+    decode_hash(node_id, "node_id").ok()?;
+    Some((host.to_string(), node_id.to_string()))
+}
+
+fn wss_relay_url(host: &str) -> String {
+    // Host com porta explícita em loopback é o relay de teste local
+    // (ws://); relay de verdade é sempre wss:// na 443.
+    if host.starts_with("127.0.0.1:") || host.starts_with("localhost:") {
+        format!("ws://{host}/ws")
+    } else {
+        format!("wss://{host}/ws")
+    }
+}
+
+/// Fluxo de conversa com um par: TCP direto/relay clássico ou
+/// WebSocket do relay WSS. A conversa (HTTP assinado) é a mesma.
+enum PeerStream {
+    Tcp(TcpStream),
+    Ws(WsPeerStream),
+}
+
+impl PeerStream {
+    fn set_timeouts(&mut self, timeout: std::time::Duration) {
+        if let PeerStream::Tcp(stream) = self {
+            let _ = stream.set_read_timeout(Some(timeout));
+            let _ = stream.set_write_timeout(Some(timeout));
+        }
+        // WSS: quem encerra conversa morta é o relay (fecha quando o
+        // outro lado cai) e o teto de bytes da sessão.
+    }
+}
+
+impl Read for PeerStream {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            PeerStream::Tcp(stream) => stream.read(buffer),
+            PeerStream::Ws(stream) => stream.read(buffer),
+        }
+    }
+}
+
+impl Write for PeerStream {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        match self {
+            PeerStream::Tcp(stream) => stream.write(buffer),
+            PeerStream::Ws(stream) => stream.write(buffer),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            PeerStream::Tcp(stream) => stream.flush(),
+            PeerStream::Ws(stream) => stream.flush(),
+        }
+    }
+}
+
+struct WsPeerStream {
+    socket: tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>>,
+    incoming: std::collections::VecDeque<u8>,
+    bytes_moved: u64,
+    closed: bool,
+}
+
+impl WsPeerStream {
+    fn new(socket: tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>>) -> Self {
+        Self {
+            socket,
+            incoming: std::collections::VecDeque::new(),
+            bytes_moved: 0,
+            closed: false,
+        }
+    }
+
+    fn account(&mut self, bytes: usize) -> std::io::Result<()> {
+        self.bytes_moved = self.bytes_moved.saturating_add(bytes as u64);
+        if self.bytes_moved > WSS_RELAY_SESSION_MAX_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "sessão do caminho reserva passou do limite; tente de novo ou use o caminho direto",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl WsPeerStream {
+    /// Fecha com o handshake do WebSocket: derrubar o TCP direto
+    /// faz o outro lado ver "reset" e descartar a resposta que já
+    /// estava a caminho.
+    fn close_gracefully(&mut self) {
+        let _ = self.socket.close(None);
+        let _ = self.socket.flush();
+    }
+}
+
+impl Read for WsPeerStream {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        if buffer.is_empty() {
+            return Ok(0);
+        }
+        while self.incoming.is_empty() {
+            if self.closed {
+                return Ok(0);
+            }
+            match self.socket.read() {
+                Ok(tungstenite::Message::Binary(data)) => {
+                    self.account(data.len())?;
+                    self.incoming.extend(data.iter().copied());
+                }
+                Ok(tungstenite::Message::Ping(data)) => {
+                    let _ = self.socket.send(tungstenite::Message::Pong(data));
+                }
+                Ok(tungstenite::Message::Close(_)) => {
+                    self.closed = true;
+                    return Ok(0);
+                }
+                Ok(_) => {
+                    // Texto depois da autenticação não faz parte da
+                    // conversa: relay falando fora do protocolo.
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "caminho reserva respondeu fora do protocolo",
+                    ));
+                }
+                Err(tungstenite::Error::ConnectionClosed)
+                | Err(tungstenite::Error::AlreadyClosed) => {
+                    self.closed = true;
+                    return Ok(0);
+                }
+                Err(tungstenite::Error::Io(io)) if io.kind() == std::io::ErrorKind::WouldBlock => {
+                    return Err(io);
+                }
+                Err(error) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionReset,
+                        format!("caminho reserva caiu: {error}"),
+                    ));
+                }
+            }
+        }
+        let size = buffer.len().min(self.incoming.len());
+        for slot in buffer.iter_mut().take(size) {
+            *slot = self.incoming.pop_front().unwrap_or(0);
+        }
+        Ok(size)
+    }
+}
+
+impl Write for WsPeerStream {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        let chunk = &buffer[..buffer.len().min(WSS_RELAY_FRAME_BYTES)];
+        self.account(chunk.len())?;
+        self.socket
+            .send(tungstenite::Message::Binary(chunk.to_vec().into()))
+            .and_then(|()| self.socket.flush())
+            .map_err(|error| {
+                std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    format!("caminho reserva caiu: {error}"),
+                )
+            })?;
+        Ok(chunk.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.socket.flush().map_err(|error| {
+            std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                format!("caminho reserva caiu: {error}"),
+            )
+        })
+    }
+}
+
+/// Abre o WebSocket no relay e autentica com mensagem assinada
+/// (mesmo formato do relay clássico). Espera o "wss-ok" antes de
+/// entregar a conversa.
+fn wss_relay_open(
+    host: &str,
+    kind: &str,
+    extra: &str,
+) -> Result<tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>>> {
+    let identity = own_identity();
+    let (mut socket, _response) = tungstenite::connect(wss_relay_url(host))
+        .map_err(|error| anyhow::anyhow!("não consegui falar com o caminho reserva: {error}"))?;
+    // Sem teto, relay mudo travaria a sincronização pra sempre.
+    ws_set_read_timeout(&mut socket, std::time::Duration::from_secs(30));
+    let auth = relay_message(kind, &identity, extra)?;
+    socket
+        .send(tungstenite::Message::Text(auth.to_string().into()))
+        .map_err(|error| anyhow::anyhow!("caminho reserva recusou a entrada: {error}"))?;
+    loop {
+        match socket.read() {
+            Ok(tungstenite::Message::Text(text)) => {
+                let reply: serde_json::Value = serde_json::from_str(&text)
+                    .map_err(|_| anyhow::anyhow!("caminho reserva respondeu fora do formato"))?;
+                if reply.get("kind").and_then(|v| v.as_str()) == Some("wss-ok") {
+                    return Ok(socket);
+                }
+                let detail = reply
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("ajudante recusou");
+                bail!("caminho reserva não abriu: {detail}");
+            }
+            Ok(tungstenite::Message::Ping(data)) => {
+                let _ = socket.send(tungstenite::Message::Pong(data));
+            }
+            Ok(_) => bail!("caminho reserva respondeu fora do protocolo"),
+            Err(error) => bail!("caminho reserva caiu na entrada: {error}"),
+        }
+    }
+}
+
+fn wss_relay_connect(host: &str, target_node_id: &str) -> Result<PeerStream> {
+    let socket = wss_relay_open(host, "wss-connect", target_node_id)?;
+    Ok(PeerStream::Ws(WsPeerStream::new(socket)))
+}
+
+/// Mantém presença no relay WSS: quando alguém chama, aceita numa
+/// conexão nova e entrega a conversa pro servidor local de pares
+/// (mesma ponte do relay clássico). Reconecta sozinho; pausa desliga.
+fn wss_relay_register_loop(host: String, identity: NodeIdentity, control: Arc<LocalControl>) {
+    let key = format!("wss:{host}|{}", identity.node_id);
+    {
+        let Ok(mut guard) = RELAY_THREADS.lock() else {
+            return;
+        };
+        let set = guard.get_or_insert_with(std::collections::HashSet::new);
+        if !set.insert(key.clone()) {
+            return;
+        }
+    }
+    let finish = |control: &LocalControl| {
+        if let Ok(mut relays) = control.wss_relay_registered.lock() {
+            relays.retain(|item| item != &host);
+        }
+        if let Ok(mut guard) = RELAY_THREADS.lock() {
+            if let Some(set) = guard.as_mut() {
+                set.remove(&key);
+            }
+        }
+    };
+    let result = (|| -> Result<()> {
+        let mut socket = wss_relay_open(&host, "wss-register", "")?;
+        ws_set_read_timeout(&mut socket, std::time::Duration::from_secs(60));
+        if let Ok(mut relays) = control.wss_relay_registered.lock() {
+            if !relays.contains(&host) {
+                relays.push(host.clone());
+            }
+        }
+        loop {
+            if control.paused.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            match socket.read() {
+                Ok(tungstenite::Message::Text(text)) => {
+                    let Ok(message) = serde_json::from_str::<serde_json::Value>(&text) else {
+                        continue;
+                    };
+                    if message.get("kind").and_then(|v| v.as_str()) != Some("wss-incoming") {
+                        continue;
+                    }
+                    let Some(session) = message
+                        .get("session")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                    else {
+                        continue;
+                    };
+                    // Sessão é só um código de pareamento do relay:
+                    // formato fechado, sem virar destino de nada.
+                    if session.len() > 64
+                        || !session
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                    {
+                        continue;
+                    }
+                    let host = host.clone();
+                    let control = Arc::clone(&control);
+                    static WSS_INCOMING_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+                    if WSS_INCOMING_ACTIVE.fetch_add(1, Ordering::Relaxed) >= 16 {
+                        WSS_INCOMING_ACTIVE.fetch_sub(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    thread::spawn(move || {
+                        struct Guard;
+                        impl Drop for Guard {
+                            fn drop(&mut self) {
+                                WSS_INCOMING_ACTIVE.fetch_sub(1, Ordering::Relaxed);
+                            }
+                        }
+                        let _guard = Guard;
+                        let result = (|| -> Result<()> {
+                            let mut socket = wss_relay_open(&host, "wss-accept", &session)?;
+                            ws_set_nonblocking(&mut socket, true);
+                            let mut back = WsPeerStream::new(socket);
+                            let p2p_port = control.p2p_port.load(Ordering::Relaxed) as u16;
+                            let local = TcpStream::connect(("127.0.0.1", p2p_port))?;
+                            local.set_read_timeout(Some(std::time::Duration::from_secs(120)))?;
+                            local.set_write_timeout(Some(std::time::Duration::from_secs(120)))?;
+                            pipe_peer_streams(&mut back, local);
+                            Ok(())
+                        })();
+                        if let Err(error) = result {
+                            eprintln!("WARN wss_accept_failed error={error:#}");
+                        }
+                    });
+                }
+                Ok(tungstenite::Message::Ping(data)) => {
+                    let _ = socket.send(tungstenite::Message::Pong(data));
+                }
+                Ok(tungstenite::Message::Close(_)) => return Ok(()),
+                Ok(_) => continue,
+                Err(tungstenite::Error::Io(io))
+                    if io.kind() == std::io::ErrorKind::WouldBlock
+                        || io.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    // Mantém o registro vivo atrás do NAT.
+                    let _ = socket.send(tungstenite::Message::Ping(Vec::new().into()));
+                    let _ = socket.flush();
+                    continue;
+                }
+                Err(error) => {
+                    return Err(anyhow::anyhow!("registro no caminho reserva caiu: {error}"))
+                }
+            }
+        }
+    })();
+    if let Err(error) = result {
+        eprintln!("WARN wss_relay_register_failed host={host} error={error:#}");
+    }
+    finish(&control);
+}
+
+fn ws_set_read_timeout(
+    socket: &mut tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>>,
+    timeout: std::time::Duration,
+) {
+    match socket.get_mut() {
+        tungstenite::stream::MaybeTlsStream::Plain(stream) => {
+            let _ = stream.set_read_timeout(Some(timeout));
+        }
+        tungstenite::stream::MaybeTlsStream::Rustls(stream) => {
+            let _ = stream.sock.set_read_timeout(Some(timeout));
+        }
+        _ => {}
+    }
+}
+
+fn ws_set_nonblocking(
+    socket: &mut tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>>,
+    nonblocking: bool,
+) {
+    match socket.get_mut() {
+        tungstenite::stream::MaybeTlsStream::Plain(stream) => {
+            let _ = stream.set_nonblocking(nonblocking);
+        }
+        tungstenite::stream::MaybeTlsStream::Rustls(stream) => {
+            let _ = stream.sock.set_nonblocking(nonblocking);
+        }
+        _ => {}
+    }
+}
+
+/// Ponte entre o fluxo do relay WSS e o servidor local de pares.
+/// O socket do relay fica não-bloqueante e os dois sentidos são
+/// alternados em laço curto — conversa é pedido/resposta, travar
+/// num sentido só daria deadlock.
+fn pipe_peer_streams(back: &mut WsPeerStream, local: TcpStream) {
+    let Ok(mut local_read) = local.try_clone() else {
+        return;
+    };
+    let mut local_write = local;
+    let (sender, receiver) = std::sync::mpsc::channel::<Vec<u8>>();
+    thread::spawn(move || {
+        let mut buffer = [0_u8; 64 * 1024];
+        loop {
+            match local_read.read(&mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(size) => {
+                    if sender.send(buffer[..size].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    let mut buffer = [0_u8; 64 * 1024];
+    let mut local_done = false;
+    let mut idle_rounds = 0_u32;
+    loop {
+        let mut moved = false;
+        loop {
+            match receiver.try_recv() {
+                Ok(chunk) => {
+                    moved = true;
+                    let mut written = 0;
+                    while written < chunk.len() {
+                        match back.write(&chunk[written..]) {
+                            Ok(size) => written += size,
+                            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                                thread::sleep(std::time::Duration::from_millis(2));
+                            }
+                            Err(_) => return,
+                        }
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    local_done = true;
+                    break;
+                }
+            }
+        }
+        match back.read(&mut buffer) {
+            Ok(0) => {
+                break;
+            }
+            Ok(size) => {
+                moved = true;
+                if local_write.write_all(&buffer[..size]).is_err() {
+                    break;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(_) => break,
+        }
+        if local_done && !moved {
+            // Servidor local terminou e nada mais veio do relay:
+            // fecha a conversa pro outro lado ver o fim.
+            break;
+        }
+        if moved {
+            idle_rounds = 0;
+        } else {
+            idle_rounds += 1;
+            if idle_rounds > 24_000 {
+                break; // ~2 min sem conversa: encerra a ponte
+            }
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+    back.close_gracefully();
+}
+
 fn desired_rendezvous_servers(online_peers: usize) -> usize {
     match online_peers {
         0..=9 => 2,
@@ -12696,7 +13552,8 @@ fn parse_firebase_board(
             continue;
         }
         for candidate in &announcement.candidates {
-            let address = relay_candidate_address(candidate, &announcement.node_id)
+            let address = wss_candidate_address(candidate, &announcement.node_id)
+                .or_else(|| relay_candidate_address(candidate, &announcement.node_id))
                 .unwrap_or_else(|| candidate.clone());
             if address.starts_with("0.0.0.0:")
                 || !candidate_is_usable(candidate)
@@ -12910,10 +13767,33 @@ fn punch_mailbox_poll(servers: &[String], own_node_id: &str) -> Vec<(String, Vec
 /// conversa — abrir o caminho no NAT dos dois lados é o objetivo;
 /// a sincronização de quem pediu entra logo em seguida.
 fn punch_back(candidates: &[String]) {
+    // Alvos: candidates anunciados + portas previstas (NAT
+    // simétrico sequencial do outro lado cai nas portas seguintes).
+    let mut targets: Vec<String> = Vec::new();
     for candidate in candidates.iter().take(4) {
-        udp_punch(candidate);
-        if let Ok((host, port)) = parse_peer(candidate) {
-            let _ = connect_peer_direct(&host, port);
+        targets.push(candidate.clone());
+        targets.extend(predicted_candidates(candidate));
+    }
+    targets.dedup();
+    // Furo simultâneo de verdade: várias rodadas ao longo de ~10s,
+    // porque os dois lados precisam tentar na mesma janela (o
+    // outro lê a caixa a cada 5s). Se uma tentativa conectar,
+    // SEGURA a conversa aberta por alguns segundos: derrubar na
+    // hora manda RST e mata a conexão que o outro lado acabou de
+    // abrir pra sincronizar.
+    for round in 0..4 {
+        for target in targets.iter().take(12) {
+            udp_punch(target);
+            if let Ok((host, port)) = parse_peer(target) {
+                if let Ok(stream) = connect_peer_quick(&host, port) {
+                    thread::sleep(std::time::Duration::from_secs(4));
+                    drop(stream);
+                    return;
+                }
+            }
+        }
+        if round < 3 {
+            thread::sleep(std::time::Duration::from_millis(800));
         }
     }
 }
@@ -19724,7 +20604,10 @@ impl LocalControl {
         if self.paused.load(Ordering::Relaxed) {
             bail!("compartilhamento pausado neste computador");
         }
-        if parse_peer(peer).is_err() && parse_relay_address(peer).is_none() {
+        if parse_peer(peer).is_err()
+            && parse_relay_address(peer).is_none()
+            && parse_wss_address(peer).is_none()
+        {
             bail!("endereço de computador inválido");
         }
         self.syncing.store(true, Ordering::Relaxed);
@@ -19837,7 +20720,15 @@ impl LocalControl {
                 .filter(|peer| &peer.node_id == node_id)
                 .map(|peer| peer.address.clone())
                 .collect();
-            addresses.sort_by_key(|address| address.starts_with("relay://"));
+            addresses.sort_by_key(|address| {
+                if address.starts_with("wss://") {
+                    2
+                } else if address.starts_with("relay://") {
+                    1
+                } else {
+                    0
+                }
+            });
             addresses.dedup();
             // Furo coordenado pelo quadro: avisa o outro PC pra
             // furar de volta ao mesmo tempo (sem roteador). Só vale
@@ -19871,10 +20762,45 @@ impl LocalControl {
                     thread::sleep(std::time::Duration::from_millis(1200));
                 }
             }
+            // Direto primeiro; se o NAT do outro lado for simétrico
+            // sequencial, as portas previstas vêm antes dos relays.
+            let mut attempt_addresses = addresses.clone();
+            // Previsão de porta só quando não há relay: com caminho
+            // reserva disponível, gastar dezenas de segundos em
+            // portas previstas inalcançáveis só atrasa a conversa.
+            let has_relay = addresses
+                .iter()
+                .any(|a| a.starts_with("relay://") || a.starts_with("wss://"));
             for address in &addresses {
-                if let Ok(report) = self.sync_from_peer(address, secret, false) {
-                    total.add(&report);
-                    break;
+                if !has_relay && !address.starts_with("relay://") && !address.starts_with("wss://")
+                {
+                    for predicted in predicted_candidates(address) {
+                        if !attempt_addresses.contains(&predicted) {
+                            attempt_addresses.push(predicted);
+                        }
+                    }
+                }
+            }
+            attempt_addresses.sort_by_key(|address| {
+                if address.starts_with("wss://") {
+                    3
+                } else if address.starts_with("relay://") {
+                    2
+                } else if addresses.contains(address) {
+                    0
+                } else {
+                    1
+                }
+            });
+            for address in &attempt_addresses {
+                match self.sync_from_peer(address, secret, false) {
+                    Ok(report) => {
+                        total.add(&report);
+                        break;
+                    }
+                    Err(error) => {
+                        eprintln!("WARN sync_peer_failed address={address} error={error:#}");
+                    }
                 }
             }
         }
@@ -26488,7 +27414,23 @@ fn serve_with_listener(
                 if candidate == serve_port {
                     continue;
                 }
+                // Dual-stack quando dá: mesma porta escuta IPv4 e
+                // IPv6 (IPv6 global não tem NAT — caminho direto).
+                // Se o sistema recusar, cai pro IPv4 de sempre.
                 let bound = (|| -> Result<TcpListener> {
+                    let socket = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP))?;
+                    socket.set_reuse_address(true)?;
+                    #[cfg(unix)]
+                    socket.set_reuse_port(true)?;
+                    socket.set_only_v6(false)?;
+                    socket.bind(
+                        &std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, candidate))
+                            .into(),
+                    )?;
+                    socket.listen(128)?;
+                    Ok(socket.into())
+                })()
+                .or_else(|_| -> Result<TcpListener> {
                     let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
                     socket.set_reuse_address(true)?;
                     #[cfg(unix)]
@@ -26496,7 +27438,7 @@ fn serve_with_listener(
                     socket.bind(&std::net::SocketAddr::from(([0, 0, 0, 0], candidate)).into())?;
                     socket.listen(128)?;
                     Ok(socket.into())
-                })();
+                });
                 if let Ok(bound) = bound {
                     listener = Some((bound, candidate));
                     break;
@@ -26794,20 +27736,31 @@ fn serve_with_listener(
                     // 2) Endereço público observado via STUN (com motivo
                     // quando não descobre); candidates nunca 127.0.0.1.
                     let (stun_observed, stun_detail) = stun_probe(port);
-                    // Sem roteador e com UDP barrado, o STUN não
-                    // responde — mas HTTPS funciona (o quadro prova).
-                    // Descobrir o IP público por HTTPS e anunciar
-                    // IP:porta-de-pares como candidate de FURO: na
-                    // maioria dos NATs domésticos a porta externa é a
-                    // mesma, e os dois lados furando ao mesmo tempo
-                    // (coordenado pelo quadro) abre caminho sem tocar
-                    // no roteador. É o caminho principal do leigo.
-                    let observed = match stun_observed {
-                        Some(addr) => Some(addr),
-                        None => {
-                            public_ip_via_https().map(|ip| std::net::SocketAddr::from((ip, port)))
+                    // Porta mapeada REAL via STUN sobre TCP, saindo
+                    // da porta de pares: é a correção do caso real
+                    // (UDP barrado + roteador que troca a porta —
+                    // anunciar IP:7001 chutado dava timeout no outro
+                    // lado). O diagnóstico classifica o NAT pra tela.
+                    let nat = discover_nat(port);
+                    // Ordem de confiança: mapeado TCP real > STUN UDP
+                    // > chute IP público + porta local (último caso).
+                    let observed = nat.mapped.or(stun_observed).or_else(|| {
+                        public_ip_via_https().map(|ip| std::net::SocketAddr::from((ip, port)))
+                    });
+                    // Relay WSS/443 (reserva que atravessa qualquer
+                    // NAT): mantém presença nos relays configurados.
+                    if !control.paused.load(Ordering::Relaxed) {
+                        for host in wss_relay_hosts() {
+                            let identity = identity.clone();
+                            let control = Arc::clone(&control);
+                            thread::spawn(move || wss_relay_register_loop(host, identity, control));
                         }
-                    };
+                        if !wss_relay_hosts().is_empty() {
+                            // Registro fecha antes do anúncio pra
+                            // candidate wss: já ir neste ciclo.
+                            thread::sleep(std::time::Duration::from_millis(600));
+                        }
+                    }
                     if let Ok(mut slot) = control.p2p_public_address.lock() {
                         *slot = mapped_peer
                             .or(observed)
@@ -26819,13 +27772,19 @@ fn serve_with_listener(
                         .lock()
                         .map(|relays| relays.clone())
                         .unwrap_or_default();
-                    // 3) Veredito honesto pra tela.
-                    let (reach_state, reach_detail) = reachability_verdict(
+                    let wss_relays = control
+                        .wss_relay_registered
+                        .lock()
+                        .map(|relays| relays.clone())
+                        .unwrap_or_default();
+                    // 3) Veredito honesto pra tela, com o tipo de NAT.
+                    let (reach_state, reach_detail) = reachability_verdict_nat(
                         mapped_peer,
                         &portmap_detail,
                         observed,
                         &stun_detail,
-                        relay_addresses.len(),
+                        relay_addresses.len() + wss_relays.len(),
+                        &nat.detail,
                     );
                     if let Ok(mut state) = control.reachability_state.lock() {
                         *state = reach_state;
@@ -26836,8 +27795,20 @@ fn serve_with_listener(
                     if let Ok(mut hint) = control.network_hint.lock() {
                         *hint = reach_detail;
                     }
-                    let mut candidates =
-                        build_candidates(mapped_peer, observed, port, &relay_addresses);
+                    let mut extra_candidates: Vec<String> = Vec::new();
+                    if let Some(ipv6) = ipv6_global_candidate(port) {
+                        extra_candidates.push(ipv6);
+                    }
+                    for host in &wss_relays {
+                        extra_candidates.push(format!("wss:{host}"));
+                    }
+                    let mut candidates = build_candidates_ext(
+                        mapped_peer,
+                        observed,
+                        port,
+                        &relay_addresses,
+                        &extra_candidates,
+                    );
                     if let Ok(mut own) = control.own_candidates.lock() {
                         *own = candidates.clone();
                     }
@@ -27230,8 +28201,7 @@ fn request_with_identity_address(address: &str, path: &str) -> Result<(Vec<u8>, 
             "{error:#}. Se os dois computadores estão em casas diferentes, pode ser NAT/CGNAT do provedor: o caminho reserva (relay) só existe quando um super peer com consentimento está online."
         )
     })?;
-    stream.set_read_timeout(Some(std::time::Duration::from_secs(NETWORK_TIMEOUT_SECS)))?;
-    stream.set_write_timeout(Some(std::time::Duration::from_secs(NETWORK_TIMEOUT_SECS)))?;
+    stream.set_timeouts(std::time::Duration::from_secs(NETWORK_TIMEOUT_SECS));
     let request_id = REQUEST_COUNTER.fetch_add(1, Ordering::Relaxed).to_string();
     write!(
         stream,
@@ -27310,8 +28280,7 @@ fn request_with_identity_address(address: &str, path: &str) -> Result<(Vec<u8>, 
 /// extras. Usado pelo chat (pacote assinado por dentro).
 fn http_get_address(address: &str, path: &str, headers: &[(String, String)]) -> Result<Vec<u8>> {
     let mut stream = connect_peer_address(address)?;
-    stream.set_read_timeout(Some(std::time::Duration::from_secs(15)))?;
-    stream.set_write_timeout(Some(std::time::Duration::from_secs(15)))?;
+    stream.set_timeouts(std::time::Duration::from_secs(15));
     let mut request = format!("GET {path} HTTP/1.1\r\nHost: db-universal\r\n");
     for (name, value) in headers {
         request.push_str(&format!("{name}: {value}\r\n"));
@@ -32141,6 +33110,74 @@ mod tests {
             make_rendezvous_announcement(&identity, vec!["169.254.169.254:80".into()], vec![])
                 .unwrap();
         assert!(validate_rendezvous_announcement(&only_bad, now_secs()).is_err());
+    }
+
+    #[test]
+    fn nat_classification_real_mapped_port_and_prediction() {
+        let addr = |s: &str| s.parse::<std::net::SocketAddr>().unwrap();
+        // Roteador preserva a porta.
+        let diag = classify_nat(7001, &[addr("203.0.113.9:7001"), addr("203.0.113.9:7001")]);
+        assert_eq!(diag.kind, "preservada");
+        // Caso real do Rafael: porta trocada mas fixa — anuncia a real.
+        let diag = classify_nat(
+            7001,
+            &[addr("203.0.113.9:54321"), addr("203.0.113.9:54321")],
+        );
+        assert_eq!(diag.kind, "fixa");
+        assert_eq!(diag.mapped.unwrap().port(), 54321);
+        assert!(diag.detail.contains("54321"));
+        // NAT simétrico: porta muda por destino.
+        let diag = classify_nat(
+            7001,
+            &[addr("203.0.113.9:54321"), addr("203.0.113.9:54322")],
+        );
+        assert_eq!(diag.kind, "simetrico");
+        assert!(diag.detail.contains("sequência"));
+        // Sem descoberta: desconhecido, sem inventar endereço.
+        let diag = classify_nat(7001, &[]);
+        assert_eq!(diag.kind, "desconhecido");
+        assert!(diag.mapped.is_none());
+        // Previsão só pra IP público, portas seguintes.
+        assert_eq!(
+            predicted_candidates("203.0.113.9:54321"),
+            vec![
+                "203.0.113.9:54322",
+                "203.0.113.9:54323",
+                "203.0.113.9:54324",
+                "203.0.113.9:54325"
+            ]
+        );
+        assert!(predicted_candidates("192.168.1.12:7001").is_empty());
+        assert!(predicted_candidates("100.64.1.2:7001").is_empty());
+        assert!(predicted_candidates("evil.example:7001").is_empty());
+        assert!(predicted_ports(65535).is_empty());
+    }
+
+    #[test]
+    fn ipv6_candidate_and_wss_relay_allowlist() {
+        // IPv6 global entra; link-local/ULA/documentação fora.
+        assert!(candidate_is_usable("[2606:4700:4700::1111]:7001"));
+        assert!(!candidate_is_usable("[fe80::1]:7001"));
+        assert!(!candidate_is_usable("[fd00::1]:7001"));
+        assert!(!candidate_is_usable("[2001:db8::1]:7001"));
+        assert!(!candidate_is_usable("[::1]:7001"));
+        // Relay WSS de anúncio forjado: host fora da lista conhecida
+        // nunca vira destino (anti-SSRF), mesmo bem formatado.
+        assert!(!candidate_is_usable("wss:evil.example"));
+        assert!(!candidate_is_usable("wss:169.254.169.254"));
+        assert!(wss_candidate_address("wss:evil.example", &"ab".repeat(32)).is_none());
+        assert!(parse_wss_address(&format!("wss://evil.example/{}", "ab".repeat(32))).is_none());
+        // Autenticação do relay WSS usa a mesma assinatura conferida:
+        // forjada não passa.
+        let identity = rendezvous_test_identity(0x44);
+        let auth = relay_message("wss-connect", &identity, &"cd".repeat(32)).unwrap();
+        let (node_id, extra) = validate_relay_message(&auth, "wss-connect").unwrap();
+        assert_eq!(node_id, identity.node_id);
+        assert_eq!(extra, "cd".repeat(32));
+        let mut forged = auth.clone();
+        forged["extra"] = serde_json::json!("ef".repeat(32));
+        assert!(validate_relay_message(&forged, "wss-connect").is_err());
+        assert!(validate_relay_message(&auth, "wss-register").is_err());
     }
 
     #[test]

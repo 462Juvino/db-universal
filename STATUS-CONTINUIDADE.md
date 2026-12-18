@@ -1,5 +1,55 @@
 # DB Universal — Status de Continuidade
 
+## 2026-12-18 — v0.5.17 (não publicada) — rede real: porta verdadeira, furo, relay WSS, IPv6, versão na tela
+- Inclui a v0.5.16 que estava pendente (varredura de importação com
+  status/erro na caixa; código curto junto do nick).
+- Causa provada da prova real: firewall já permitido, candidate
+  público anunciado, mas sonda TCP do CI deu timeout e 28 syncs
+  zeraram; STUN/UDP barrado. Hipótese: roteador não preserva a
+  porta 7001 e o candidate anunciado (IP via HTTPS + porta chutada)
+  estava errado, ou NAT filtra por endereço.
+- Porta real: STUN sobre TCP (Cloudflare/Nextcloud/Twilio/Google,
+  override DB_UNIVERSAL_TCP_STUN_SERVERS, off desliga) saindo da
+  MESMA porta de pares; classifica o NAT (preservada/fixa/
+  simétrico/desconhecido, detecta sequencial) e anuncia a porta
+  mapeada real. Ordem de confiança: mapeado TCP > STUN UDP > chute
+  HTTPS. Tela Meu PC mostra "Diagnóstico do seu roteador: ..." em
+  português simples.
+- Furo simultâneo: connect da porta de pares, punch_back com
+  candidates + portas previstas (+1..+4, só IPv4 público), 4
+  rodadas em ~10 s segurando a conversa 4 s; sincronização tenta
+  previsão só quando não há relay (com reserva, previsão só atrasa).
+- IPv6: candidate global [v6]:porta (sem NAT), listener dual-stack,
+  link-local/ULA/documentação fora; override/off por ambiente.
+- Relay WSS/443 (reserva que atravessa qualquer NAT): cliente com
+  auth assinada (wss-register/connect/accept), teto 512 MiB/sessão,
+  frames 64 KiB, candidate wss:<host> só de lista conhecida
+  (anti-SSRF; DEFAULT_WSS_RELAYS vazia), ordem direto > super peer
+  > WSS. Servidor em relay-cloudflare/ (Worker + Durable Object,
+  Ed25519, tetos de bytes/tempo/sessões) com LEIA-ME do dono:
+  Cloudflare Free sem cartão, teto diário para até o dia seguinte,
+  nunca vira cobrança. Rafael ainda não criou conta/publicou —
+  único passo dele pra ativar; sem isso direto/furo/IPv6/super
+  peer continuam.
+- Versão visível: rodapé "DB Universal v0.5.17" e ao lado do logo
+  (app_version no status), além de Minha conta.
+- Testes: cargo test 136/136; novo scripts/test_nat_real.sh
+  NAT_REAL_OK (porta mapeada 54321 anunciada sem chute, tela
+  explica; sync+download só via relay WSS local com hash; IPv6
+  [::1] anunciado/usado); regressões PUNCH_OK, PORTMAP_RELAY_OK,
+  PRESENCE_OK, NAT_RELAY_OK; node --check worker.js e JS da UI.
+  Bugs achados no caminho: frame WS sem flush + fechar sem
+  handshake fazia o outro lado ver reset e descartar a resposta;
+  relay mudo travava sync (timeout 30 s; registro pinga a cada
+  60 s). Erros de sync agora vão pro log (sync_peer_failed).
+- Limites honestos: NAT real da operadora, Windows/Defender e IPv6
+  real só no PC do Rafael; NAT simétrico não sequencial sem relay
+  WSS publicado nem super peer alcançável continua sem caminho
+  (erro claro); relay nunca testado contra Cloudflare de verdade;
+  cfg(windows) não compilado aqui. NÃO publicada: publicar só com
+  aprovação, conferir zip Windows, Rafael atualiza e deixa aberto
+  pra prova via CI rodar de novo.
+
 ## 2026-12-18 — v0.5.14 (não publicada) — conectar com o mundo + 3 adendos
 - Abertura de caminho: UPnP IGD automático (SSDP, descrição só de IP
   privado da rede de casa, sem redirect, SOAP GetExternalIPAddress/

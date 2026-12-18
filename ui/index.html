@@ -45,6 +45,7 @@ h1,h2,h3,h4{font-weight:650;letter-spacing:-.01em}
 .topbar{grid-area:top;display:flex;align-items:center;gap:16px;padding:0 14px;
  background:var(--bg2);border-bottom:1px solid var(--line);z-index:30}
 .logo{display:flex;align-items:center;gap:9px;font-weight:700;font-size:15px;white-space:nowrap}
+.app-version{color:var(--faint);font-size:11px;font-weight:500;white-space:nowrap}
 .logo-mark{width:28px;height:28px;border-radius:7px;overflow:hidden;flex:none}
 .logo-mark svg{width:100%;height:100%;display:block}
 .top-search{flex:0 1 460px;display:flex;align-items:center;gap:8px;background:#0d1015;
@@ -492,7 +493,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0d1015;border:1px so
 <body>
 <div class="app">
  <header class="topbar">
-  <div class="logo"><span class="logo-mark" aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><rect width="512" height="512" rx="112" fill="#0a0f1c"/><path d="M256 82 398 164v184L256 430 114 348V164L256 82Z" fill="none" stroke="#5ee7d1" stroke-width="24"/><path d="m114 164 142 82 142-82M256 246v184" fill="none" stroke="#76a7ff" stroke-width="20" stroke-linejoin="round"/><circle cx="256" cy="246" r="26" fill="#ffc46b"/></svg></span> DB Universal</div>
+  <div class="logo"><span class="logo-mark" aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><rect width="512" height="512" rx="112" fill="#0a0f1c"/><path d="M256 82 398 164v184L256 430 114 348V164L256 82Z" fill="none" stroke="#5ee7d1" stroke-width="24"/><path d="m114 164 142 82 142-82M256 246v184" fill="none" stroke="#76a7ff" stroke-width="20" stroke-linejoin="round"/><circle cx="256" cy="246" r="26" fill="#ffc46b"/></svg></span> DB Universal <span class="app-version" id="appVersionTop" title="Versão do programa"></span></div>
   <label class="top-search">
    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
    <input id="search" type="search" placeholder="Buscar na loja…" aria-label="Buscar arquivo">
@@ -870,6 +871,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0d1015;border:1px so
   <span class="sb" id="sbDownloads">Nenhum download ativo</span>
   <span class="sb" id="sbRates"></span>
   <span class="spacer"></span>
+  <span class="sb app-version" id="appVersionFoot" title="Versão do programa">DB Universal</span>
   <button type="button" id="sbPause">Pausar tudo</button>
  </footer>
 </div>
@@ -1370,6 +1372,7 @@ function drawStatus(){
  $("#sbSync").textContent=s.paused?"Pausado por você":(reachLabels[s.reachability_state]||presenceLabels[s.presence_state]||({sincronizado:"Rede sincronizada",sincronizando:"Sincronizando…",aguardando:"Procurando a rede…",pausado:"Pausado por você"}[s.sync_state]||"Funcionando"));
  setTimeout(()=>{$("#sbRates").textContent="enviando "+$("#uploadValue").textContent+" · baixando "+$("#downloadValue").textContent},0);
  $("#sbPause").textContent=s.paused?"Continuar tudo":"Pausar tudo";
+ if(s.app_version){const v="v"+s.app_version;$("#appVersionTop").textContent=v;$("#appVersionFoot").textContent="DB Universal "+v;const pv=$("#programVersion");if(pv)pv.textContent=v;}
  updateStatusBar();
  $("#statusDot").className="dot on";
  $("#statusText").textContent=s.paused?"Pausado por você":"Funcionando";

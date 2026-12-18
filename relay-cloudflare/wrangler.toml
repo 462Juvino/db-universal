@@ -1,0 +1,12 @@
+name = "db-universal-relay"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+
+# Durable Object da sala de relay (SQLite: é o backend do plano Free).
+[[durable_objects.bindings]]
+name = "RELAY_ROOM"
+class_name = "RelayRoom"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["RelayRoom"]
