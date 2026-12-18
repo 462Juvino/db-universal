@@ -52,6 +52,62 @@ const P2P_MAX_MANIFEST_BYTES: usize = 192 * 1024 * 1024;
 // Sem teto de bytes da montagem: chunks vão direto pro disco (staging) e
 // o limite real é o espaço livre + o limite escolhido pelo usuário.
 const MAX_CONNECTIONS: usize = 32;
+
+thread_local! {
+    /// Durante a junção de um pacote de sincronização, gravar o
+    /// arquivo de estado a cada registro (1000 notas = 1000 gravações
+    /// do arquivo inteiro, com a trava segurada) travava a loja e
+    /// moía o disco. Adia e grava uma vez no fim da rodada; se cair
+    /// no meio, os registros voltam na próxima sincronização (tudo é
+    /// idempotente por id/assinatura).
+    static DEFER_PERSIST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn persist_deferred() -> bool {
+    DEFER_PERSIST.with(|flag| flag.get())
+}
+
+/// Filtra validando assinaturas em paralelo, preservando a ordem.
+/// Na abertura, conferir milhares de registros guardados um a um
+/// segurava a loja por segundos; assinatura é independente por item.
+fn retain_validated<T: Sync>(items: &mut Vec<T>, keep: impl Fn(&T) -> bool + Sync) {
+    if items.len() < 64 {
+        items.retain(|item| keep(item));
+        return;
+    }
+    let workers = std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(4)
+        .clamp(1, 8);
+    let mut flags = vec![false; items.len()];
+    let slice = items.len().div_ceil(workers);
+    std::thread::scope(|scope| {
+        for (chunk, slots) in items.chunks(slice).zip(flags.chunks_mut(slice)) {
+            let keep = &keep;
+            scope.spawn(move || {
+                for (item, slot) in chunk.iter().zip(slots.iter_mut()) {
+                    *slot = keep(item);
+                }
+            });
+        }
+    });
+    let mut at = 0;
+    items.retain(|_| {
+        let keep = flags[at];
+        at += 1;
+        keep
+    });
+}
+
+/// Vaga de conexão: devolve a vaga ao contador mesmo se a thread da
+/// conexão entrar em panic. Sem isso, N panics (ex.: fuzz na URL)
+/// vazavam o contador e o nó recusava todo mundo até reiniciar.
+struct ConnectionSlot(Arc<AtomicUsize>);
+impl Drop for ConnectionSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 const PROTOCOL_VERSION: &str = "db-fase0/1";
 const MAX_CHUNK_RETRIES: usize = 3;
 const PEER_CATALOG: &str = "peers.json";
@@ -675,7 +731,7 @@ const REPLICA_SOURCE_TTL_SECS: u64 = 30 * 86_400;
 // Sincronização entre computadores: pacote limitado e incremental (só
 // registros cujo resumo o outro lado ainda não tem).
 const SYNC_MAX_BUNDLE_BYTES: usize = 12 * 1024 * 1024;
-const SYNC_MAX_CATALOG: usize = 200;
+const SYNC_MAX_CATALOG: usize = 1000;
 const SYNC_MAX_PROPOSALS: usize = 200;
 const SYNC_MAX_RECEIPTS: usize = 1000;
 const SYNC_MAX_RATINGS: usize = 1000;
@@ -1196,7 +1252,12 @@ fn sign_item_meta(record: &mut ItemMeta, secret: &str) -> Result<()> {
 }
 
 fn verify_item_meta(record: &ItemMeta) -> Result<()> {
-    if record.version != "db-item-meta/1" || record.revision == 0 {
+    if record.version != "db-item-meta/1"
+        || record.revision == 0
+        || record.revision > 1_000_000
+        || record.updated_at < 1_767_225_600
+        || record.updated_at > now_secs() + 300
+    {
         bail!("metadados fora do formato");
     }
     decode_hash(&record.content_hash, "content_hash")?;
@@ -1472,7 +1533,7 @@ fn sign_credit_receipt(mut receipt: CreditReceipt, secret: &str) -> Result<Credi
 fn validate_credit_receipt(receipt: &CreditReceipt, now: u64) -> Result<()> {
     if receipt.version != "db-credit-receipt/1"
         || receipt.chunk_indexes.is_empty()
-        || receipt.chunk_indexes.len() > 4096
+        || receipt.chunk_indexes.len() > 1024
         || receipt.chunk_indexes.len() != receipt.chunk_hashes.len()
         || receipt.amount != receipt.chunk_indexes.len() as u64
         || receipt.server_public_key == receipt.receiver_public_key
@@ -1758,7 +1819,12 @@ fn sign_profile(record: &mut ProfileRecord, secret: &str) -> Result<()> {
 }
 
 fn verify_profile(record: &ProfileRecord) -> Result<()> {
-    if record.version != "db-profile/1" || record.revision == 0 {
+    if record.version != "db-profile/1"
+        || record.revision == 0
+        || record.revision > 1_000_000
+        || record.updated_at < 1_767_225_600
+        || record.updated_at > now_secs() + 300
+    {
         bail!("perfil fora do formato");
     }
     sanitize_chat_nick(&record.nick)?;
@@ -2570,6 +2636,7 @@ fn sign_file_request(mut record: FileRequest, secret: &str) -> Result<FileReques
 fn validate_file_request(record: &FileRequest, now: u64) -> Result<()> {
     if record.version != "db-file-request/1"
         || record.revision == 0
+        || record.revision > 1_000_000
         || !community_text_ok(&record.title, 3, 120)
         || !community_text_ok(&record.description, 0, 1000)
         || record.created_at > record.updated_at
@@ -2682,6 +2749,7 @@ fn sign_collection(mut record: Collection, secret: &str) -> Result<Collection> {
 fn validate_collection(record: &Collection, now: u64) -> Result<()> {
     if record.version != "db-collection/1"
         || record.revision == 0
+        || record.revision > 1_000_000
         || !community_text_ok(&record.title, 3, 120)
         || !community_text_ok(&record.description, 0, 1000)
         || record.items.len() > 200
@@ -2756,6 +2824,21 @@ fn validate_item_comment(record: &ItemComment, now: u64) -> Result<()> {
     )
 }
 
+/// Edição simultânea nos dois PCs gera a MESMA revisão com conteúdo
+/// diferente: sem desempate cada nó guardava a sua pra sempre.
+/// Desempate determinístico (revisão, hora, assinatura): todos os
+/// nós convergem pra mesma versão sem precisar de relógio perfeito.
+fn revision_wins(
+    new_revision: u64,
+    new_updated_at: u64,
+    new_signature: &str,
+    old_revision: u64,
+    old_updated_at: u64,
+    old_signature: &str,
+) -> bool {
+    (new_revision, new_updated_at, new_signature) > (old_revision, old_updated_at, old_signature)
+}
+
 /// Junta um pedido/coleção por revisão. Ok(true) = entrou ou substituiu,
 /// Ok(false) = revisão velha/igual ignorada (não é inválida),
 /// Err = mesmo id de outro autor ou created_at trocado.
@@ -2769,7 +2852,14 @@ fn merge_file_request(store: &mut CommunityStore, record: FileRequest) -> Result
             if existing.author != record.author || existing.created_at != record.created_at {
                 bail!("pedido com id de outro autor");
             }
-            if record.revision <= existing.revision {
+            if !revision_wins(
+                record.revision,
+                record.updated_at,
+                &record.signature,
+                existing.revision,
+                existing.updated_at,
+                &existing.signature,
+            ) {
                 return Ok(false);
             }
             *existing = record;
@@ -2792,7 +2882,14 @@ fn merge_collection(store: &mut CommunityStore, record: Collection) -> Result<bo
             if existing.author != record.author || existing.created_at != record.created_at {
                 bail!("coleção com id de outro autor");
             }
-            if record.revision <= existing.revision {
+            if !revision_wins(
+                record.revision,
+                record.updated_at,
+                &record.signature,
+                existing.revision,
+                existing.updated_at,
+                &existing.signature,
+            ) {
                 return Ok(false);
             }
             *existing = record;
@@ -3663,52 +3760,252 @@ fn download_update_package(
     Ok(bytes)
 }
 
+/// Resultado da troca do executável na atualização.
+#[derive(Debug, PartialEq, Eq)]
+enum ProgramSwap {
+    /// Versão nova já está no lugar (e reaberta, se pedido).
+    Done,
+    /// O Windows negou a troca mesmo com novas tentativas: a versão
+    /// nova ficou guardada ao lado como pendente e entra na próxima
+    /// abertura, antes de subir a loja. Quem chamou NÃO fecha o
+    /// programa — pede pra pessoa fechar e abrir.
+    Pending,
+}
+
+/// Esperas entre tentativas de renomear (ms, crescente): antivírus
+/// escaneando o exe novo libera o arquivo em segundos.
+const UPDATE_RENAME_DELAYS_MS: &[u64] = &[300, 700, 1_500, 3_000];
+
+/// Arquivo ao lado do exe usado na troca: "novo" (recém-baixado),
+/// "antigo" (reserva pra desfazer) e "pendente" (pronto pra próxima
+/// abertura quando a troca é negada).
+fn update_sidecar_path(dir: &Path, stem: &str) -> PathBuf {
+    dir.join(if cfg!(windows) {
+        format!(".db-universal-{stem}.exe")
+    } else {
+        format!(".db-universal-{stem}")
+    })
+}
+
+/// Acesso negado / arquivo em uso (Windows: erros 5 e 32). É o caso
+/// do antivírus escaneando o exe novo ou de uma cópia extra aberta —
+/// vale tentar de novo e, se persistir, deixar pendente.
+fn is_access_denied(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::PermissionDenied
+        || matches!(error.raw_os_error(), Some(5) | Some(32))
+}
+
+fn rename_with_retry_using(
+    from: &Path,
+    to: &Path,
+    delays_ms: &[u64],
+    rename: &mut dyn FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let mut attempt = 0;
+    loop {
+        match rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                if !is_access_denied(&error) || attempt >= delays_ms.len() {
+                    return Err(error);
+                }
+                thread::sleep(std::time::Duration::from_millis(delays_ms[attempt]));
+                attempt += 1;
+            }
+        }
+    }
+}
+
+/// Quais processos são cópia extra do próprio DB (mesmo exe), sem a
+/// instância atual que está atualizando.
+fn extra_copy_pids(candidates: &[(u32, PathBuf)], target_exe: &Path, own_pid: u32) -> Vec<u32> {
+    candidates
+        .iter()
+        .filter(|(pid, exe)| *pid != own_pid && exe == target_exe)
+        .map(|(pid, _)| *pid)
+        .collect()
+}
+
+/// Encerra cópia extra do próprio DB (ex.: a que o autostart deixou
+/// na bandeja) antes da troca — no Windows ela segura o exe e a
+/// renomeação é negada. Nunca mata esta instância. Melhor esforço:
+/// se não der, a troca tenta mesmo assim e pode virar pendente.
+fn kill_extra_copies(target_exe: &Path) {
+    #[cfg(windows)]
+    {
+        // Sem dependência nova: PowerShell já vem no Windows e sabe
+        // o caminho do exe de cada processo. Aspas simples do
+        // caminho são escapadas dobrando, como manda o PowerShell.
+        let exe = target_exe.display().to_string().replace('\'', "''");
+        let script = format!(
+            "$me={}; $exe='{}'; Get-CimInstance Win32_Process | Where-Object {{ $_.ProcessId -ne $me -and $_.ExecutablePath -eq $exe }} | ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}",
+            std::process::id(),
+            exe
+        );
+        let _ = hidden_command("powershell")
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
+            .output();
+        // Tempo pro Windows soltar o arquivo da cópia encerrada.
+        thread::sleep(std::time::Duration::from_millis(400));
+    }
+    #[cfg(unix)]
+    {
+        let canonical = fs::canonicalize(target_exe).unwrap_or_else(|_| target_exe.to_path_buf());
+        let mut candidates = Vec::new();
+        if let Ok(entries) = fs::read_dir("/proc") {
+            for entry in entries.flatten() {
+                let Some(pid) = entry
+                    .file_name()
+                    .to_str()
+                    .and_then(|name| name.parse::<u32>().ok())
+                else {
+                    continue;
+                };
+                if let Ok(exe) = fs::read_link(entry.path().join("exe")) {
+                    candidates.push((pid, exe));
+                }
+            }
+        }
+        let extras = extra_copy_pids(&candidates, &canonical, std::process::id());
+        if extras.is_empty() {
+            return;
+        }
+        for pid in &extras {
+            unsafe { libc::kill(*pid as i32, libc::SIGTERM) };
+        }
+        thread::sleep(std::time::Duration::from_millis(400));
+        for pid in &extras {
+            unsafe {
+                if libc::kill(*pid as i32, 0) == 0 {
+                    libc::kill(*pid as i32, libc::SIGKILL);
+                }
+            }
+        }
+        thread::sleep(std::time::Duration::from_millis(200));
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = target_exe;
+    }
+}
+
+/// Mensagem simples e acionável quando nem guardar a pendente dá
+/// (pasta protegida, ex.: Arquivos de Programas).
+fn protected_folder_message(dir: &Path) -> String {
+    format!(
+        "não consegui gravar na pasta do programa ({}), ela parece protegida. Mova o DB Universal para Documentos ou Downloads e tente atualizar de novo; sua versão atual continua aberta",
+        dir.display()
+    )
+}
+
+/// Guarda a versão nova como pendente ao lado do exe, pra entrar na
+/// próxima abertura. false = nem isso deu (pasta protegida).
+fn save_pending_update(
+    staged: &Path,
+    pending: &Path,
+    delays_ms: &[u64],
+    rename: &mut dyn FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> bool {
+    let _ = fs::remove_file(pending);
+    rename_with_retry_using(staged, pending, delays_ms, rename).is_ok()
+}
+
+/// Desfaz a troca: tira o que estiver no lugar e volta a reserva,
+/// tentando de novo se o antivírus segurar e copiando se renomear
+/// continuar negado. false = não deu pra restaurar (avisar a pessoa).
+fn rollback_program_swap(
+    old: &Path,
+    target_exe: &Path,
+    delays_ms: &[u64],
+    rename: &mut dyn FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> bool {
+    let _ = fs::remove_file(target_exe);
+    rename_with_retry_using(old, target_exe, delays_ms, rename).is_ok()
+        || fs::copy(old, target_exe).is_ok()
+}
+
 /// Troca o executável SEM ajudante .bat/.sh (bug real v0.5.3: caminho
 /// com espaço "DB Universal" quebrou as aspas do cmd /C, o ajudante
 /// nunca rodou e o programa ficou fechado). Windows e Linux permitem
 /// renomear o executável em uso: antigo vira reserva, novo entra no
-/// lugar e é aberto esperando a porta liberar. Qualquer falha desfaz
-/// a troca e devolve erro — quem chamou NÃO fecha o programa, então a
-/// versão que estava funcionando continua aberta.
-fn stage_program_swap(new_program: &[u8], target_exe: &Path, restart: bool) -> Result<()> {
+/// lugar e é aberto esperando a porta liberar. Acesso negado (bug
+/// real v0.5.10: antivírus/cópia extra segurando o exe) tenta de novo
+/// com espera crescente, encerra cópia extra antes e, se persistir,
+/// guarda a versão nova como pendente pra próxima abertura em vez de
+/// só falhar. Qualquer outra falha desfaz a troca e devolve erro —
+/// quem chamou NÃO fecha o programa, então a versão que estava
+/// funcionando continua aberta.
+fn stage_program_swap_with(
+    new_program: &[u8],
+    target_exe: &Path,
+    restart: bool,
+    delays_ms: &[u64],
+    rename: &mut dyn FnMut(&Path, &Path) -> std::io::Result<()>,
+    kill_extra: &dyn Fn(&Path),
+) -> Result<ProgramSwap> {
     let dir = target_exe
         .parent()
         .context("não achei a pasta do programa")?
         .to_path_buf();
-    let staged = dir.join(if cfg!(windows) {
-        ".db-universal-novo.exe"
-    } else {
-        ".db-universal-novo"
-    });
-    fs::write(&staged, new_program)
-        .with_context(|| format!("não consegui gravar a versão nova em {}", staged.display()))?;
+    let staged = update_sidecar_path(&dir, "novo");
+    if let Err(error) = fs::write(&staged, new_program) {
+        if is_access_denied(&error) {
+            bail!("{}", protected_folder_message(&dir));
+        }
+        bail!(
+            "não consegui gravar a versão nova em {}: {error}",
+            staged.display()
+        );
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(&staged, fs::Permissions::from_mode(0o755));
     }
-    let old = dir.join(if cfg!(windows) {
-        ".db-universal-antigo.exe"
-    } else {
-        ".db-universal-antigo"
-    });
+    let old = update_sidecar_path(&dir, "antigo");
+    let pending = update_sidecar_path(&dir, "pendente");
+    // Cópia extra (bandeja do autostart) segura o exe no Windows:
+    // encerra antes da troca, sem tocar nesta instância.
+    kill_extra(target_exe);
     let _ = fs::remove_file(&old);
-    // Renomeia o programa em uso pra reserva (permitido nos dois sistemas).
-    fs::rename(target_exe, &old).with_context(|| {
-        format!(
-            "não consegui preparar a troca em {}; sua versão atual continua aberta",
+    // Renomeia o programa em uso pra reserva (permitido nos dois
+    // sistemas), tentando de novo se o acesso for negado.
+    if let Err(error) = rename_with_retry_using(target_exe, &old, delays_ms, rename) {
+        if is_access_denied(&error) {
+            if save_pending_update(&staged, &pending, delays_ms, rename) {
+                return Ok(ProgramSwap::Pending);
+            }
+            bail!("{}", protected_folder_message(&dir));
+        }
+        bail!(
+            "não consegui preparar a troca em {}; sua versão atual continua aberta ({error})",
             dir.display()
-        )
-    })?;
-    let rollback = |reason: String| -> anyhow::Error {
-        let _ = fs::remove_file(target_exe);
-        let _ = fs::rename(&old, target_exe);
-        anyhow::anyhow!("{reason}; desfiz a troca e sua versão atual continua aberta")
-    };
-    if let Err(error) = fs::rename(&staged, target_exe) {
-        return Err(rollback(format!(
-            "não consegui colocar a versão nova no lugar: {error}"
-        )));
+        );
+    }
+    if let Err(error) = rename_with_retry_using(&staged, target_exe, delays_ms, rename) {
+        let denied = is_access_denied(&error);
+        if !rollback_program_swap(&old, target_exe, delays_ms, rename) {
+            bail!(
+                "não consegui colocar a versão nova no lugar ({error}) e também não consegui desfazer a troca. Feche o DB Universal e renomeie o arquivo {} para {} na mesma pasta, depois abra de novo",
+                old.display(),
+                target_exe
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "DB Universal.exe".to_string())
+            );
+        }
+        if denied {
+            if save_pending_update(&staged, &pending, delays_ms, rename) {
+                return Ok(ProgramSwap::Pending);
+            }
+            bail!(
+                "{}; desfiz a troca e sua versão atual continua aberta",
+                protected_folder_message(&dir)
+            );
+        }
+        bail!(
+            "não consegui colocar a versão nova no lugar: {error}; desfiz a troca e sua versão atual continua aberta"
+        );
     }
     if restart {
         // Abre a versão nova já; ela espera a porta da antiga liberar
@@ -3719,10 +4016,34 @@ fn stage_program_swap(new_program: &[u8], target_exe: &Path, restart: bool) -> R
             .current_dir(&dir)
             .spawn();
         if let Err(error) = spawned {
-            return Err(rollback(format!("a versão nova não abriu: {error}")));
+            let restored = rollback_program_swap(&old, target_exe, delays_ms, rename);
+            if restored {
+                bail!(
+                    "a versão nova não abriu: {error}; desfiz a troca e sua versão atual continua aberta"
+                );
+            }
+            bail!(
+                "a versão nova não abriu ({error}) e também não consegui desfazer a troca. Feche o DB Universal e renomeie o arquivo {} para {} na mesma pasta, depois abra de novo",
+                old.display(),
+                target_exe
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "DB Universal.exe".to_string())
+            );
         }
     }
-    Ok(())
+    Ok(ProgramSwap::Done)
+}
+
+fn stage_program_swap(new_program: &[u8], target_exe: &Path, restart: bool) -> Result<ProgramSwap> {
+    stage_program_swap_with(
+        new_program,
+        target_exe,
+        restart,
+        UPDATE_RENAME_DELAYS_MS,
+        &mut |from, to| fs::rename(from, to),
+        &kill_extra_copies,
+    )
 }
 
 /// Na abertura, limpa a reserva da atualização anterior (o exe antigo
@@ -3739,6 +4060,126 @@ fn cleanup_update_leftovers() {
                 let _ = fs::remove_file(dir.join(name));
             }
         }
+    }
+}
+
+/// Resultado de aplicar a atualização pendente na abertura.
+#[derive(Debug, PartialEq, Eq)]
+enum PendingUpdate {
+    /// Não tinha pendente: abertura normal.
+    None,
+    /// Pendente entrou no lugar e a versão nova já foi reaberta:
+    /// quem chamou encerra esta cópia sem subir a loja.
+    Applied,
+    /// Não deu pra aplicar agora (acesso negado de novo, pendente
+    /// inválida ou versão nova não abriu): abre a versão atual
+    /// normalmente; a pendente válida continua ao lado pra próxima
+    /// abertura tentar de novo.
+    KeptOld,
+}
+
+fn apply_pending_update_with(
+    target_exe: &Path,
+    delays_ms: &[u64],
+    rename: &mut dyn FnMut(&Path, &Path) -> std::io::Result<()>,
+    kill_extra: &dyn Fn(&Path),
+    spawn_new: &dyn Fn(&Path) -> std::io::Result<()>,
+) -> PendingUpdate {
+    let Some(dir) = target_exe.parent() else {
+        return PendingUpdate::None;
+    };
+    let pending = update_sidecar_path(dir, "pendente");
+    if !pending.exists() {
+        return PendingUpdate::None;
+    }
+    // Sanidade igual à do download (MZ no Windows, ELF no Linux,
+    // tamanho mínimo): pendente quebrada é apagada e a versão atual
+    // abre — nunca trava a abertura nem entra em laço.
+    let valid = (|| {
+        if fs::metadata(&pending).ok()?.len() < 100_000 {
+            return None;
+        }
+        let mut head = [0_u8; 4];
+        fs::File::open(&pending).ok()?.read_exact(&mut head).ok()?;
+        Some(if cfg!(windows) {
+            head.starts_with(b"MZ")
+        } else {
+            head == *b"\x7fELF"
+        })
+    })()
+    .unwrap_or(false);
+    if !valid {
+        let _ = fs::remove_file(&pending);
+        return PendingUpdate::KeptOld;
+    }
+    // Cópia extra segurando o exe (bandeja) sai antes da troca.
+    kill_extra(target_exe);
+    let old = update_sidecar_path(dir, "antigo");
+    let _ = fs::remove_file(&old);
+    if rename_with_retry_using(target_exe, &old, delays_ms, rename).is_err() {
+        return PendingUpdate::KeptOld;
+    }
+    if rename_with_retry_using(&pending, target_exe, delays_ms, rename).is_err() {
+        // Desfaz e mantém a pendente ao lado pra próxima abertura.
+        rollback_program_swap(&old, target_exe, delays_ms, rename);
+        return PendingUpdate::KeptOld;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(target_exe, fs::Permissions::from_mode(0o755));
+    }
+    if spawn_new(target_exe).is_err() {
+        // Versão nova não abriu: ela volta a ser pendente e a antiga
+        // volta pro lugar, sem perder nenhuma das duas.
+        let _ = rename_with_retry_using(target_exe, &pending, delays_ms, rename);
+        rollback_program_swap(&old, target_exe, delays_ms, rename);
+        return PendingUpdate::KeptOld;
+    }
+    PendingUpdate::Applied
+}
+
+/// Na abertura, ANTES de subir a loja: se a atualização anterior foi
+/// negada e ficou pendente ao lado, troca agora e reabre já na
+/// versão nova (true = quem chamou encerra esta cópia). A marca
+/// DB_UNIVERSAL_PENDING_TRIED impede laço de reabertura.
+fn apply_pending_update() -> bool {
+    if std::env::var_os("DB_UNIVERSAL_PENDING_TRIED").is_some() {
+        return false;
+    }
+    let Ok(target_exe) = std::env::var_os("DB_UNIVERSAL_EXE_PATH")
+        .map(PathBuf::from)
+        .map(Ok)
+        .unwrap_or_else(std::env::current_exe)
+    else {
+        return false;
+    };
+    match apply_pending_update_with(
+        &target_exe,
+        UPDATE_RENAME_DELAYS_MS,
+        &mut |from, to| fs::rename(from, to),
+        &kill_extra_copies,
+        &|exe| {
+            hidden_command(&exe.display().to_string())
+                .args(std::env::args_os().skip(1))
+                .env("DB_UNIVERSAL_PENDING_TRIED", "1")
+                .env("DB_UNIVERSAL_WAIT_PORT_FREE", "1")
+                .current_dir(exe.parent().unwrap_or_else(|| Path::new(".")))
+                .spawn()
+                .map(|_| ())
+        },
+    ) {
+        PendingUpdate::Applied => {
+            println!("Atualização aplicada. Reabrindo já na versão nova...");
+            true
+        }
+        PendingUpdate::KeptOld => {
+            println!(
+                "Tem uma atualização pronta, mas não consegui aplicar agora. O programa abre na versão atual; feche outras cópias do DB Universal e abra de novo pra terminar a atualização."
+            );
+            false
+        }
+        PendingUpdate::None => false,
     }
 }
 
@@ -3773,17 +4214,32 @@ fn perform_self_update() -> Result<serde_json::Value> {
         .unwrap_or_else(std::env::current_exe)
         .context("não achei o executável atual")?;
     let restart = std::env::var_os("DB_UNIVERSAL_UPDATE_NO_RESTART").is_none();
-    stage_program_swap(&program, &target_exe, restart)?;
-    // Fecha daqui a pouco para o ajudante trocar o arquivo e reabrir.
-    thread::spawn(|| {
-        thread::sleep(std::time::Duration::from_millis(900));
-        std::process::exit(0);
-    });
-    Ok(serde_json::json!({
-        "ok": true,
-        "latest": info["latest"],
-        "message": "Baixei a versão nova. O programa vai fechar e abrir sozinho já atualizado. Sua conta e seus arquivos ficam onde estão — na reabertura é só digitar sua senha.",
-    }))
+    match stage_program_swap(&program, &target_exe, restart)? {
+        ProgramSwap::Pending => {
+            // Troca negada mesmo com novas tentativas: a versão nova
+            // ficou pendente ao lado e entra na próxima abertura.
+            // NÃO fecha o programa — a pessoa fecha e abre.
+            Ok(serde_json::json!({
+                "ok": true,
+                "pending": true,
+                "latest": info["latest"],
+                "message": "Atualização pronta: feche e abra o DB Universal pra terminar. O Windows não deixou trocar o programa com ele aberto, então guardei a versão nova ao lado — ela entra sozinha na próxima abertura, antes da loja. Sua conta e seus arquivos ficam onde estão.",
+            }))
+        }
+        ProgramSwap::Done => {
+            // Fecha daqui a pouco: a versão nova já foi aberta e
+            // espera a porta desta liberar pra subir a loja.
+            thread::spawn(|| {
+                thread::sleep(std::time::Duration::from_millis(900));
+                std::process::exit(0);
+            });
+            Ok(serde_json::json!({
+                "ok": true,
+                "latest": info["latest"],
+                "message": "Baixei a versão nova. O programa vai fechar e abrir sozinho já atualizado. Sua conta e seus arquivos ficam onde estão — na reabertura é só digitar sua senha.",
+            }))
+        }
+    }
 }
 
 struct LocalControl {
@@ -3856,6 +4312,9 @@ struct LocalControl {
     p2p_public_address: Mutex<String>,
     relay_registered: Mutex<Vec<String>>,
     network_hint: Mutex<String>,
+    // Fundador cuja adoção o dono confirmou explicitamente (impressão
+    // digital conferida); consumido uma vez na sincronização.
+    confirmed_founder_adoption: Mutex<Option<String>>,
 }
 
 /// Meta de cópias na rede: item raro mira 3 computadores guardando;
@@ -3899,9 +4358,7 @@ impl LocalControl {
             package.to_path_buf()
         };
         let settings_path = parent.join(LOCAL_SETTINGS_FILE);
-        let saved_settings: Option<LocalSettings> = fs::read(&settings_path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+        let saved_settings: Option<LocalSettings> = read_state_json(&settings_path);
         let saved_limit = saved_settings
             .as_ref()
             .and_then(|settings| settings.disk_limit_bytes);
@@ -3958,6 +4415,17 @@ impl LocalControl {
                 if !directory.is_dir() {
                     continue;
                 }
+                // Temporário de réplica/capa de execução que caiu no
+                // meio: sem manifesto válido nunca vira item, só ocupa
+                // disco pra sempre. Na abertura ele está morto.
+                if entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with(".tmp-"))
+                {
+                    let _ = fs::remove_dir_all(&directory);
+                    continue;
+                }
                 let Ok(manifest) = fs::read(directory.join("manifest.json")).and_then(|bytes| {
                     serde_json::from_slice::<Manifest>(&bytes).map_err(std::io::Error::other)
                 }) else {
@@ -3990,22 +4458,19 @@ impl LocalControl {
             }
         }
         let stats_path = data_directory.join(LOCAL_STATS_FILE);
-        let mut stats: LocalStats = fs::read(&stats_path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+        let mut stats: LocalStats = read_state_json(&stats_path).unwrap_or_default();
         // Avaliação com assinatura inválida é descartada na leitura:
         // nota forjada não entra na média.
-        stats.ratings.retain(|record| verify_rating(record).is_ok());
-        stats
-            .receipts
-            .retain(|receipt| validate_credit_receipt(receipt, now_secs()).is_ok());
-        stats
-            .help_attestations
-            .retain(|item| validate_help_attestation(item, now_secs()).is_ok());
-        stats
-            .help_optouts
-            .retain(|item| validate_help_optout(item, now_secs()).is_ok());
+        retain_validated(&mut stats.ratings, |record| verify_rating(record).is_ok());
+        retain_validated(&mut stats.receipts, |receipt| {
+            validate_credit_receipt(receipt, now_secs()).is_ok()
+        });
+        retain_validated(&mut stats.help_attestations, |item| {
+            validate_help_attestation(item, now_secs()).is_ok()
+        });
+        retain_validated(&mut stats.help_optouts, |item| {
+            validate_help_optout(item, now_secs()).is_ok()
+        });
         // Recibos gerados pelo download por linha de comando (P2P) moram
         // num arquivo próprio e entram no gossip na próxima abertura.
         for receipts_path in [
@@ -4038,9 +4503,7 @@ impl LocalControl {
         // Metadados de itens conhecidos pela rede (sem pacote local) ficam
         // num arquivo próprio; revisão maior do mesmo publicador vence.
         let metas_path = data_directory.join(ITEM_METAS_FILE);
-        if let Ok(saved) = fs::read(&metas_path).and_then(|bytes| {
-            serde_json::from_slice::<Vec<ItemMeta>>(&bytes).map_err(std::io::Error::other)
-        }) {
+        if let Some(saved) = read_state_json::<Vec<ItemMeta>>(&metas_path) {
             for meta in saved {
                 if verify_item_meta(&meta).is_err() {
                     continue;
@@ -4058,42 +4521,39 @@ impl LocalControl {
         }
         // Catálogo conhecido (itens deste PC e de outros, via sincronização).
         let catalog_records_path = data_directory.join(CATALOG_RECORDS_FILE);
-        let mut catalog_records: Vec<KnownCatalogItem> = fs::read(&catalog_records_path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
-        catalog_records.retain(|item| validate_catalog_record(&item.record).is_ok());
+        let mut catalog_records: Vec<KnownCatalogItem> =
+            read_state_json(&catalog_records_path).unwrap_or_default();
+        retain_validated(&mut catalog_records, |item| {
+            validate_catalog_record(&item.record).is_ok()
+        });
         // Lista de banidos geral assinada (validada contra a governança
         // ao sincronizar/criar; aqui só formato+assinatura+prazo).
         let banlist_path = data_directory.join(BANLIST_FILE);
-        let banlist = fs::read(&banlist_path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<BanList>(&bytes).ok())
+        let banlist = read_state_json::<BanList>(&banlist_path)
             .filter(|list| validate_banlist(list, now_secs()).is_ok());
-        let admin = fs::read(&admin_path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<AdminState>(&bytes).ok())
+        // Governança corrompida/adulterada NÃO vira "virgem" em
+        // silêncio sem deixar rastro: read_state_json guarda o arquivo
+        // e tenta a reserva; só sem reserva é que o primeiro contato
+        // pode adotar a governança de um peer (residual conhecido).
+        let admin = read_state_json::<AdminState>(&admin_path)
             .filter(|state| validate_admin_state(state).is_ok());
         // Chat persistido localmente; mensagem/moderação forjada ou
         // adulterada é descartada na leitura, não derruba o programa.
         let chat_path = data_directory.join(CHAT_FILE);
-        let mut chat: ChatStore = fs::read(&chat_path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<ChatStore>(&bytes).ok())
-            .unwrap_or_default();
-        chat.messages
-            .retain(|message| validate_chat_message(message, now_secs()).is_ok());
-        chat.moderation
-            .retain(|record| validate_chat_moderation(record, now_secs()).is_ok());
+        let mut chat: ChatStore = read_state_json(&chat_path).unwrap_or_default();
+        retain_validated(&mut chat.messages, |message| {
+            validate_chat_message(message, now_secs()).is_ok()
+        });
+        retain_validated(&mut chat.moderation, |record| {
+            validate_chat_moderation(record, now_secs()).is_ok()
+        });
         trim_chat_store(&mut chat);
         // Perfis públicos assinados (nick + foto); registro adulterado
         // é ignorado na leitura.
         let profiles_path = data_directory.join(PROFILES_FILE);
         let mut profiles: std::collections::HashMap<String, ProfileRecord> =
             std::collections::HashMap::new();
-        if let Ok(saved) = fs::read(&profiles_path).and_then(|bytes| {
-            serde_json::from_slice::<Vec<ProfileRecord>>(&bytes).map_err(std::io::Error::other)
-        }) {
+        if let Some(saved) = read_state_json::<Vec<ProfileRecord>>(&profiles_path) {
             for record in saved {
                 if verify_profile(&record).is_ok() {
                     let replace = profiles
@@ -4110,10 +4570,7 @@ impl LocalControl {
         // assinados): registro adulterado é descartado na leitura,
         // duplicado/revisão velha no arquivo não volta atrás.
         let community_path = data_directory.join(COMMUNITY_FILE);
-        let saved_community: CommunityStore = fs::read(&community_path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+        let saved_community: CommunityStore = read_state_json(&community_path).unwrap_or_default();
         let mut community = CommunityStore::default();
         for record in saved_community.requests {
             if validate_file_request(&record, now_secs()).is_ok() {
@@ -4139,10 +4596,7 @@ impl LocalControl {
         // Seguir pessoas (só local): chave inválida/duplicada e seguir
         // a si mesmo são descartados na leitura.
         let follows_path = data_directory.join(FOLLOWS_FILE);
-        let mut follows: FollowStore = fs::read(&follows_path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+        let mut follows: FollowStore = read_state_json(&follows_path).unwrap_or_default();
         let mut seen_follow_keys = std::collections::HashSet::new();
         follows.follows.retain(|entry| {
             decode_hash(&entry.public_key, "public_key").is_ok()
@@ -4154,20 +4608,15 @@ impl LocalControl {
             .retain(|item| decode_hash(item, "content_hash").is_ok());
         trim_follow_store(&mut follows);
         let auto_replicas_path = data_directory.join(AUTO_REPLICAS_FILE);
-        let auto_replicas: std::collections::HashSet<String> = fs::read(&auto_replicas_path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+        let auto_replicas: std::collections::HashSet<String> =
+            read_state_json(&auto_replicas_path).unwrap_or_default();
         let replica_categories_path = data_directory.join("replica-categories.json");
         let replica_categories: Option<std::collections::HashSet<String>> =
-            fs::read(&replica_categories_path)
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<Vec<String>>(&bytes).ok())
-                .map(|list| {
-                    list.into_iter()
-                        .filter(|id| id.is_empty() || valid_category_id(id))
-                        .collect()
-                });
+            read_state_json::<Vec<String>>(&replica_categories_path).map(|list| {
+                list.into_iter()
+                    .filter(|id| id.is_empty() || valid_category_id(id))
+                    .collect()
+            });
         Arc::new(Self {
             paused: AtomicBool::new(false),
             disk_limit_bytes: AtomicU64::new(saved_limit.or(initial_disk_limit).unwrap_or(0)),
@@ -4228,6 +4677,7 @@ impl LocalControl {
             p2p_public_address: Mutex::new(String::new()),
             relay_registered: Mutex::new(Vec::new()),
             network_hint: Mutex::new(String::new()),
+            confirmed_founder_adoption: Mutex::new(None),
         })
     }
 
@@ -4476,6 +4926,9 @@ impl LocalControl {
     }
 
     fn persist_auto_replicas(&self) {
+        if persist_deferred() {
+            return;
+        }
         if let Ok(auto) = self.auto_replicas.lock() {
             let mut list: Vec<String> = auto.iter().cloned().collect();
             list.sort();
@@ -5155,7 +5608,8 @@ impl LocalControl {
     }
 
     fn status(&self) -> LocalStatus {
-        let disk_used_bytes = directory_size(&self.data_directory);
+        let disk_used_bytes = directory_size_cached(&self.data_directory);
+        let (original_items, original_saved_bytes, original_unavailable) = self.original_stats();
         let disk_limit_bytes = self.disk_limit();
         LocalStatus {
             paused: self.paused.load(Ordering::Relaxed),
@@ -5225,9 +5679,9 @@ impl LocalControl {
                 .lock()
                 .map(|value| value.clone())
                 .unwrap_or_default(),
-            original_items: self.original_stats().0,
-            original_saved_bytes: self.original_stats().1,
-            original_unavailable: self.original_stats().2,
+            original_items,
+            original_saved_bytes,
+            original_unavailable,
             autostart: self.autostart_enabled(),
         }
     }
@@ -5254,6 +5708,10 @@ impl LocalControl {
     }
 
     fn catalog_items(&self) -> Vec<CatalogItem> {
+        // Uma passada só nos dados, com mapas por hash/publicador. Antes
+        // cada item varria catálogo, recibos, notas e perfis de novo
+        // (e reverificava assinaturas já conferidas na entrada): com
+        // 1.000 itens a loja levava segundos a cada atualização de 4s.
         let stats = self
             .stats
             .lock()
@@ -5265,48 +5723,125 @@ impl LocalControl {
             .lock()
             .map(|metas| metas.clone())
             .unwrap_or_default();
-        let mut items: Vec<CatalogItem> = self
+        let records: Vec<KnownCatalogItem> = self
+            .catalog_records
+            .lock()
+            .map(|records| records.clone())
+            .unwrap_or_default();
+        // Notas agregadas por item: (soma, quantidade, minha nota).
+        let mut ratings: std::collections::HashMap<String, (f64, usize, Option<u8>)> =
+            std::collections::HashMap::new();
+        for record in &stats.ratings {
+            let entry = ratings
+                .entry(record.content_hash.clone())
+                .or_insert((0.0, 0, None));
+            entry.0 += f64::from(record.stars);
+            entry.1 += 1;
+            if record.rater == self.public_key {
+                entry.2 = Some(record.stars);
+            }
+        }
+        // Demanda: recebedores distintos dos recibos, por item.
+        let mut receivers: std::collections::HashMap<String, std::collections::HashSet<String>> =
+            std::collections::HashMap::new();
+        for receipt in &stats.receipts {
+            receivers
+                .entry(receipt.content_hash.clone())
+                .or_default()
+                .insert(receipt.receiver_node_id.clone());
+        }
+        // Publicador original (registro visto primeiro aqui) e cópias
+        // recentes na rede, numa passada pelos registros. Os registros
+        // em memória já foram validados na entrada (disco/sincronização),
+        // então aqui não se reverifica assinatura.
+        let now = now_secs();
+        let mut originals: std::collections::HashMap<String, (u64, Vec<String>)> =
+            std::collections::HashMap::new();
+        let mut copies: std::collections::HashMap<String, std::collections::HashSet<String>> =
+            std::collections::HashMap::new();
+        for known in &records {
+            let record = &known.record;
+            let seen_at = if known.first_seen_ms > 0 {
+                known.first_seen_ms
+            } else {
+                record.updated_at.saturating_mul(1000)
+            };
+            match originals.get_mut(&record.content_hash) {
+                None => {
+                    originals.insert(
+                        record.content_hash.clone(),
+                        (seen_at, vec![record.publisher.clone()]),
+                    );
+                }
+                Some((earliest, publishers)) => {
+                    if seen_at < *earliest {
+                        *earliest = seen_at;
+                        *publishers = vec![record.publisher.clone()];
+                    } else if seen_at == *earliest && !publishers.contains(&record.publisher) {
+                        publishers.push(record.publisher.clone());
+                    }
+                }
+            }
+            if known.last_seen.saturating_add(REPLICA_SOURCE_TTL_SECS) >= now {
+                copies
+                    .entry(record.content_hash.clone())
+                    .or_default()
+                    .insert(record.node_id.clone());
+            }
+        }
+        let packages: Vec<SharedPackage> = self
             .packages
             .lock()
-            .map(|packages| {
-                packages
-                    .iter()
-                    // Pacote de capa é conteúdo endereçado, não item da loja.
-                    .filter(|package| package.manifest.kind != "cover")
-                    .filter(|package| !hidden.contains(&package.manifest.content_hash))
-                    .map(|package| {
-                        let mut package = package.clone();
-                        refresh_package_availability(&mut package);
-                        catalog_item(
-                            &package,
-                            &stats,
-                            &self.public_key,
-                            metas.get(&package.manifest.content_hash),
-                        )
-                    })
-                    .collect()
-            })
+            .map(|packages| packages.clone())
             .unwrap_or_default();
+        for package in &packages {
+            copies
+                .entry(package.manifest.content_hash.clone())
+                .or_default()
+                .insert(self.node_id.clone());
+        }
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut items: Vec<CatalogItem> = Vec::new();
+        for package in packages
+            .iter()
+            // Pacote de capa é conteúdo endereçado, não item da loja.
+            .filter(|package| package.manifest.kind != "cover")
+            .filter(|package| !hidden.contains(&package.manifest.content_hash))
+        {
+            seen.insert(package.manifest.content_hash.clone());
+            let mut package = package.clone();
+            refresh_package_availability(&mut package);
+            items.push(catalog_item(
+                &package,
+                stats
+                    .downloads
+                    .get(&package.manifest.content_hash)
+                    .copied()
+                    .unwrap_or_default(),
+                ratings.get(&package.manifest.content_hash),
+                &self.public_key,
+                metas.get(&package.manifest.content_hash),
+            ));
+        }
         // Itens conhecidos pela sincronização com outros computadores:
         // aparecem na loja mesmo sem os pedaços aqui (baixar busca na
         // origem). Despublicado não aparece, venha de onde vier.
-        if let Ok(records) = self.catalog_records.lock() {
-            for known in records.iter() {
-                let record = &known.record;
-                if hidden.contains(&record.content_hash)
-                    || items
-                        .iter()
-                        .any(|item| item.content_hash == record.content_hash)
-                {
-                    continue;
-                }
-                items.push(remote_catalog_item(
-                    record,
-                    &stats,
-                    &self.public_key,
-                    metas.get(&record.content_hash),
-                ));
+        for known in &records {
+            let record = &known.record;
+            if hidden.contains(&record.content_hash) || !seen.insert(record.content_hash.clone()) {
+                continue;
             }
+            items.push(remote_catalog_item(
+                record,
+                stats
+                    .downloads
+                    .get(&record.content_hash)
+                    .copied()
+                    .unwrap_or_default(),
+                ratings.get(&record.content_hash),
+                &self.public_key,
+                metas.get(&record.content_hash),
+            ));
         }
         // Botão de editar capa/descrição só pro publicador original;
         // quem guarda cópia não vê botão nenhum.
@@ -5320,8 +5855,23 @@ impl LocalControl {
                     .map(|state| admin_eligible(&state.governance, &self.public_key))
             })
             .unwrap_or(false);
+        let category_labels: std::collections::HashMap<String, String> = self
+            .all_categories()
+            .into_iter()
+            .map(|(id, label, _)| (id, label))
+            .collect();
+        let auto = self.auto_replica_hashes();
+        let mut pro_cache: std::collections::HashMap<String, ProStatus> =
+            std::collections::HashMap::new();
+        let mut profile_cache: std::collections::HashMap<String, Option<ProfileRecord>> =
+            std::collections::HashMap::new();
+        let metrics_all = self.profile_metrics_all();
         for item in &mut items {
-            let originals = self.original_publishers(&item.content_hash);
+            let empty: &[String] = &[];
+            let originals = originals
+                .get(&item.content_hash)
+                .map(|(_, publishers)| publishers.as_slice())
+                .unwrap_or(empty);
             item.can_delete = i_am_admin
                 || originals.contains(&self.public_key)
                 || (originals.is_empty()
@@ -5336,26 +5886,38 @@ impl LocalControl {
                     item.publisher_public_key = originals[0].clone();
                 }
             }
-        }
-        for item in &mut items {
             if !item.category.is_empty() {
-                item.category_label = self.category_label_dyn(&item.category).unwrap_or_default();
+                item.category_label = category_labels
+                    .get(&item.category)
+                    .cloned()
+                    .unwrap_or_default();
             }
-        }
-        let auto = self.auto_replica_hashes();
-        let mut pro_cache: std::collections::HashMap<String, ProStatus> =
-            std::collections::HashMap::new();
-        let metrics_all = self.profile_metrics_all();
-        for item in &mut items {
-            item.copies_on_network = self.copies_on_network(&item.content_hash);
-            item.replica_target = replica_target(self.demand_for(&item.content_hash, &stats));
+            item.copies_on_network = copies
+                .get(&item.content_hash)
+                .map(|nodes| nodes.len())
+                .unwrap_or(0);
+            let demand = stats
+                .downloads
+                .get(&item.content_hash)
+                .map(|counts| counts.local.saturating_add(counts.served))
+                .unwrap_or(0)
+                .saturating_add(
+                    receivers
+                        .get(&item.content_hash)
+                        .map(|set| set.len() as u64)
+                        .unwrap_or(0),
+                );
+            item.replica_target = replica_target(demand);
             item.auto_replica = auto.contains(&item.content_hash);
             let pro = pro_cache
                 .entry(item.publisher_public_key.clone())
                 .or_insert_with(|| self.pro_status_for(&item.publisher_public_key));
             item.publisher_pro_level = pro.level;
             item.publisher_pro_label = pro.label.clone();
-            if let Some(profile) = self.profile_record(&item.publisher_public_key) {
+            let profile = profile_cache
+                .entry(item.publisher_public_key.clone())
+                .or_insert_with(|| self.profile_record(&item.publisher_public_key));
+            if let Some(profile) = profile {
                 item.publisher_nick = profile.nick.clone();
                 if profile.avatar_hash.is_some() {
                     item.publisher_avatar_url = Some(format!(
@@ -5397,6 +5959,9 @@ impl LocalControl {
     }
 
     fn persist_catalog_records(&self) {
+        if persist_deferred() {
+            return;
+        }
         if let Ok(records) = self.catalog_records.lock() {
             if let Some(parent) = self.catalog_records_path.parent() {
                 let _ = fs::create_dir_all(parent);
@@ -5406,6 +5971,9 @@ impl LocalControl {
     }
 
     fn persist_metas(&self) {
+        if persist_deferred() {
+            return;
+        }
         if let Ok(metas) = self.metas.lock() {
             let mut list: Vec<ItemMeta> = metas.values().cloned().collect();
             list.sort_by(|a, b| a.content_hash.cmp(&b.content_hash));
@@ -5429,6 +5997,9 @@ impl LocalControl {
     }
 
     fn persist_stats(&self, stats: &LocalStats) {
+        if persist_deferred() {
+            return;
+        }
         if let Some(parent) = self.stats_path.parent() {
             let _ = fs::create_dir_all(parent);
         }
@@ -5701,7 +6272,9 @@ impl LocalControl {
             .help_optouts
             .iter()
             .filter(|notice| {
-                notice.public_key == public_key && validate_help_optout(notice, now).is_ok()
+                notice.public_key == public_key
+                    && notice.created_at <= now.saturating_add(300)
+                    && notice.created_at >= now.saturating_sub(90 * 86_400)
             })
             .max_by_key(|notice| notice.created_at);
         let opted_out_at = latest_notice
@@ -5731,7 +6304,9 @@ impl LocalControl {
         };
         let mut beneficiaries = std::collections::HashSet::new();
         for attestation in stats.help_attestations.iter().filter(|item| {
-            item.helper_public_key == public_key && validate_help_attestation(item, now).is_ok()
+            item.helper_public_key == public_key
+                && item.created_at <= now.saturating_add(300)
+                && item.created_at >= now.saturating_sub(90 * 86_400)
         }) {
             note_time(&mut status, attestation.created_at);
             if counts(attestation.created_at) {
@@ -5742,7 +6317,9 @@ impl LocalControl {
         status.presentation_beneficiaries = beneficiaries.len() as u64;
         let mut receivers = std::collections::HashSet::new();
         for receipt in stats.receipts.iter().filter(|item| {
-            item.server_public_key == public_key && validate_credit_receipt(item, now).is_ok()
+            item.server_public_key == public_key
+                && item.created_at <= now.saturating_add(300)
+                && item.created_at >= now.saturating_sub(90 * 86_400)
         }) {
             note_time(&mut status, receipt.created_at);
             if counts(receipt.created_at) {
@@ -5758,7 +6335,7 @@ impl LocalControl {
             for item in records.iter().filter(|item| {
                 item.record.publisher == public_key
                     && !hidden.contains(&item.record.content_hash)
-                    && validate_catalog_record(&item.record).is_ok()
+                    && item.record.updated_at <= now.saturating_add(300)
             }) {
                 // Recência pelo último sinal, mas prova depois de uma
                 // saída só vale com registro assinado depois dela —
@@ -5998,6 +6575,9 @@ impl LocalControl {
     }
 
     fn persist_profiles(&self) {
+        if persist_deferred() {
+            return;
+        }
         if let Ok(profiles) = self.profiles.lock() {
             let list: Vec<ProfileRecord> = profiles.values().cloned().collect();
             if let Some(parent) = self.profiles_path.parent() {
@@ -6012,7 +6592,6 @@ impl LocalControl {
             .lock()
             .ok()
             .and_then(|profiles| profiles.get(public_key).cloned())
-            .filter(|record| verify_profile(record).is_ok())
     }
 
     /// Garante meu perfil assinado (nick atual + foto) pra sincronizar.
@@ -6037,7 +6616,10 @@ impl LocalControl {
             avatar_hash: existing.as_ref().and_then(|r| r.avatar_hash.clone()),
             avatar_media_type: existing.as_ref().and_then(|r| r.avatar_media_type.clone()),
             avatar_size: existing.as_ref().and_then(|r| r.avatar_size),
-            revision: existing.as_ref().map(|r| r.revision + 1).unwrap_or(1),
+            revision: existing
+                .as_ref()
+                .map(|r| r.revision.saturating_add(1))
+                .unwrap_or(1),
             updated_at: now_secs(),
             signature: String::new(),
         };
@@ -6086,7 +6668,10 @@ impl LocalControl {
             avatar_hash,
             avatar_media_type,
             avatar_size,
-            revision: existing.as_ref().map(|r| r.revision + 1).unwrap_or(1),
+            revision: existing
+                .as_ref()
+                .map(|r| r.revision.saturating_add(1))
+                .unwrap_or(1),
             updated_at: now_secs(),
             signature: String::new(),
         };
@@ -6106,9 +6691,24 @@ impl LocalControl {
             bail!("perfil de computador banido foi ignorado");
         }
         if let Some(existing) = self.profile_record(&record.public_key) {
-            if record.revision <= existing.revision {
+            if !revision_wins(
+                record.revision,
+                record.updated_at,
+                &record.signature,
+                existing.revision,
+                existing.updated_at,
+                &existing.signature,
+            ) {
                 return Ok(false);
             }
+        } else if self
+            .profiles
+            .lock()
+            .map(|profiles| profiles.len() >= 5000)
+            .unwrap_or(false)
+        {
+            // Inundação de perfis Sybil não cresce sem fim no disco.
+            bail!("perfis conhecidos demais neste computador");
         }
         if let Some(avatar_hash) = &record.avatar_hash {
             // Foto já guardada aqui (mesmo hash) não precisa vir de novo.
@@ -6182,10 +6782,7 @@ impl LocalControl {
             .map(|stats| stats.clone())
             .unwrap_or_default();
         for receipt in &stats.receipts {
-            // Assinatura conferida; idade não apaga histórico de ajuda.
-            if validate_credit_receipt(receipt, receipt.created_at).is_err() {
-                continue;
-            }
+            // Assinatura conferida na entrada; idade não apaga histórico.
             let server = all.entry(receipt.server_public_key.clone()).or_default();
             server.add("chunks_served", receipt.amount);
             server.note_time(receipt.created_at);
@@ -6236,9 +6833,6 @@ impl LocalControl {
             );
         }
         for attestation in &stats.help_attestations {
-            if validate_help_attestation(attestation, attestation.created_at).is_err() {
-                continue;
-            }
             let helper = all
                 .entry(attestation.helper_public_key.clone())
                 .or_default();
@@ -6278,10 +6872,10 @@ impl LocalControl {
         let hidden = self.tombstoned_hashes();
         let mut original: std::collections::HashMap<String, (String, u64, u64)> =
             std::collections::HashMap::new(); // hash -> (publisher, updated_at, size)
-        for item in records.iter().filter(|item| {
-            !hidden.contains(&item.record.content_hash)
-                && validate_catalog_record(&item.record).is_ok()
-        }) {
+        for item in records
+            .iter()
+            .filter(|item| !hidden.contains(&item.record.content_hash))
+        {
             let entry = original
                 .entry(item.record.content_hash.clone())
                 .or_insert_with(|| {
@@ -6300,17 +6894,17 @@ impl LocalControl {
             }
         }
         for (content_hash, meta) in &metas {
-            if hidden.contains(content_hash) || verify_item_meta(meta).is_err() {
+            if hidden.contains(content_hash) {
                 continue;
             }
             if let Some(entry) = original.get_mut(content_hash) {
                 entry.0 = meta.publisher.clone();
             }
         }
-        for item in records.iter().filter(|item| {
-            !hidden.contains(&item.record.content_hash)
-                && validate_catalog_record(&item.record).is_ok()
-        }) {
+        for item in records
+            .iter()
+            .filter(|item| !hidden.contains(&item.record.content_hash))
+        {
             let metrics = all.entry(item.record.publisher.clone()).or_default();
             metrics.note_time(item.record.updated_at);
             note_set(
@@ -6341,10 +6935,10 @@ impl LocalControl {
         // Bytes guardados/publicados sem contar o mesmo item duas vezes.
         let mut copy_bytes: std::collections::HashMap<String, u64> =
             std::collections::HashMap::new();
-        for item in records.iter().filter(|item| {
-            !hidden.contains(&item.record.content_hash)
-                && validate_catalog_record(&item.record).is_ok()
-        }) {
+        for item in records
+            .iter()
+            .filter(|item| !hidden.contains(&item.record.content_hash))
+        {
             let key = format!("{}|{}", item.record.publisher, item.record.content_hash);
             copy_bytes.entry(key).or_insert(item.record.size);
         }
@@ -6374,9 +6968,6 @@ impl LocalControl {
             }
         }
         for rating in &stats.ratings {
-            if verify_rating(rating).is_err() {
-                continue;
-            }
             let metrics = all.entry(rating.rater.clone()).or_default();
             metrics.add("ratings_given", 1);
             metrics.note_time(rating.updated_at);
@@ -6389,10 +6980,8 @@ impl LocalControl {
             }
         }
         if let Ok(chat) = self.chat.lock() {
-            for message in chat
-                .messages
-                .iter()
-                .filter(|m| m.room == "geral" && validate_chat_message(m, m.created_at).is_ok())
+            for message in chat.messages.iter().filter(|m| m.room == "geral")
+            // assinatura conferida na entrada
             {
                 let metrics = all.entry(message.public_key.clone()).or_default();
                 if message.kind == "notice" {
@@ -6408,11 +6997,7 @@ impl LocalControl {
                     &(message.created_at / 86_400).to_string(),
                 );
             }
-            for record in chat
-                .moderation
-                .iter()
-                .filter(|r| validate_chat_moderation(r, r.created_at).is_ok())
-            {
+            for record in chat.moderation.iter() {
                 let metrics = all.entry(record.signer.clone()).or_default();
                 metrics.add("moderation", 1);
                 metrics.note_time(record.created_at);
@@ -6558,10 +7143,10 @@ impl LocalControl {
         let hidden = self.tombstoned_hashes();
         let mut earliest: std::collections::HashMap<String, (String, u64)> =
             std::collections::HashMap::new();
-        for item in records.iter().filter(|item| {
-            !hidden.contains(&item.record.content_hash)
-                && validate_catalog_record(&item.record).is_ok()
-        }) {
+        for item in records
+            .iter()
+            .filter(|item| !hidden.contains(&item.record.content_hash))
+        {
             let entry = earliest
                 .entry(item.record.content_hash.clone())
                 .or_insert_with(|| (item.record.publisher.clone(), item.record.updated_at));
@@ -6573,9 +7158,7 @@ impl LocalControl {
         let mut helping = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for item in records.iter().filter(|item| {
-            item.record.publisher == public_key
-                && !hidden.contains(&item.record.content_hash)
-                && validate_catalog_record(&item.record).is_ok()
+            item.record.publisher == public_key && !hidden.contains(&item.record.content_hash)
         }) {
             if !seen.insert(item.record.content_hash.clone()) {
                 continue;
@@ -6610,7 +7193,7 @@ impl LocalControl {
             .as_ref()
             .map(|r| r.nick.clone())
             .filter(|nick| !nick.is_empty())
-            .unwrap_or_else(|| format!("{}…", &public_key[..10.min(public_key.len())]));
+            .unwrap_or_else(|| format!("{}…", public_key.chars().take(10).collect::<String>()));
         serde_json::json!({
             "ok": true,
             "public_key": public_key,
@@ -7168,11 +7751,12 @@ impl LocalControl {
     /// tem registro mais novo. Empate no mesmo segundo: os empatados.
     /// Vazio = ainda não conhecemos registro nenhum (item só local).
     fn original_publishers(&self, content_hash: &str) -> Vec<String> {
-        let records = self
-            .catalog_records
-            .lock()
-            .map(|records| records.clone())
-            .unwrap_or_default();
+        // Sem clonar o catálogo inteiro: com o catálogo inundado
+        // (20 mil registros) a loja chamava isto por item e clonava
+        // tudo a cada chamada — a vitrine travava.
+        let Ok(records) = self.catalog_records.lock() else {
+            return Vec::new();
+        };
         let mut earliest: Option<u64> = None;
         let mut publishers: Vec<String> = Vec::new();
         for item in records.iter().filter(|item| {
@@ -7285,7 +7869,10 @@ impl LocalControl {
             cover_hash,
             cover_media_type,
             cover_size,
-            revision: existing.as_ref().map(|m| m.revision + 1).unwrap_or(1),
+            revision: existing
+                .as_ref()
+                .map(|m| m.revision.saturating_add(1))
+                .unwrap_or(1),
             updated_at: now_secs(),
             signature: String::new(),
         };
@@ -7331,7 +7918,16 @@ impl LocalControl {
             if existing.publisher != record.publisher && existing_is_original {
                 bail!("já existe capa/descrição de outro publicador para este item");
             }
-            if existing.publisher == record.publisher && record.revision <= existing.revision {
+            if existing.publisher == record.publisher
+                && !revision_wins(
+                    record.revision,
+                    record.updated_at,
+                    &record.signature,
+                    existing.revision,
+                    existing.updated_at,
+                    &existing.signature,
+                )
+            {
                 bail!("esta versão da capa/descrição é antiga e foi ignorada");
             }
         }
@@ -7397,7 +7993,8 @@ fn load_item_meta(directory: &Path, content_hash: &str) -> Option<ItemMeta> {
 
 fn catalog_item(
     package: &SharedPackage,
-    stats: &LocalStats,
+    downloads: DownloadCounts,
+    rating: Option<&(f64, usize, Option<u8>)>,
     my_public_key: &str,
     meta: Option<&ItemMeta>,
 ) -> CatalogItem {
@@ -7407,27 +8004,6 @@ fn catalog_item(
     } else {
         (proof.available_chunks as f64 / package.manifest.chunks as f64) * 100.0
     };
-    let ratings: Vec<&RatingRecord> = stats
-        .ratings
-        .iter()
-        .filter(|record| record.content_hash == package.manifest.content_hash)
-        .collect();
-    let rating_average = if ratings.is_empty() {
-        None
-    } else {
-        Some(
-            ratings
-                .iter()
-                .map(|record| f64::from(record.stars))
-                .sum::<f64>()
-                / ratings.len() as f64,
-        )
-    };
-    let downloads = stats
-        .downloads
-        .get(&package.manifest.content_hash)
-        .copied()
-        .unwrap_or_default();
     CatalogItem {
         title: package.manifest.name.clone(),
         kind: if package.manifest.kind.is_empty() {
@@ -7441,12 +8017,9 @@ fn catalog_item(
         chunks: package.manifest.chunks,
         available_chunks: proof.available_chunks,
         availability_percent,
-        rating_average,
-        rating_count: ratings.len(),
-        my_rating: ratings
-            .iter()
-            .find(|record| record.rater == my_public_key)
-            .map(|record| record.stars),
+        rating_average: rating.map(|(sum, count, _)| sum / *count as f64),
+        rating_count: rating.map(|(_, count, _)| *count).unwrap_or(0),
+        my_rating: rating.and_then(|(_, _, mine)| *mine),
         downloads: downloads.local.saturating_add(downloads.served),
         downloads_local: downloads.local,
         downloads_served: downloads.served,
@@ -7506,20 +8079,11 @@ fn catalog_item(
 /// download busca os pedaços no computador de origem.
 fn remote_catalog_item(
     record: &CatalogRecord,
-    stats: &LocalStats,
+    downloads: DownloadCounts,
+    rating: Option<&(f64, usize, Option<u8>)>,
     my_public_key: &str,
     meta: Option<&ItemMeta>,
 ) -> CatalogItem {
-    let ratings: Vec<&RatingRecord> = stats
-        .ratings
-        .iter()
-        .filter(|item| item.content_hash == record.content_hash)
-        .collect();
-    let downloads = stats
-        .downloads
-        .get(&record.content_hash)
-        .copied()
-        .unwrap_or_default();
     CatalogItem {
         title: record.title.clone(),
         kind: if record.kind.is_empty() {
@@ -7533,22 +8097,9 @@ fn remote_catalog_item(
         chunks: record.chunks,
         available_chunks: 0,
         availability_percent: 0.0,
-        rating_average: if ratings.is_empty() {
-            None
-        } else {
-            Some(
-                ratings
-                    .iter()
-                    .map(|item| f64::from(item.stars))
-                    .sum::<f64>()
-                    / ratings.len() as f64,
-            )
-        },
-        rating_count: ratings.len(),
-        my_rating: ratings
-            .iter()
-            .find(|item| item.rater == my_public_key)
-            .map(|item| item.stars),
+        rating_average: rating.map(|(sum, count, _)| sum / *count as f64),
+        rating_count: rating.map(|(_, count, _)| *count).unwrap_or(0),
+        my_rating: rating.and_then(|(_, _, mine)| *mine),
         downloads: downloads.local.saturating_add(downloads.served),
         downloads_local: downloads.local,
         downloads_served: downloads.served,
@@ -7648,6 +8199,29 @@ fn disk_free_bytes(path: &Path) -> Option<u64> {
 #[cfg(not(any(unix, windows)))]
 fn disk_free_bytes(_path: &Path) -> Option<u64> {
     None
+}
+
+fn directory_size_cached(path: &Path) -> u64 {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<
+        std::sync::Mutex<std::collections::HashMap<PathBuf, (std::time::Instant, u64)>>,
+    > = OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some((at, size)) = guard.get(path) {
+            if at.elapsed() < std::time::Duration::from_secs(5) {
+                return *size;
+            }
+        }
+    }
+    let size = directory_size(path);
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() > 64 {
+            guard.clear();
+        }
+        guard.insert(path.to_path_buf(), (std::time::Instant::now(), size));
+    }
+    size
 }
 
 fn directory_size(path: &Path) -> u64 {
@@ -7750,13 +8324,27 @@ fn sanitize_upload_name(name: &str) -> String {
 }
 
 fn percent_decode(value: &str) -> String {
+    // Só bytes: fatiar a String em index+1..index+3 entrava em panic
+    // quando o "%" vinha seguido de caractere multibyte ("%1é") — e
+    // panic numa conexão vazava o contador de conexões (ver guarda
+    // ConnectionSlot): 32 pedidos derrubavam o nó até reiniciar.
     let bytes = value.as_bytes();
+    let hex_value = |byte: u8| -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    };
     let mut output = Vec::with_capacity(bytes.len());
     let mut index = 0;
     while index < bytes.len() {
         if bytes[index] == b'%' && index + 2 < bytes.len() {
-            if let Ok(byte) = u8::from_str_radix(&value[index + 1..index + 3], 16) {
-                output.push(byte);
+            if let (Some(high), Some(low)) =
+                (hex_value(bytes[index + 1]), hex_value(bytes[index + 2]))
+            {
+                output.push(high * 16 + low);
                 index += 3;
                 continue;
             }
@@ -8614,13 +9202,7 @@ fn run_rendezvous_server_counted(
         let state = Arc::clone(&state);
         let active_connections = Arc::clone(&active_connections);
         thread::spawn(move || {
-            struct Guard(Arc<AtomicUsize>);
-            impl Drop for Guard {
-                fn drop(&mut self) {
-                    self.0.fetch_sub(1, Ordering::Relaxed);
-                }
-            }
-            let _guard = Guard(active_connections);
+            let _guard = ConnectionSlot(active_connections);
             let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
             let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(10)));
             let source = match stream.peer_addr() {
@@ -10001,7 +10583,15 @@ fn parse_firebase_board(
     };
     let banned = load_banlist_node_ids();
     let mut peers = Vec::new();
-    for (path_node_id, value) in board.into_iter().take(1000) {
+    // Quadro inundado de anúncio forjado não pode esconder o legítimo:
+    // antes só os primeiros 1000 (ordem arbitrária do mapa) eram
+    // olhados. Agora varre o quadro todo (o corpo já tem teto de
+    // 8 MiB), com filtros baratos antes da assinatura, e limita só o
+    // resultado útil.
+    for (path_node_id, value) in board.into_iter().take(20_000) {
+        if peers.len() >= 1024 {
+            break;
+        }
         // Anúncio inválido no caminho de outro NÃO quarentena o dono
         // do caminho: quem forjou sobrescrevendo não é ele.
         let Ok(announcement) = serde_json::from_value::<RendezvousAnnouncement>(value) else {
@@ -10015,13 +10605,18 @@ fn parse_firebase_board(
         {
             continue;
         }
-        if validate_rendezvous_announcement(&announcement, now).is_err() {
+        // Filtro barato primeiro: quem não tem o conteúdo nem paga o
+        // custo de conferir assinatura/prova de trabalho.
+        if announcement.expires_at <= now || announcement.issued_at > now.saturating_add(60) {
             continue;
         }
         if let Some(content) = content_hash {
             if !announcement.contents.iter().any(|item| item == content) {
                 continue;
             }
+        }
+        if validate_rendezvous_announcement(&announcement, now).is_err() {
+            continue;
         }
         for candidate in &announcement.candidates {
             let address = relay_candidate_address(candidate, &announcement.node_id)
@@ -10134,6 +10729,7 @@ fn validate_banlist(list: &BanList, now: u64) -> Result<()> {
     if list.version != "db-banlist/1"
         || list.expires_at <= now
         || list.issued_at > now + 300
+        || list.expires_at > list.issued_at.saturating_add(3651 * 86_400)
         || list.banned.len() > 10_000
     {
         bail!("lista de banidos inválida ou expirada");
@@ -10569,15 +11165,34 @@ fn apply_reward_event(ledger: &mut LocalLedger, event: &RewardEvent) -> Result<b
 }
 
 fn load_identity(path: &Path) -> Result<NodeIdentity> {
-    if let Ok(bytes) = fs::read(path) {
-        let mut identity: NodeIdentity = serde_json::from_slice(&bytes)?;
-        let secret: [u8; 32] = decode_hash(&identity.secret, "secret")?;
-        let signing_key = SigningKey::from_bytes(&secret);
-        let public_key = signing_key.verifying_key().to_bytes();
-        identity.public_key = hex::encode(public_key);
-        identity.node_id = hex_hash(hash(&public_key));
-        write_identity(&identity, path)?;
-        return Ok(identity);
+    // Só cria identidade nova se o arquivo NÃO existe. Erro de leitura
+    // (permissão, disco) ou arquivo truncado não pode virar identidade
+    // nova sobrescrevendo a antiga: a conta sumiria sem aviso.
+    match fs::read(path) {
+        Ok(bytes) => {
+            let mut identity: NodeIdentity = serde_json::from_slice(&bytes).with_context(|| {
+                format!(
+                    "identidade em {} está danificada; nada foi sobrescrito",
+                    path.display()
+                )
+            })?;
+            let secret: [u8; 32] = decode_hash(&identity.secret, "secret")?;
+            let signing_key = SigningKey::from_bytes(&secret);
+            let public_key = signing_key.verifying_key().to_bytes();
+            let public_hex = hex::encode(public_key);
+            let node_id = hex_hash(hash(&public_key));
+            if identity.public_key != public_hex || identity.node_id != node_id {
+                identity.public_key = public_hex;
+                identity.node_id = node_id;
+                write_identity(&identity, path)?;
+            }
+            return Ok(identity);
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("não consegui ler a identidade em {}", path.display()))
+        }
     }
     let mut secret = [0u8; 32];
     rand::rngs::OsRng.fill_bytes(&mut secret);
@@ -10593,14 +11208,8 @@ fn load_identity(path: &Path) -> Result<NodeIdentity> {
 }
 
 fn write_identity(identity: &NodeIdentity, path: &Path) -> Result<()> {
-    let temporary = path.with_extension("json.tmp");
-    write_json(identity, &temporary)?;
-    #[cfg(unix)]
-    fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))?;
-    fs::rename(temporary, path)?;
-    #[cfg(unix)]
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-    Ok(())
+    let json = serde_json::to_string_pretty(identity)? + "\n";
+    write_bytes_atomic_mode(json.as_bytes(), path, true)
 }
 
 fn derive_vault_key(password: &str, salt: &[u8]) -> Result<[u8; 32]> {
@@ -10752,8 +11361,28 @@ fn read_identity_vault(path: &Path) -> Result<NodeIdentity> {
 
 /// Abre o cofre com a senha informada (janela gráfica ou console).
 fn unlock_identity_vault(path: &Path, password: &str) -> Result<NodeIdentity> {
-    let vault: IdentityVault = serde_json::from_slice(&fs::read(path)?)?;
+    let vault: IdentityVault =
+        serde_json::from_slice(&fs::read(path)?).context("arquivo da conta danificado")?;
     decrypt_identity_vault(&vault, password)
+}
+
+/// O arquivo da conta está íntegro o bastante pra tentar a senha?
+/// Cofre truncado/corrompido NÃO é "senha incorreta": a tela precisa
+/// dizer isso, senão a pessoa tenta a senha pra sempre e pode apagar
+/// a conta achando que esqueceu a senha.
+fn identity_vault_file_damaged(path: &Path) -> bool {
+    let Ok(bytes) = fs::read(path) else {
+        return true;
+    };
+    match serde_json::from_slice::<IdentityVault>(&bytes) {
+        Ok(vault) => {
+            vault.version != IDENTITY_VAULT_VERSION
+                || hex::decode(&vault.salt).map(|v| v.len()) != Ok(IDENTITY_VAULT_SALT_BYTES)
+                || hex::decode(&vault.nonce).map(|v| v.len()) != Ok(IDENTITY_VAULT_NONCE_BYTES)
+                || hex::decode(&vault.ciphertext).is_err()
+        }
+        Err(_) => true,
+    }
 }
 
 /// Regras da senha nova, em linguagem simples (tela gráfica e console).
@@ -10806,6 +11435,8 @@ fn create_identity_vault(output: &Path, password: &str) -> Result<NodeIdentity> 
         })?;
     file.write_all(&bytes)?;
     file.sync_all()?;
+    drop(file);
+    sync_parent_dir(output);
     Ok(identity)
 }
 
@@ -11845,6 +12476,7 @@ fn tombstone_id(record: &Tombstone) -> String {
 
 fn verify_tombstone(record: &Tombstone) -> Result<()> {
     if record.version != "db-tombstone/1"
+        || record.created_at > now_secs() + 300
         || record.policy_id.trim().is_empty()
         || record.reason.trim().is_empty()
         || record.reason.len() > 512
@@ -12011,6 +12643,9 @@ fn sign_with(secret: &str, payload: &[u8]) -> Result<String> {
 }
 
 fn verify_signed(public_key: &str, payload: &[u8], signature: &str) -> Result<()> {
+    if signature.len() != 128 {
+        bail!("assinatura inválida");
+    }
     let key = decode_hash(public_key, "public_key")?;
     let signature = Signature::from_slice(&hex::decode(signature)?)
         .map_err(|_| anyhow::anyhow!("assinatura inválida"))?;
@@ -12024,10 +12659,13 @@ fn verify_signed(public_key: &str, payload: &[u8], signature: &str) -> Result<()
 /// o conselho); no modo conselho, os ADMs do conselho.
 fn admin_eligible(governance: &NetworkGovernance, public_key: &str) -> bool {
     if governance.mode == "council" {
-        governance
-            .council
-            .iter()
-            .any(|member| member.public_key == public_key)
+        // O fundador continua ADM mesmo se uma governança adotada não
+        // o tiver colocado no conselho.
+        governance.master_public_key == public_key
+            || governance
+                .council
+                .iter()
+                .any(|member| member.public_key == public_key)
     } else {
         governance.master_public_key == public_key
     }
@@ -12266,6 +12904,9 @@ fn validate_admin_state(state: &AdminState) -> Result<()> {
 
 impl LocalControl {
     fn persist_admin(&self, state: &AdminState) {
+        if persist_deferred() {
+            return;
+        }
         if let Some(parent) = self.admin_path.parent() {
             let _ = fs::create_dir_all(parent);
         }
@@ -13289,6 +13930,7 @@ fn validate_chat_moderation(record: &ChatModeration, now: u64) -> Result<()> {
         )
         || !matches!(record.room.as_str(), "geral" | "adms")
         || record.reason.chars().count() > 300
+        || record.approvals.len() > 64
     {
         bail!("moderação fora do formato");
     }
@@ -13534,6 +14176,9 @@ impl LocalControl {
     }
 
     fn persist_chat(&self, store: &ChatStore) {
+        if persist_deferred() {
+            return;
+        }
         if let Some(parent) = self.chat_path.parent() {
             let _ = fs::create_dir_all(parent);
         }
@@ -13710,8 +14355,10 @@ impl LocalControl {
         message: ChatMessage,
         now: u64,
     ) -> bool {
-        if validate_chat_message(&message, now).is_err()
-            || store.messages.iter().any(|item| item.id == message.id)
+        // Duplicada sai antes de validar: gossip repete o acervo inteiro
+        // a cada rodada e reverificar assinatura/PoW de tudo custava caro.
+        if store.messages.iter().any(|item| item.id == message.id)
+            || validate_chat_message(&message, now).is_err()
         {
             return false;
         }
@@ -13756,7 +14403,11 @@ impl LocalControl {
             return false;
         }
         store.messages.push(message);
-        trim_chat_store(store);
+        // Ordenar/podar a cada mensagem do pacote é O(n² log n); poda
+        // com folga aqui e uma vez no fim do merge.
+        if store.messages.len() > CHAT_MAX_PER_ROOM * 2 + CHAT_MAX_NOTICES + 64 {
+            trim_chat_store(store);
+        }
         true
     }
 
@@ -13794,7 +14445,9 @@ impl LocalControl {
             return changed;
         }
         store.moderation.push(record);
-        trim_chat_store(store);
+        if store.moderation.len() > CHAT_MAX_MODERATION + 64 {
+            trim_chat_store(store);
+        }
         true
     }
 
@@ -13828,6 +14481,7 @@ impl LocalControl {
             }
         }
         if messages_in > 0 || moderation_in > 0 {
+            trim_chat_store(&mut store);
             self.persist_chat(&store);
         }
         Ok((messages_in, moderation_in))
@@ -13926,6 +14580,7 @@ impl LocalControl {
         if !self.chat_ingest_message(&mut store, &governance, message.clone(), now) {
             bail!("mensagem recusada pelas regras do chat");
         }
+        trim_chat_store(&mut store);
         self.persist_chat(&store);
         Ok(message)
     }
@@ -14013,6 +14668,7 @@ impl LocalControl {
         if !self.chat_ingest_moderation(&mut store, &governance, record.clone(), now) {
             bail!("moderação recusada pelas regras do chat");
         }
+        trim_chat_store(&mut store);
         self.persist_chat(&store);
         Ok(record)
     }
@@ -14184,6 +14840,11 @@ impl LocalControl {
             .map_err(|_| anyhow::anyhow!("chat bloqueado"))?;
         let i_am_adm = self.chat_is_adm(&governance, &self.public_key);
         let removed = self.chat_removed_ids(&store, &governance);
+        // Perfil e selo Pro por autor uma vez só, não por mensagem:
+        // com 500 mensagens o chat levava segundos a cada atualização.
+        let author_cache: std::cell::RefCell<
+            std::collections::HashMap<String, (Option<ProfileRecord>, ProStatus)>,
+        > = std::cell::RefCell::new(std::collections::HashMap::new());
         let render = |message: &ChatMessage| -> Option<serde_json::Value> {
             if store.muted_local.contains(&message.public_key)
                 && message.public_key != self.public_key
@@ -14211,6 +14872,16 @@ impl LocalControl {
             } else {
                 message.body.clone()
             };
+            let (profile, pro) = author_cache
+                .borrow_mut()
+                .entry(message.public_key.clone())
+                .or_insert_with(|| {
+                    (
+                        self.profile_record(&message.public_key),
+                        self.pro_status_for(&message.public_key),
+                    )
+                })
+                .clone();
             Some(serde_json::json!({
                 "id": message.id,
                 "room": message.room,
@@ -14218,17 +14889,17 @@ impl LocalControl {
                 // Quem manda é a identidade que assinou: se conhecemos o
                 // perfil assinado do autor, o nick exibido é o dele, não o
                 // texto que veio dentro da mensagem.
-                "nick": self.profile_record(&message.public_key).map(|r| r.nick).filter(|n| !n.is_empty()).unwrap_or_else(|| message.nick.clone()),
+                "nick": profile.as_ref().map(|r| r.nick.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| message.nick.clone()),
                 "public_key": message.public_key,
                 "node_short": message.node_id.chars().take(6).collect::<String>(),
                 "text": text,
                 "removed": is_removed,
                 "mine": message.public_key == self.public_key,
                 "author_is_adm": self.chat_is_adm(&governance, &message.public_key),
-                "author_pro_level": self.pro_status_for(&message.public_key).level,
-                "author_pro_label": self.pro_status_for(&message.public_key).label,
+                "author_pro_level": pro.level,
+                "author_pro_label": pro.label,
                 "author_level": metrics_all.get(&message.public_key).map(|m| m.get("level")).unwrap_or(1).max(1),
-                "author_avatar_url": self.profile_record(&message.public_key).filter(|r| r.avatar_hash.is_some()).map(|_| format!("/local/v1/avatar?public_key={}", message.public_key)),
+                "author_avatar_url": profile.as_ref().filter(|r| r.avatar_hash.is_some()).map(|_| format!("/local/v1/avatar?public_key={}", message.public_key)),
                 "created_at": message.created_at,
             }))
         };
@@ -14236,7 +14907,7 @@ impl LocalControl {
             .messages
             .iter()
             .filter(|m| m.room == "geral" && m.kind == "message")
-            .filter_map(render)
+            .filter_map(|message| render(message))
             .collect();
         // Usuário comum não recebe conteúdo da sala de ADMs, ponto.
         let adms: Vec<serde_json::Value> = if i_am_adm {
@@ -14244,7 +14915,7 @@ impl LocalControl {
                 .messages
                 .iter()
                 .filter(|m| m.room == "adms")
-                .filter_map(render)
+                .filter_map(|message| render(message))
                 .collect()
         } else {
             Vec::new()
@@ -14258,7 +14929,7 @@ impl LocalControl {
                     && !removed.contains(&m.id)
                     && self.chat_is_adm(&governance, &m.public_key)
             })
-            .and_then(render);
+            .and_then(|message| render(message));
         let my_block =
             self.chat_user_blocked_at(&store, &governance, &self.public_key, &self.node_id, now);
         // Histórico de moderação: transparência pros ADMs.
@@ -14363,6 +15034,9 @@ struct SyncProfile {
 
 impl LocalControl {
     fn persist_community(&self) {
+        if persist_deferred() {
+            return;
+        }
         if let Ok(store) = self.community.lock() {
             if let Some(parent) = self.community_path.parent() {
                 let _ = fs::create_dir_all(parent);
@@ -14372,6 +15046,9 @@ impl LocalControl {
     }
 
     fn persist_follows(&self) {
+        if persist_deferred() {
+            return;
+        }
         if let Ok(store) = self.follows.lock() {
             if let Some(parent) = self.follows_path.parent() {
                 let _ = fs::create_dir_all(parent);
@@ -14385,7 +15062,7 @@ impl LocalControl {
         self.profile_record(public_key)
             .map(|record| record.nick)
             .filter(|nick| !nick.is_empty())
-            .unwrap_or_else(|| format!("{}…", &public_key[..10.min(public_key.len())]))
+            .unwrap_or_else(|| format!("{}…", public_key.chars().take(10).collect::<String>()))
     }
 
     fn item_title_known(&self, content_hash: &str) -> String {
@@ -14627,7 +15304,7 @@ impl LocalControl {
             bail!("este pedido já foi encerrado");
         }
         let mut record = existing.clone();
-        record.revision = existing.revision + 1;
+        record.revision = existing.revision.saturating_add(1);
         record.updated_at = now_secs().max(existing.updated_at);
         match action {
             "cancel" => {
@@ -14806,7 +15483,7 @@ impl LocalControl {
                     items: clean_items,
                     category_filter: category_filter.map(str::to_string),
                     updated_at: now.max(existing.updated_at),
-                    revision: existing.revision + 1,
+                    revision: existing.revision.saturating_add(1),
                     ..existing
                 }
             }
@@ -14849,7 +15526,7 @@ impl LocalControl {
         let record = sign_collection(
             Collection {
                 updated_at: now_secs().max(existing.updated_at),
-                revision: existing.revision + 1,
+                revision: existing.revision.saturating_add(1),
                 deleted: true,
                 ..existing
             },
@@ -15372,6 +16049,11 @@ struct SyncBundle {
     collections: Vec<Collection>,
     #[serde(default)]
     comments: Vec<ItemComment>,
+    // Cursores da próxima página ("c:<digest>", "r:<digest>", ...):
+    // presente quando ainda há registros além do teto desta página.
+    // Nó antigo ignora o campo; cliente antigo recebe uma página só.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    next: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq, Eq)]
@@ -15394,6 +16076,10 @@ struct SyncReport {
     collections: usize,
     comments: usize,
     invalid: usize,
+    // Outro fundador querendo ser adotado por nó que já tem atividade:
+    // nada muda até o dono confirmar esta impressão digital.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pending_founder_adoption: String,
 }
 
 impl SyncReport {
@@ -15416,6 +16102,9 @@ impl SyncReport {
         self.collections += other.collections;
         self.comments += other.comments;
         self.invalid += other.invalid;
+        if self.pending_founder_adoption.is_empty() {
+            self.pending_founder_adoption = other.pending_founder_adoption.clone();
+        }
     }
 }
 
@@ -15474,6 +16163,17 @@ fn validate_admin_proposal_signatures(proposal: &AdminProposal) -> Result<()> {
         || proposal.title.len() > 160
         || proposal.details.len() > 1000
         || proposal.expires_at <= proposal.created_at
+        || proposal.expires_at > proposal.created_at.saturating_add(31 * 86_400)
+        || proposal.created_at > now_secs() + 300
+        || proposal.votes.len() > 256
+        || proposal
+            .new_rules
+            .as_deref()
+            .is_some_and(|rules| rules.len() > 4000)
+        || proposal
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.len() > 512)
         || proposal.proposal_id != hex_hash(hash(&admin_proposal_payload(proposal)?))
     {
         bail!("proposta fora do formato");
@@ -15548,7 +16248,9 @@ impl LocalControl {
                             source_public_key: self.public_key.clone(),
                             source_node_id: self.node_id.clone(),
                             last_seen: now_secs(),
-                            first_seen_ms: now_millis(),
+                            // Posse conta da data do manifesto, não de agora:
+                            // réplica vista antes não rouba a edição do dono.
+                            first_seen_ms: updated_at.saturating_mul(1000),
                         });
                         changed = true;
                     }
@@ -15561,7 +16263,59 @@ impl LocalControl {
     }
 
     /// Resumos do que este nó já tem, pro peer mandar só o que mudou.
+    /// Uma página de registros de um tipo. Com cursor (`after`), ordena
+    /// por digest e entrega os próximos depois do cursor — é assim que
+    /// catálogo grande sincroniza inteiro: antes o "já tenho" só cabia
+    /// nos últimos 200 e o pacote mandava os primeiros 200 que faltavam,
+    /// travando a loja em ~400 itens pra sempre. Sem cursor (cliente
+    /// antigo), mantém o comportamento incremental pelo "já tenho".
+    fn sync_page<T: Clone>(
+        items: &[T],
+        have: &std::collections::HashSet<String>,
+        kind: &str,
+        after: Option<&std::collections::HashMap<String, String>>,
+        cap: usize,
+        digest: impl Fn(&T) -> String,
+    ) -> (Vec<T>, Option<String>) {
+        match after {
+            None => (
+                items
+                    .iter()
+                    .filter(|item| !have.contains(&sync_have_key(kind, &digest(item))))
+                    .take(cap)
+                    .cloned()
+                    .collect(),
+                None,
+            ),
+            Some(after) => {
+                let cursor = after.get(kind).map(String::as_str).unwrap_or("");
+                let mut keyed: Vec<(String, &T)> =
+                    items.iter().map(|item| (digest(item), item)).collect();
+                keyed.sort_by(|a, b| a.0.cmp(&b.0));
+                let mut page: Vec<(String, &T)> = Vec::new();
+                let mut next = None;
+                for (key, item) in keyed.into_iter().filter(|(key, _)| key.as_str() > cursor) {
+                    if page.len() >= cap {
+                        // Cursor com o digest inteiro: truncado, o último
+                        // item da página voltava na página seguinte.
+                        next = page.last().map(|(last, _)| format!("{kind}:{last}"));
+                        break;
+                    }
+                    page.push((key, item));
+                }
+                (
+                    page.into_iter().map(|(_, item)| item.clone()).collect(),
+                    next,
+                )
+            }
+        }
+    }
+
     fn sync_have_digests(&self) -> Vec<String> {
+        // Prioridade: governança/banidos/chat primeiro; catálogo por
+        // último (ele pagina por cursor, o "já tenho" dele só ajuda nó
+        // antigo). A lista é cortada num orçamento de bytes: o pedido
+        // HTTP tem teto de cabeçalho e lista estourada = sync recusado.
         let mut have = Vec::new();
         if let Ok(admin) = self.admin.lock() {
             if let Some(state) = admin.as_ref() {
@@ -15572,7 +16326,7 @@ impl LocalControl {
                 for decision in state.history.iter().rev().take(50) {
                     have.push(sync_have_key("h", &sync_digest(decision)));
                 }
-                for tombstone in &state.tombstones {
+                for tombstone in state.tombstones.iter().rev().take(200) {
                     have.push(sync_have_key("t", &tombstone.tombstone_id));
                 }
                 for category in &state.categories {
@@ -15580,25 +16334,22 @@ impl LocalControl {
                 }
             }
         }
-        if let Ok(records) = self.catalog_records.lock() {
-            for item in records.iter().rev().take(SYNC_MAX_CATALOG) {
-                have.push(sync_have_key("c", &sync_digest(&item.record)));
-            }
-        }
-        if let Ok(metas) = self.metas.lock() {
-            for meta in metas.values().take(100) {
-                have.push(sync_have_key("m", &sync_digest(meta)));
-            }
-        }
         if let Ok(list) = self.banlist.lock() {
             if let Some(list) = list.as_ref() {
                 have.push(sync_have_key("b", &sync_digest(list)));
             }
         }
-        have.push(sync_have_key(
-            "chat",
-            &sync_digest(&self.chat_public_bundle()),
-        ));
+        have.push(sync_have_key("chat", &self.chat_bundle_digest()));
+        if let Ok(metas) = self.metas.lock() {
+            for meta in metas.values().take(100) {
+                have.push(sync_have_key("m", &sync_digest(meta)));
+            }
+        }
+        if let Ok(profiles) = self.profiles.lock() {
+            for record in profiles.values().take(SYNC_MAX_PROFILES) {
+                have.push(sync_have_key("prof", &sync_digest(record)));
+            }
+        }
         if let Ok(stats) = self.stats.lock() {
             for receipt in stats.receipts.iter().rev().take(200) {
                 have.push(sync_have_key("r", &receipt.id));
@@ -15611,11 +16362,6 @@ impl LocalControl {
             }
             for item in stats.help_optouts.iter().rev().take(100) {
                 have.push(sync_have_key("optout", &sync_digest(item)));
-            }
-        }
-        if let Ok(profiles) = self.profiles.lock() {
-            for record in profiles.values().take(SYNC_MAX_PROFILES) {
-                have.push(sync_have_key("prof", &sync_digest(record)));
             }
         }
         if let Ok(store) = self.community.lock() {
@@ -15632,64 +16378,102 @@ impl LocalControl {
                 have.push(sync_have_key("com", &sync_digest(record)));
             }
         }
+        if let Ok(records) = self.catalog_records.lock() {
+            for item in records.iter().rev().take(SYNC_MAX_CATALOG) {
+                have.push(sync_have_key("c", &sync_digest(&item.record)));
+            }
+        }
+        let mut budget = 8000_usize;
+        have.retain(|key| {
+            budget = budget.saturating_sub(key.len() + 1);
+            budget > 0
+        });
         have
+    }
+
+    /// Resumo barato do chat público: hash dos ids, sem serializar
+    /// todas as mensagens a cada rodada de sincronização.
+    fn chat_bundle_digest(&self) -> String {
+        let bundle = self.chat_public_bundle();
+        let mut hasher = Sha256::new();
+        for message in &bundle.messages {
+            hasher.update(message.id.as_bytes());
+            hasher.update(b"\n");
+        }
+        for record in &bundle.moderation {
+            hasher.update(record.id.as_bytes());
+            hasher.update(b"\n");
+        }
+        hex_hash(hasher.finalize().into())
     }
 
     /// Pacote incremental: só registros que o outro lado não listou como
     /// já tendo. Tetos de quantidade e de bytes de capa protegem os dois.
-    fn sync_bundle(&self, have: &std::collections::HashSet<String>, secret: &str) -> SyncBundle {
+    fn sync_bundle(
+        &self,
+        have: &std::collections::HashSet<String>,
+        after: Option<&std::collections::HashMap<String, String>>,
+        secret: &str,
+    ) -> SyncBundle {
+        let mut next: Vec<String> = Vec::new();
         self.ensure_local_catalog_records(secret);
         let _ = self.ensure_admin(secret);
         let missing = |kind: &str, digest: &str| !have.contains(&sync_have_key(kind, digest));
         let mut admin = SyncAdmin::default();
-        if let Ok(guard) = self.admin.lock() {
-            if let Some(state) = guard.as_ref() {
-                if missing("g", &sync_digest(&state.governance)) {
-                    admin.governance = Some(state.governance.clone());
-                    admin.rules = Some(state.rules.clone());
+        if after.is_none_or(|after| after.is_empty()) {
+            if let Ok(guard) = self.admin.lock() {
+                if let Some(state) = guard.as_ref() {
+                    if missing("g", &sync_digest(&state.governance)) {
+                        admin.governance = Some(state.governance.clone());
+                        admin.rules = Some(state.rules.clone());
+                    }
+                    admin.proposals = state
+                        .proposals
+                        .iter()
+                        .filter(|proposal| missing("p", &proposal_sync_digest(proposal)))
+                        .take(SYNC_MAX_PROPOSALS)
+                        .cloned()
+                        .collect();
+                    admin.history = state
+                        .history
+                        .iter()
+                        .filter(|decision| missing("h", &sync_digest(decision)))
+                        .take(SYNC_MAX_PROPOSALS)
+                        .cloned()
+                        .collect();
+                    admin.tombstones = state
+                        .tombstones
+                        .iter()
+                        .filter(|tombstone| missing("t", &tombstone.tombstone_id))
+                        .take(SYNC_MAX_PROPOSALS)
+                        .cloned()
+                        .collect();
+                    admin.categories = state
+                        .categories
+                        .iter()
+                        .filter(|category| missing("cat", &sync_digest(category)))
+                        .take(SYNC_MAX_PROPOSALS)
+                        .cloned()
+                        .collect();
                 }
-                admin.proposals = state
-                    .proposals
-                    .iter()
-                    .filter(|proposal| missing("p", &proposal_sync_digest(proposal)))
-                    .take(SYNC_MAX_PROPOSALS)
-                    .cloned()
-                    .collect();
-                admin.history = state
-                    .history
-                    .iter()
-                    .filter(|decision| missing("h", &sync_digest(decision)))
-                    .take(SYNC_MAX_PROPOSALS)
-                    .cloned()
-                    .collect();
-                admin.tombstones = state
-                    .tombstones
-                    .iter()
-                    .filter(|tombstone| missing("t", &tombstone.tombstone_id))
-                    .take(SYNC_MAX_PROPOSALS)
-                    .cloned()
-                    .collect();
-                admin.categories = state
-                    .categories
-                    .iter()
-                    .filter(|category| missing("cat", &sync_digest(category)))
-                    .take(SYNC_MAX_PROPOSALS)
-                    .cloned()
-                    .collect();
             }
         }
-        let catalog: Vec<CatalogRecord> = self
+        let catalog_records: Vec<CatalogRecord> = self
             .catalog_records
             .lock()
-            .map(|records| {
-                records
-                    .iter()
-                    .filter(|item| missing("c", &sync_digest(&item.record)))
-                    .take(SYNC_MAX_CATALOG)
-                    .map(|item| item.record.clone())
-                    .collect()
-            })
+            .map(|records| records.iter().map(|item| item.record.clone()).collect())
             .unwrap_or_default();
+        let (catalog, catalog_next) = Self::sync_page(
+            &catalog_records,
+            have,
+            "c",
+            after,
+            SYNC_MAX_CATALOG,
+            |record| sync_digest(record),
+        );
+        if let Some(cursor) = catalog_next {
+            next.push(cursor);
+        }
         let mut cover_budget = SYNC_COVER_BUDGET_BYTES;
         let mut metas = Vec::new();
         // Clona antes: cover_bytes trava metas de novo (deadlock se segurar).
@@ -15728,49 +16512,71 @@ impl LocalControl {
             .filter(|list| {
                 validate_banlist(list, now_secs()).is_ok() && missing("b", &sync_digest(list))
             });
-        let chat = if missing("chat", &sync_digest(&self.chat_public_bundle())) {
+        // Páginas seguintes trazem só os registros paginados: chat,
+        // governança e banidos já foram na primeira página.
+        let first_page = after.is_none_or(|after| after.is_empty());
+        let chat = if first_page && missing("chat", &self.chat_bundle_digest()) {
             self.chat_public_bundle()
         } else {
             ChatSyncBundle::default()
         };
-        let (receipts, ratings, help_attestations, help_optouts) = self
-            .stats
-            .lock()
-            .map(|stats| {
-                (
-                    stats
-                        .receipts
-                        .iter()
-                        .rev()
-                        .filter(|receipt| missing("r", &receipt.id))
-                        .take(SYNC_MAX_RECEIPTS)
-                        .cloned()
-                        .collect(),
-                    stats
-                        .ratings
-                        .iter()
-                        .filter(|rating| missing("n", &sync_digest(rating)))
-                        .take(SYNC_MAX_RATINGS)
-                        .cloned()
-                        .collect(),
-                    stats
-                        .help_attestations
-                        .iter()
-                        .rev()
-                        .filter(|item| missing("help", &item.id))
-                        .take(SYNC_MAX_HELP)
-                        .cloned()
-                        .collect(),
-                    stats
-                        .help_optouts
-                        .iter()
-                        .filter(|item| missing("optout", &sync_digest(item)))
-                        .take(SYNC_MAX_HELP)
-                        .cloned()
-                        .collect(),
-                )
-            })
-            .unwrap_or_default();
+        let (receipts, ratings, help_attestations, help_optouts) = {
+            let stats = self
+                .stats
+                .lock()
+                .map(|stats| stats.clone())
+                .unwrap_or_default();
+            let (receipts, cursor) = Self::sync_page(
+                &stats.receipts.iter().rev().cloned().collect::<Vec<_>>(),
+                have,
+                "r",
+                after,
+                SYNC_MAX_RECEIPTS,
+                |receipt| receipt.id.clone(),
+            );
+            if let Some(cursor) = cursor {
+                next.push(cursor);
+            }
+            let (ratings, cursor) = Self::sync_page(
+                &stats.ratings,
+                have,
+                "n",
+                after,
+                SYNC_MAX_RATINGS,
+                |rating| sync_digest(rating),
+            );
+            if let Some(cursor) = cursor {
+                next.push(cursor);
+            }
+            let (help_attestations, cursor) = Self::sync_page(
+                &stats
+                    .help_attestations
+                    .iter()
+                    .rev()
+                    .cloned()
+                    .collect::<Vec<_>>(),
+                have,
+                "help",
+                after,
+                SYNC_MAX_HELP,
+                |item| item.id.clone(),
+            );
+            if let Some(cursor) = cursor {
+                next.push(cursor);
+            }
+            let (help_optouts, cursor) = Self::sync_page(
+                &stats.help_optouts,
+                have,
+                "optout",
+                after,
+                SYNC_MAX_HELP,
+                |item| sync_digest(item),
+            );
+            if let Some(cursor) = cursor {
+                next.push(cursor);
+            }
+            (receipts, ratings, help_attestations, help_optouts)
+        };
         self.ensure_my_profile(secret);
         let mut avatar_budget = 2 * 1024 * 1024usize;
         let mut profiles = Vec::new();
@@ -15799,46 +16605,58 @@ impl LocalControl {
                 avatar_base64,
             });
         }
-        let (requests, fulfillments, collections, comments) = self
-            .community
-            .lock()
-            .map(|store| {
-                (
-                    store
-                        .requests
-                        .iter()
-                        .rev()
-                        .filter(|record| missing("req", &sync_digest(record)))
-                        .take(SYNC_MAX_REQUESTS)
-                        .cloned()
-                        .collect(),
-                    store
-                        .fulfillments
-                        .iter()
-                        .rev()
-                        .filter(|record| missing("ful", &sync_digest(record)))
-                        .take(SYNC_MAX_FULFILLMENTS)
-                        .cloned()
-                        .collect(),
-                    store
-                        .collections
-                        .iter()
-                        .rev()
-                        .filter(|record| missing("col", &sync_digest(record)))
-                        .take(SYNC_MAX_COLLECTIONS)
-                        .cloned()
-                        .collect(),
-                    store
-                        .comments
-                        .iter()
-                        .rev()
-                        .filter(|record| missing("com", &sync_digest(record)))
-                        .take(SYNC_MAX_COMMENTS)
-                        .cloned()
-                        .collect(),
-                )
-            })
-            .unwrap_or_default();
+        let (requests, fulfillments, collections, comments) = {
+            let store = self
+                .community
+                .lock()
+                .map(|store| store.clone())
+                .unwrap_or_default();
+            let (requests, cursor) = Self::sync_page(
+                &store.requests.iter().rev().cloned().collect::<Vec<_>>(),
+                have,
+                "req",
+                after,
+                SYNC_MAX_REQUESTS,
+                |record| sync_digest(record),
+            );
+            if let Some(cursor) = cursor {
+                next.push(cursor);
+            }
+            let (fulfillments, cursor) = Self::sync_page(
+                &store.fulfillments.iter().rev().cloned().collect::<Vec<_>>(),
+                have,
+                "ful",
+                after,
+                SYNC_MAX_FULFILLMENTS,
+                |record| sync_digest(record),
+            );
+            if let Some(cursor) = cursor {
+                next.push(cursor);
+            }
+            let (collections, cursor) = Self::sync_page(
+                &store.collections.iter().rev().cloned().collect::<Vec<_>>(),
+                have,
+                "col",
+                after,
+                SYNC_MAX_COLLECTIONS,
+                |record| sync_digest(record),
+            );
+            if let Some(cursor) = cursor {
+                next.push(cursor);
+            }
+            let (comments, cursor) = Self::sync_page(
+                &store.comments.iter().rev().cloned().collect::<Vec<_>>(),
+                have,
+                "com",
+                after,
+                SYNC_MAX_COMMENTS,
+                |record| sync_digest(record),
+            );
+            if let Some(cursor) = cursor {
+                next.push(cursor);
+            }
+            (requests, fulfillments, collections, comments)
+        };
         SyncBundle {
             version: "db-sync/1".into(),
             from_node_id: self.node_id.clone(),
@@ -15858,11 +16676,39 @@ impl LocalControl {
             fulfillments,
             collections,
             comments,
+            next,
         }
     }
 
     fn admin_is_pristine(&self, state: &AdminState) -> bool {
-        state.governance.mode == "founder"
+        // Nó que já publicou/guardou item ou falou no chat NUNCA é
+        // virgem: adotar outro fundador aqui derrubaria o dono local
+        // (era o buraco: publicou mas nunca agiu como ADM).
+        let has_activity = self
+            .packages
+            .lock()
+            .map(|items| !items.is_empty())
+            .unwrap_or(true)
+            || self
+                .catalog_records
+                .lock()
+                .map(|records| {
+                    records
+                        .iter()
+                        .any(|item| item.record.publisher == self.public_key)
+                })
+                .unwrap_or(true)
+            || self
+                .chat
+                .lock()
+                .map(|chat| {
+                    chat.messages
+                        .iter()
+                        .any(|message| message.public_key == self.public_key)
+                })
+                .unwrap_or(true);
+        !has_activity
+            && state.governance.mode == "founder"
             && state.governance.master_public_key == self.public_key
             && state.governance.council.is_empty()
             && state.governance.sequence == 0
@@ -15907,7 +16753,18 @@ impl LocalControl {
                         .as_deref()
                         .map(|pin| pin == governance.master_public_key)
                         .unwrap_or(true);
-                    if self.admin_is_pristine(state)
+                    let confirmed = self
+                        .confirmed_founder_adoption
+                        .lock()
+                        .map(|mut slot| {
+                            let ok = slot.as_deref() == Some(governance.master_public_key.as_str());
+                            if ok {
+                                *slot = None;
+                            }
+                            ok
+                        })
+                        .unwrap_or(false);
+                    if (self.admin_is_pristine(state) || confirmed)
                         && (allow_adopt_pristine
                             || pinned_master.as_deref()
                                 == Some(governance.master_public_key.as_str()))
@@ -15919,6 +16776,9 @@ impl LocalControl {
                         }
                         report.governance += 1;
                     } else {
+                        if allow_adopt_pristine && pin_ok {
+                            report.pending_founder_adoption = governance.master_public_key.clone();
+                        }
                         report.invalid += 1;
                         return;
                     }
@@ -15978,11 +16838,36 @@ impl LocalControl {
                     report.invalid += 1;
                     continue;
                 }
+                // Inundação de propostas (categoria qualquer um pode
+                // propor) não cresce o estado sem fim nem trava a
+                // validação de cada sincronização.
+                let proposal_flood = state.proposals.len() >= 2000
+                    || (proposal.kind == "add_category"
+                        && (state.proposals.iter().any(|item| {
+                            item.kind == "add_category"
+                                && item.status == "open"
+                                && item.category_id == proposal.category_id
+                                && item.proposal_id != proposal.proposal_id
+                        }) || state
+                            .proposals
+                            .iter()
+                            .filter(|item| {
+                                item.kind == "add_category"
+                                    && item.status == "open"
+                                    && item.proposer == proposal.proposer
+                                    && item.proposal_id != proposal.proposal_id
+                            })
+                            .count()
+                            >= 5));
                 match state
                     .proposals
                     .iter_mut()
                     .find(|item| item.proposal_id == proposal.proposal_id)
                 {
+                    None if proposal_flood => {
+                        report.invalid += 1;
+                        continue;
+                    }
                     None => {
                         let mut clean = proposal.clone();
                         // Status não é assinado: proposta que chega de
@@ -16047,9 +16932,12 @@ impl LocalControl {
                     report.invalid += 1;
                     continue;
                 }
-                if !state.history.iter().any(|item| {
-                    item.proposal_id == decision.proposal_id && item.signature == decision.signature
-                }) {
+                if state.history.len() < 2000
+                    && !state.history.iter().any(|item| {
+                        item.proposal_id == decision.proposal_id
+                            && item.signature == decision.signature
+                    })
+                {
                     state.history.push(decision);
                 }
             }
@@ -16068,10 +16956,11 @@ impl LocalControl {
                     report.invalid += 1;
                     continue;
                 }
-                if !state
-                    .tombstones
-                    .iter()
-                    .any(|item| item.tombstone_id == tombstone.tombstone_id)
+                if state.tombstones.len() < 5000
+                    && !state
+                        .tombstones
+                        .iter()
+                        .any(|item| item.tombstone_id == tombstone.tombstone_id)
                 {
                     state.tombstones.push(tombstone);
                 }
@@ -16080,7 +16969,9 @@ impl LocalControl {
             // (ou com quórum de votos dos ADMs) neste estado. Forjada
             // sem aprovação é descartada.
             for category in remote.categories.into_iter().take(SYNC_MAX_PROPOSALS) {
-                if state.categories.iter().any(|item| item.id == category.id) {
+                if state.categories.len() >= 500
+                    || state.categories.iter().any(|item| item.id == category.id)
+                {
                     continue;
                 }
                 let needed = admin_needed(&governance);
@@ -16203,6 +17094,40 @@ impl LocalControl {
         }
     }
 
+    /// Grava de uma vez o que a rodada de sincronização adiou (só o
+    /// que mudou, pra não moer o disco a cada minuto).
+    fn flush_deferred_state(&self, report: &SyncReport) {
+        if report.governance + report.proposals + report.votes > 0 {
+            if let Ok(guard) = self.admin.lock() {
+                if let Some(state) = guard.as_ref() {
+                    self.persist_admin(state);
+                }
+            }
+        }
+        if report.catalog > 0 {
+            self.persist_catalog_records();
+        }
+        if report.metas > 0 {
+            self.persist_metas();
+        }
+        if report.ratings + report.receipts + report.help_attestations + report.help_optouts > 0 {
+            if let Ok(stats) = self.stats.lock() {
+                self.persist_stats(&stats);
+            }
+        }
+        if report.profiles > 0 {
+            self.persist_profiles();
+        }
+        if report.chat_messages + report.chat_moderation > 0 {
+            if let Ok(store) = self.chat.lock() {
+                self.persist_chat(&store);
+            }
+        }
+        if report.requests + report.fulfillments + report.collections + report.comments > 0 {
+            self.persist_community();
+        }
+    }
+
     /// Junta um pacote inteiro de sincronização, conferindo tudo.
     fn sync_merge_bundle(
         &self,
@@ -16224,32 +17149,37 @@ impl LocalControl {
             bail!("computador banido da rede foi ignorado");
         }
         let mut report = SyncReport::default();
+        DEFER_PERSIST.with(|flag| flag.set(true));
         self.sync_merge_admin(bundle.admin, secret, allow_adopt_pristine, &mut report);
         // Catálogo: item novo aparece na loja; conflito de título mantém
-        // o registro mais antigo (primeiro publicador).
-        for record in bundle.catalog.into_iter().take(SYNC_MAX_CATALOG) {
-            if validate_catalog_record(&record).is_err() {
-                report.invalid += 1;
-                continue;
-            }
-            if let Ok(mut records) = self.catalog_records.lock() {
-                if records.len() >= 20_000
-                    && !records.iter().any(|item| {
-                        item.record.content_hash == record.content_hash
-                            && item.record.publisher == record.publisher
-                    })
-                {
-                    report.invalid += 1;
-                    continue;
-                }
-                // Cada computador que guarda tem seu registro assinado:
-                // é assim que a rede conta quantas cópias existem.
-                match records.iter_mut().find(|item| {
-                    item.record.content_hash == record.content_hash
-                        && item.record.publisher == record.publisher
-                }) {
+        // o registro mais antigo (primeiro publicador). Índice por
+        // (hash, publicador) em vez de varrer tudo por registro, e
+        // registro idêntico ao que já temos não reverifica assinatura:
+        // paginar catálogo grande não pode custar O(n²).
+        if let Ok(mut records) = self.catalog_records.lock() {
+            let mut index: std::collections::HashMap<(String, String), usize> = records
+                .iter()
+                .enumerate()
+                .map(|(at, item)| {
+                    (
+                        (
+                            item.record.content_hash.clone(),
+                            item.record.publisher.clone(),
+                        ),
+                        at,
+                    )
+                })
+                .collect();
+            for record in bundle.catalog.into_iter().take(SYNC_MAX_CATALOG) {
+                let key = (record.content_hash.clone(), record.publisher.clone());
+                match index.get(&key).copied() {
                     None => {
+                        if records.len() >= 20_000 || validate_catalog_record(&record).is_err() {
+                            report.invalid += 1;
+                            continue;
+                        }
                         let own_source = record.publisher == bundle.from_public_key;
+                        index.insert(key, records.len());
                         records.push(KnownCatalogItem {
                             record,
                             source_address: if own_source {
@@ -16272,8 +17202,15 @@ impl LocalControl {
                         });
                         report.catalog += 1;
                     }
-                    Some(existing) => {
-                        if record.updated_at > existing.record.updated_at {
+                    Some(at) => {
+                        let existing = &mut records[at];
+                        if (record.updated_at, &record.signature)
+                            > (existing.record.updated_at, &existing.record.signature)
+                        {
+                            if validate_catalog_record(&record).is_err() {
+                                report.invalid += 1;
+                                continue;
+                            }
                             existing.record = record;
                             report.catalog += 1;
                         }
@@ -16353,29 +17290,36 @@ impl LocalControl {
                 report.invalid += 1;
             }
         }
-        // Notas assinadas.
-        for rating in bundle.ratings.into_iter().take(SYNC_MAX_RATINGS) {
-            if verify_rating(&rating).is_err() {
-                report.invalid += 1;
-                continue;
-            }
-            if let Ok(mut stats) = self.stats.lock() {
-                let ratings_full = stats.ratings.len() >= 20_000;
-                let existing = stats.ratings.iter_mut().find(|item| {
-                    item.content_hash == rating.content_hash && item.rater == rating.rater
-                });
-                match existing {
-                    Some(current) if rating.updated_at > current.updated_at => {
-                        *current = rating;
+        // Notas assinadas (índice por item+avaliador; idêntica não
+        // reverifica, gravação uma vez no fim da rodada).
+        if let Ok(mut stats) = self.stats.lock() {
+            let mut index: std::collections::HashMap<(String, String), usize> = stats
+                .ratings
+                .iter()
+                .enumerate()
+                .map(|(at, item)| ((item.content_hash.clone(), item.rater.clone()), at))
+                .collect();
+            for rating in bundle.ratings.into_iter().take(SYNC_MAX_RATINGS) {
+                let key = (rating.content_hash.clone(), rating.rater.clone());
+                match index.get(&key).copied() {
+                    Some(at) if rating.updated_at <= stats.ratings[at].updated_at => {}
+                    Some(at) => {
+                        if verify_rating(&rating).is_err() {
+                            report.invalid += 1;
+                            continue;
+                        }
+                        stats.ratings[at] = rating;
                         report.ratings += 1;
-                        self.persist_stats(&stats);
                     }
-                    None if !ratings_full => {
+                    None => {
+                        if stats.ratings.len() >= 20_000 || verify_rating(&rating).is_err() {
+                            report.invalid += 1;
+                            continue;
+                        }
+                        index.insert(key, stats.ratings.len());
                         stats.ratings.push(rating);
                         report.ratings += 1;
-                        self.persist_stats(&stats);
                     }
-                    _ => {}
                 }
             }
         }
@@ -16478,6 +17422,8 @@ impl LocalControl {
         if report.invalid >= 5 {
             note_abusive_node(&bundle.from_node_id);
         }
+        DEFER_PERSIST.with(|flag| flag.set(false));
+        self.flush_deferred_state(&report);
         self.last_sync_at.store(now_secs(), Ordering::Relaxed);
         Ok(report)
     }
@@ -16500,23 +17446,39 @@ impl LocalControl {
         self.syncing.store(true, Ordering::Relaxed);
         let result = (|| -> Result<SyncReport> {
             let have = self.sync_have_digests().join(",");
-            let (body, node_id, public_key) =
-                request_with_identity_address(peer, &format!("/api/v1/sync?have={have}"))?;
-            if body.len() > SYNC_MAX_BUNDLE_BYTES {
-                bail!("pacote de sincronização grande demais");
+            // Pagina até o peer dizer que acabou: catálogo grande entra
+            // inteiro numa rodada, não 200 itens por minuto. Teto de
+            // páginas e cursor que não avança encerram a rodada.
+            let mut report = SyncReport::default();
+            let mut after = String::new();
+            for _page in 0..64 {
+                let path = if after.is_empty() {
+                    format!("/api/v1/sync?have={have}&page=1")
+                } else {
+                    format!("/api/v1/sync?have={have}&page=1&after={after}")
+                };
+                let (body, node_id, public_key) = request_with_identity_address(peer, &path)?;
+                if body.len() > SYNC_MAX_BUNDLE_BYTES {
+                    bail!("pacote de sincronização grande demais");
+                }
+                if node_id == self.node_id {
+                    bail!("esse endereço é este próprio computador");
+                }
+                if node_is_quarantined(&node_id, now_secs()) {
+                    bail!("computador em quarentena por mandar dados inválidos");
+                }
+                let bundle: SyncBundle = serde_json::from_slice(&body)
+                    .map_err(|_| anyhow::anyhow!("pacote de sincronização ilegível"))?;
+                if bundle.from_node_id != node_id || bundle.from_public_key != public_key {
+                    bail!("pacote de sincronização de outra identidade");
+                }
+                let next = bundle.next.join(",");
+                report.add(&self.sync_merge_bundle(bundle, peer, secret, allow_adopt_pristine)?);
+                if next.is_empty() || next == after {
+                    break;
+                }
+                after = next;
             }
-            if node_id == self.node_id {
-                bail!("esse endereço é este próprio computador");
-            }
-            if node_is_quarantined(&node_id, now_secs()) {
-                bail!("computador em quarentena por mandar dados inválidos");
-            }
-            let bundle: SyncBundle = serde_json::from_slice(&body)
-                .map_err(|_| anyhow::anyhow!("pacote de sincronização ilegível"))?;
-            if bundle.from_node_id != node_id || bundle.from_public_key != public_key {
-                bail!("pacote de sincronização de outra identidade");
-            }
-            let mut report = self.sync_merge_bundle(bundle, peer, secret, allow_adopt_pristine)?;
             // Sala de ADMs cifrada: mesmo caminho assinado de antes.
             let governance = self.chat_governance(secret)?;
             if self.chat_is_adm(&governance, &self.public_key) {
@@ -16770,11 +17732,117 @@ fn write_json<T: Serialize>(value: &T, path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Caminho temporário único por escrita. O nome fixo antigo
+/// ("arquivo.json.tmp") fazia duas threads gravando o mesmo estado ao
+/// mesmo tempo se atropelarem: uma truncava/renomeava o tmp da outra e
+/// o arquivo final podia nascer cortado — na reabertura o estado
+/// "corrompido" era descartado em silêncio (créditos, catálogo, chat).
+fn unique_tmp_path(path: &Path) -> PathBuf {
+    PathBuf::from(format!(
+        "{}.tmp-{}-{}",
+        path.display(),
+        std::process::id(),
+        REQUEST_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
+fn sync_parent_dir(path: &Path) {
+    // Sem fsync do diretório, queda de energia pode ressuscitar o
+    // nome antigo ou um arquivo de tamanho zero mesmo com rename.
+    #[cfg(unix)]
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        if let Ok(directory) = File::open(parent) {
+            let _ = directory.sync_all();
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+/// Grava bytes de forma atômica de verdade: tmp único + fsync do
+/// arquivo + cópia ".bak" da versão anterior (link duro, sem copiar
+/// bytes) + rename + fsync do diretório. Se a energia cair no meio,
+/// ou fica a versão velha, ou a nova inteira — nunca metade.
+fn write_bytes_atomic(bytes: &[u8], path: &Path) -> Result<()> {
+    write_bytes_atomic_mode(bytes, path, false)
+}
+
+fn write_bytes_atomic_mode(bytes: &[u8], path: &Path, restricted: bool) -> Result<()> {
+    let temporary = unique_tmp_path(path);
+    let result = (|| -> Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+            .with_context(|| format!("não foi possível gravar {}", path.display()))?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        #[cfg(unix)]
+        if restricted {
+            fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))?;
+        }
+        #[cfg(not(unix))]
+        let _ = restricted;
+        if path.exists() {
+            // Reserva da versão anterior pra recuperação na leitura
+            // (read_state_json). Falha aqui não impede gravar.
+            let backup = PathBuf::from(format!("{}.bak", path.display()));
+            let backup_tmp = unique_tmp_path(&backup);
+            if fs::hard_link(path, &backup_tmp).is_ok() || fs::copy(path, &backup_tmp).is_ok() {
+                let _ = fs::rename(&backup_tmp, &backup);
+            }
+            let _ = fs::remove_file(&backup_tmp);
+        }
+        fs::rename(&temporary, path)?;
+        sync_parent_dir(path);
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
 fn write_json_atomic<T: Serialize>(value: &T, path: &Path) -> Result<()> {
-    let temporary = path.with_extension("json.tmp");
-    write_json(value, &temporary)?;
-    fs::rename(temporary, path)?;
-    Ok(())
+    let json = serde_json::to_string_pretty(value)? + "\n";
+    write_bytes_atomic(json.as_bytes(), path)
+}
+
+/// Lê um arquivo de estado JSON com recuperação: se o principal está
+/// truncado/corrompido (queda no meio da escrita, disco cheio), tenta
+/// o ".bak" da escrita anterior e guarda o corrompido ao lado
+/// (".corrompido-<hora>") em vez de descartar em silêncio e deixar a
+/// próxima gravação apagar o que restava. None = não existe ou nada
+/// aproveitável (o corrompido fica preservado pra resgate manual).
+fn read_state_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
+    let bytes = fs::read(path).ok()?;
+    if let Ok(value) = serde_json::from_slice::<T>(&bytes) {
+        return Some(value);
+    }
+    if !bytes.is_empty() {
+        let quarantine = PathBuf::from(format!("{}.corrompido-{}", path.display(), now_secs()));
+        let _ = fs::rename(path, &quarantine);
+        eprintln!(
+            "WARN estado_corrompido arquivo={} guardado_em={}",
+            path.display(),
+            quarantine.display()
+        );
+    }
+    let backup = PathBuf::from(format!("{}.bak", path.display()));
+    let recovered = fs::read(&backup)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<T>(&bytes).ok());
+    if recovered.is_some() {
+        // Restaura o principal a partir da reserva boa.
+        if let Ok(bytes) = fs::read(&backup) {
+            let _ = write_bytes_atomic(&bytes, path);
+        }
+    }
+    recovered
 }
 
 #[allow(dead_code)]
@@ -16809,14 +17877,8 @@ fn load_local_ledger(path: &Path) -> Result<LocalLedger> {
 
 #[allow(dead_code)]
 fn persist_local_ledger(path: &Path, ledger: &LocalLedger) -> Result<()> {
-    let temporary = path.with_extension("json.tmp");
-    write_json(ledger, &temporary)?;
-    #[cfg(unix)]
-    fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))?;
-    fs::rename(&temporary, path)?;
-    #[cfg(unix)]
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-    Ok(())
+    let json = serde_json::to_string_pretty(ledger)? + "\n";
+    write_bytes_atomic_mode(json.as_bytes(), path, true)
 }
 
 #[allow(dead_code)]
@@ -16881,6 +17943,44 @@ fn validate_storage_proof(
 
 fn load_or_create_availability(package: &Path, manifest: &Manifest) -> Result<Availability> {
     let path = package.join("availability.json");
+    // Abertura rápida: se o availability.json guardado combina com o
+    // manifesto e os pedaços estão lá com o tamanho certo, confia nele
+    // em vez de hashear a biblioteca inteira antes da loja responder
+    // (512 MiB guardados = segundos; dezenas de GB = minutos). Pedaço
+    // adulterado continua recusado na hora de servir (hash confere lá)
+    // e `doctor`/`verify` fazem a conferência completa quando pedidos.
+    if let Ok(saved) = fs::read(&path).and_then(|bytes| {
+        serde_json::from_slice::<Availability>(&bytes).map_err(std::io::Error::other)
+    }) {
+        if saved.content_hash == manifest.content_hash
+            && saved.merkle_root == manifest.merkle_root
+            && saved.chunks == manifest.chunks
+            && saved.available.len() == manifest.chunks
+        {
+            let original = load_original_source(package);
+            // Original sem cópia: presença se confere barato, não confia.
+            let original_only =
+                original.is_some() && !package.join("chunks").join("00000000.chunk").exists();
+            let sizes_ok = !original_only
+                && (0..manifest.chunks).all(|index| {
+                    if !saved.available[index] {
+                        return true;
+                    }
+                    let expected = if index + 1 == manifest.chunks {
+                        manifest.size - index as u64 * manifest.chunk_size as u64
+                    } else {
+                        manifest.chunk_size as u64
+                    };
+                    fs::metadata(package.join("chunks").join(format!("{index:08}.chunk")))
+                        .map(|meta| meta.len() == expected)
+                        .unwrap_or(false)
+                        || original.is_some()
+                });
+            if sizes_ok {
+                return Ok(saved);
+            }
+        }
+    }
     let availability = compute_availability(package, manifest);
     write_json_atomic(&availability, &path)?;
     Ok(availability)
@@ -16895,13 +17995,28 @@ fn compute_availability(package: &Path, manifest: &Manifest) -> Availability {
             };
         }
     }
-    let available = (0..manifest.chunks)
-        .map(|index| {
-            fs::read(package.join("chunks").join(format!("{index:08}.chunk")))
-                .map(|bytes| hex_hash(hash(&bytes)) == manifest.chunk_hashes[index])
-                .unwrap_or(false)
-        })
-        .collect();
+    // Conferência completa em paralelo: hash de pedaço é independente.
+    let workers = std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(4)
+        .clamp(1, 8);
+    let mut available = vec![false; manifest.chunks];
+    if manifest.chunks > 0 {
+        let slice = manifest.chunks.div_ceil(workers);
+        std::thread::scope(|scope| {
+            for (chunk_index, slots) in available.chunks_mut(slice).enumerate() {
+                let start = chunk_index * slice;
+                scope.spawn(move || {
+                    for (offset, slot) in slots.iter_mut().enumerate() {
+                        let index = start + offset;
+                        *slot = fs::read(package.join("chunks").join(format!("{index:08}.chunk")))
+                            .map(|bytes| hex_hash(hash(&bytes)) == manifest.chunk_hashes[index])
+                            .unwrap_or(false);
+                    }
+                });
+            }
+        });
+    }
     Availability {
         available,
         ..availability_from_manifest(manifest)
@@ -16909,10 +18024,7 @@ fn compute_availability(package: &Path, manifest: &Manifest) -> Availability {
 }
 
 fn save_state(path: &Path, state: &DownloadState) -> Result<()> {
-    let temporary = path.with_extension("state.tmp");
-    write_json(state, &temporary)?;
-    fs::rename(temporary, path)?;
-    Ok(())
+    write_json_atomic(state, path)
 }
 
 fn update_peer_catalog(peers: &[KnownPeer]) -> Result<()> {
@@ -17123,22 +18235,12 @@ fn collect_folder_entries(root: &Path) -> Result<Vec<(FolderEntry, Option<PathBu
                 ));
                 stack.push(child);
             } else if metadata.is_file() {
-                let mut file = File::open(&child)?;
-                let mut hasher = Sha256::new();
-                let mut buffer = [0_u8; 64 * 1024];
-                loop {
-                    let read = file.read(&mut buffer)?;
-                    if read == 0 {
-                        break;
-                    }
-                    hasher.update(&buffer[..read]);
-                }
                 entries.push((
                     FolderEntry {
                         path: relative,
                         kind: "file".into(),
                         size: metadata.len(),
-                        sha256: hex::encode(hasher.finalize()),
+                        sha256: String::new(),
                         offset: 0,
                     },
                     Some(child),
@@ -17147,6 +18249,51 @@ fn collect_folder_entries(root: &Path) -> Result<Vec<(FolderEntry, Option<PathBu
         }
     }
     entries.sort_by(|a, b| a.0.path.cmp(&b.0.path));
+    // Hash de cada arquivo em paralelo: pasta com milhares de arquivos
+    // não espera um por um pra entrar no DB.
+    let workers = std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(4)
+        .clamp(1, 8);
+    let slice = entries.len().div_ceil(workers).max(1);
+    let outcome: std::sync::Mutex<Option<anyhow::Error>> = std::sync::Mutex::new(None);
+    std::thread::scope(|scope| {
+        for chunk in entries.chunks_mut(slice) {
+            let outcome = &outcome;
+            scope.spawn(move || {
+                for (entry, path) in chunk.iter_mut() {
+                    let Some(path) = path else { continue };
+                    let hashed = (|| -> Result<String> {
+                        let mut file = File::open(path)?;
+                        let mut hasher = Sha256::new();
+                        let mut buffer = vec![0_u8; 256 * 1024];
+                        loop {
+                            let read = file.read(&mut buffer)?;
+                            if read == 0 {
+                                break;
+                            }
+                            hasher.update(&buffer[..read]);
+                        }
+                        Ok(hex::encode(hasher.finalize()))
+                    })();
+                    match hashed {
+                        Ok(sha256) => entry.sha256 = sha256,
+                        Err(error) => {
+                            if let Ok(mut slot) = outcome.lock() {
+                                if slot.is_none() {
+                                    *slot = Some(error);
+                                }
+                            }
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    if let Some(error) = outcome.into_inner().unwrap_or(None) {
+        return Err(error);
+    }
     Ok(entries)
 }
 
@@ -17525,6 +18672,37 @@ fn load_original_source(directory: &Path) -> Option<OriginalSource> {
 /// O original ainda está onde foi apontado, com o tamanho certo?
 /// (Hash de verdade é conferido a cada pedaço servido.)
 fn original_is_present(source: &OriginalSource) -> bool {
+    // Pasta com milhares de arquivos: conferir presença é um stat por
+    // arquivo, e a loja/status pedem isso a cada atualização. Cache de
+    // 5s só pra pasta; arquivo solto é um stat só, confere na hora
+    // (movido some da loja no mesmo instante).
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, bool)>>,
+    > = OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if source.kind != "folder" {
+        return original_is_present_uncached(source);
+    }
+    let key = format!("{}|{}|{}", source.path, source.kind, source.size);
+    if let Ok(guard) = cache.lock() {
+        if let Some((at, present)) = guard.get(&key) {
+            if at.elapsed() < std::time::Duration::from_secs(5) {
+                return *present;
+            }
+        }
+    }
+    let present = original_is_present_uncached(source);
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() > 256 {
+            guard.clear();
+        }
+        guard.insert(key, (std::time::Instant::now(), present));
+    }
+    present
+}
+
+fn original_is_present_uncached(source: &OriginalSource) -> bool {
     let root = Path::new(&source.path);
     if source.kind == "folder" {
         let Some(index) = &source.folder_index else {
@@ -17555,41 +18733,119 @@ fn refresh_package_availability(package: &mut SharedPackage) {
     }
 }
 
-/// Manifesto de um fluxo sem gravar pedaço nenhum (modo original).
-fn manifest_from_reader<R: Read>(name: String, kind: &str, mut file: R) -> Result<Manifest> {
+/// Lê o fluxo pedaço a pedaço: hash do conteúdo nesta thread, hash de
+/// cada pedaço numa thread ao lado (antes os dois hashes eram em série
+/// e subir arquivo grande andava na metade da velocidade do SHA-256).
+/// `on_chunk` recebe cada pedaço (gravar no disco, por exemplo).
+fn hash_stream<R: Read>(
+    mut file: R,
+    mut on_chunk: impl FnMut(usize, &[u8]) -> Result<()>,
+) -> Result<(u64, [u8; 32], Vec<[u8; 32]>)> {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, Vec<u8>)>(8);
+    let (result_tx, result_rx) = std::sync::mpsc::channel::<Vec<(usize, [u8; 32])>>();
+    let worker = std::thread::spawn(move || {
+        let mut hashes = Vec::new();
+        while let Ok((index, data)) = rx.recv() {
+            hashes.push((index, hash(&data)));
+        }
+        let _ = result_tx.send(hashes);
+    });
     let mut content_hasher = Sha256::new();
-    let mut chunk_hashes: Vec<[u8; 32]> = Vec::new();
     let mut size = 0_u64;
+    let mut index = 0_usize;
     let mut buffer = vec![0_u8; CHUNK_SIZE];
-    loop {
-        let mut filled = 0;
-        while filled < CHUNK_SIZE {
-            let read = file.read(&mut buffer[filled..])?;
-            if read == 0 {
+    let outcome = (|| -> Result<()> {
+        loop {
+            let mut filled = 0;
+            while filled < CHUNK_SIZE {
+                let read = file.read(&mut buffer[filled..])?;
+                if read == 0 {
+                    break;
+                }
+                filled += read;
+            }
+            if filled == 0 {
                 break;
             }
-            filled += read;
+            content_hasher.update(&buffer[..filled]);
+            on_chunk(index, &buffer[..filled])?;
+            if tx.send((index, buffer[..filled].to_vec())).is_err() {
+                bail!("thread de hash dos pedaços parou");
+            }
+            size += filled as u64;
+            index += 1;
+            if filled < CHUNK_SIZE {
+                break;
+            }
         }
-        if filled == 0 {
-            break;
-        }
-        content_hasher.update(&buffer[..filled]);
-        chunk_hashes.push(hash(&buffer[..filled]));
-        size += filled as u64;
-        if filled < CHUNK_SIZE {
-            break;
-        }
-    }
+        Ok(())
+    })();
+    drop(tx);
+    let mut chunk_hashes = result_rx.recv().unwrap_or_default();
+    let _ = worker.join();
+    outcome?;
+    chunk_hashes.sort_by_key(|(at, _)| *at);
+    Ok((
+        size,
+        content_hasher.finalize().into(),
+        chunk_hashes.into_iter().map(|(_, hash)| hash).collect(),
+    ))
+}
+
+/// Manifesto de um fluxo sem gravar pedaço nenhum (modo original).
+fn manifest_from_reader<R: Read>(name: String, kind: &str, file: R) -> Result<Manifest> {
+    let (size, content_hash, chunk_hashes) = hash_stream(file, |_, _| Ok(()))?;
     Ok(Manifest {
         kind: kind.to_string(),
         name,
         size,
         chunk_size: CHUNK_SIZE,
         chunks: chunk_hashes.len(),
-        content_hash: hex_hash(content_hasher.finalize().into()),
+        content_hash: hex_hash(content_hash),
         chunk_hashes: chunk_hashes.iter().copied().map(hex_hash).collect(),
         merkle_root: hex_hash(merkle_root(chunk_hashes)),
     })
+}
+
+/// Cabeçalho virtual da pasta em cache por item, junto do índice dos
+/// arquivos ordenado por offset. Servir cada pedaço de pasta grande
+/// serializava o índice inteiro e varria todos os arquivos de novo.
+fn folder_header_cached(
+    content_hash: &str,
+    index: &FolderIndex,
+) -> Result<(std::sync::Arc<Vec<u8>>, std::sync::Arc<Vec<usize>>)> {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<
+        std::sync::Mutex<
+            std::collections::HashMap<
+                String,
+                (std::sync::Arc<Vec<u8>>, std::sync::Arc<Vec<usize>>),
+            >,
+        >,
+    > = OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(hit) = guard.get(content_hash) {
+            return Ok(hit.clone());
+        }
+    }
+    let header = std::sync::Arc::new(folder_header_bytes(index)?);
+    let mut files: Vec<usize> = index
+        .entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| entry.kind == "file")
+        .map(|(at, _)| at)
+        .collect();
+    files.sort_by_key(|at| index.entries[*at].offset);
+    let files = std::sync::Arc::new(files);
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() > 32 {
+            guard.clear();
+        }
+        guard.insert(content_hash.to_string(), (header.clone(), files.clone()));
+    }
+    Ok((header, files))
 }
 
 /// Cabeçalho virtual da pasta (mesmo formato do pacote duplicado).
@@ -17627,7 +18883,8 @@ fn read_package_chunk(package: &SharedPackage, index: usize) -> Result<Vec<u8>> 
                 .folder_index
                 .as_ref()
                 .context("pasta original sem índice guardado")?;
-            let header = folder_header_bytes(folder_index)?;
+            let (header, file_entries) =
+                folder_header_cached(&package.manifest.content_hash, folder_index)?;
             let header_len = header.len() as u64;
             // Trecho no cabeçalho virtual.
             if start < header_len {
@@ -17639,7 +18896,17 @@ fn read_package_chunk(package: &SharedPackage, index: usize) -> Result<Vec<u8>> 
             let payload_start = start.max(header_len);
             let payload_end = start + wanted as u64;
             if payload_end > header_len {
-                for entry in folder_index.entries.iter().filter(|e| e.kind == "file") {
+                // Busca binária pelo primeiro arquivo que encosta no
+                // trecho; daí em diante só os que realmente entram.
+                let first = file_entries.partition_point(|at| {
+                    let entry = &folder_index.entries[*at];
+                    header_len + entry.offset + entry.size <= payload_start
+                });
+                for at in &file_entries[first..] {
+                    let entry = &folder_index.entries[*at];
+                    if header_len + entry.offset >= payload_end {
+                        break;
+                    }
                     let entry_start = header_len + entry.offset;
                     let entry_end = entry_start + entry.size;
                     let overlap_start = payload_start.max(entry_start);
@@ -17674,46 +18941,23 @@ fn read_package_chunk(package: &SharedPackage, index: usize) -> Result<Vec<u8>> 
     Ok(data)
 }
 
-fn pack_reader<R: Read>(name: String, kind: &str, mut file: R, output: &Path) -> Result<()> {
+fn pack_reader<R: Read>(name: String, kind: &str, file: R, output: &Path) -> Result<()> {
     // Em fluxo: lê 1 MiB, grava o pedaço, confere e segue. Arquivo ou
     // pasta de qualquer tamanho (1 TB inclusive) usa memória constante.
     fs::create_dir_all(output)?;
     let chunks_dir = output.join("chunks");
     fs::create_dir_all(&chunks_dir)?;
-    let mut content_hasher = Sha256::new();
-    let mut chunk_hashes: Vec<[u8; 32]> = Vec::new();
-    let mut size = 0_u64;
-    let mut buffer = vec![0_u8; CHUNK_SIZE];
-    loop {
-        let mut filled = 0;
-        while filled < CHUNK_SIZE {
-            let read = file.read(&mut buffer[filled..])?;
-            if read == 0 {
-                break;
-            }
-            filled += read;
-        }
-        if filled == 0 {
-            break;
-        }
-        content_hasher.update(&buffer[..filled]);
-        chunk_hashes.push(hash(&buffer[..filled]));
-        fs::write(
-            chunks_dir.join(format!("{:08}.chunk", chunk_hashes.len() - 1)),
-            &buffer[..filled],
-        )?;
-        size += filled as u64;
-        if filled < CHUNK_SIZE {
-            break;
-        }
-    }
+    let (size, content_hash, chunk_hashes) = hash_stream(file, |index, data| {
+        fs::write(chunks_dir.join(format!("{index:08}.chunk")), data)?;
+        Ok(())
+    })?;
     let manifest = Manifest {
         kind: kind.to_string(),
         name,
         size,
         chunk_size: CHUNK_SIZE,
         chunks: chunk_hashes.len(),
-        content_hash: hex_hash(content_hasher.finalize().into()),
+        content_hash: hex_hash(content_hash),
         chunk_hashes: chunk_hashes.iter().copied().map(hex_hash).collect(),
         merkle_root: hex_hash(merkle_root(chunk_hashes)),
     };
@@ -17824,7 +19068,7 @@ fn p2p_hello_payload(hello: &P2pSessionHello) -> Vec<u8> {
 }
 
 fn sign_p2p_hello(mut hello: P2pSessionHello, secret: &str) -> Result<P2pSessionHello> {
-    if hello.version != "db-p2p/1" || hello.nonce.is_empty() {
+    if hello.version != "db-p2p/1" || hello.nonce.is_empty() || hello.nonce.len() > 128 {
         bail!("handshake P2P inválido");
     }
     let secret = decode_hash(secret, "secret")?;
@@ -18480,8 +19724,34 @@ struct P2pChunkResponse {
     content_hash: String,
     chunk_index: usize,
     chunk_hash: String,
+    // Base64 no fio: como array JSON de números, 1 MiB virava ~4 MB de
+    // texto e o download P2P ficava em ~13 MiB/s na rede local. A
+    // leitura aceita o formato antigo (array) de nós velhos; a
+    // assinatura cobre os bytes, não a codificação.
+    #[serde(with = "chunk_data_serde")]
     data: Vec<u8>,
     signature: String,
+}
+
+mod chunk_data_serde {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(data: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&super::base64_encode(data))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Wire {
+            Base64(String),
+            Legacy(Vec<u8>),
+        }
+        match Wire::deserialize(deserializer)? {
+            Wire::Base64(text) => super::base64_decode(&text).map_err(serde::de::Error::custom),
+            Wire::Legacy(bytes) => Ok(bytes),
+        }
+    }
 }
 
 fn p2p_chunk_response_payload(response: &P2pChunkResponse) -> Result<Vec<u8>> {
@@ -18759,6 +20029,71 @@ impl P2pAuthenticatedConnection {
         Ok(response)
     }
 
+    /// Busca os pedaços que faltam com 4 pedidos em voo: um por vez
+    /// pagava a ida e volta da rede em cada MiB. O servidor responde
+    /// em ordem na mesma sessão, então as respostas casam com a fila.
+    fn fetch_missing_chunks(
+        &mut self,
+        assembler: &mut P2pChunkAssembler,
+        state_path: Option<&Path>,
+        local_secret: &str,
+        local_public_key: &str,
+        request_prefix: &str,
+    ) -> Result<()> {
+        let node_id = hex_hash(hash(&decode_hash(local_public_key, "public_key")?));
+        let mut missing = assembler.missing_indices().into_iter();
+        let mut in_flight: std::collections::VecDeque<P2pChunkRequest> =
+            std::collections::VecDeque::new();
+        let mut done = 0_usize;
+        loop {
+            while in_flight.len() < 4 {
+                let Some(index) = missing.next() else { break };
+                let request = sign_p2p_chunk_request(
+                    P2pChunkRequest {
+                        version: "db-p2p/1".into(),
+                        session_id: self.session_id.clone(),
+                        node_id: node_id.clone(),
+                        request_id: format!("{request_prefix}-{index}"),
+                        content_hash: assembler.content_hash.clone(),
+                        chunk_index: index,
+                        signature: String::new(),
+                    },
+                    local_secret,
+                )?;
+                self.send_chunk_request(&request, local_public_key)?;
+                in_flight.push_back(request);
+            }
+            let Some(request) = in_flight.pop_front() else {
+                break;
+            };
+            let response = self.receive_chunk_response_for(&request.request_id)?;
+            let mut registry = P2pSessionRegistry::default();
+            registry
+                .states
+                .insert(self.session_id.clone(), P2pSessionState::Established);
+            if !accept_p2p_chunk_response(
+                &registry,
+                &request,
+                &response,
+                &self.peer_public_key,
+                &assembler.chunk_hashes[request.chunk_index],
+            )? {
+                bail!("resposta de chunk não autorizada");
+            }
+            assembler.accept(&response)?;
+            done += 1;
+            if let Some(path) = state_path {
+                if done % 64 == 0 {
+                    assembler.save(path)?;
+                }
+            }
+        }
+        if let Some(path) = state_path {
+            assembler.save(path)?;
+        }
+        Ok(())
+    }
+
     fn download_chunks(
         &mut self,
         content_hash: String,
@@ -18770,36 +20105,13 @@ impl P2pAuthenticatedConnection {
     ) -> Result<Vec<u8>> {
         let mut assembler = P2pChunkAssembler::new(content_hash, chunk_hashes)?
             .with_expected_size(expected_size)?;
-        for index in assembler.missing_indices() {
-            let request = sign_p2p_chunk_request(
-                P2pChunkRequest {
-                    version: "db-p2p/1".into(),
-                    session_id: self.session_id.clone(),
-                    node_id: hex_hash(hash(&decode_hash(local_public_key, "public_key")?)),
-                    request_id: format!("{request_prefix}-{index}"),
-                    content_hash: assembler.content_hash.clone(),
-                    chunk_index: index,
-                    signature: String::new(),
-                },
-                local_secret,
-            )?;
-            self.send_chunk_request(&request, local_public_key)?;
-            let response = self.receive_chunk_response_for(&request.request_id)?;
-            let mut registry = P2pSessionRegistry::default();
-            registry
-                .states
-                .insert(self.session_id.clone(), P2pSessionState::Established);
-            if !accept_p2p_chunk_response(
-                &registry,
-                &request,
-                &response,
-                &self.peer_public_key,
-                &assembler.chunk_hashes[index],
-            )? {
-                bail!("resposta de chunk não autorizada");
-            }
-            assembler.accept(&response)?;
-        }
+        self.fetch_missing_chunks(
+            &mut assembler,
+            None,
+            local_secret,
+            local_public_key,
+            request_prefix,
+        )?;
         assembler.assemble()
     }
 
@@ -18810,36 +20122,13 @@ impl P2pAuthenticatedConnection {
         local_public_key: &str,
         request_prefix: &str,
     ) -> Result<Vec<u8>> {
-        for index in assembler.missing_indices() {
-            let request = sign_p2p_chunk_request(
-                P2pChunkRequest {
-                    version: "db-p2p/1".into(),
-                    session_id: self.session_id.clone(),
-                    node_id: hex_hash(hash(&decode_hash(local_public_key, "public_key")?)),
-                    request_id: format!("{request_prefix}-{index}"),
-                    content_hash: assembler.content_hash.clone(),
-                    chunk_index: index,
-                    signature: String::new(),
-                },
-                local_secret,
-            )?;
-            self.send_chunk_request(&request, local_public_key)?;
-            let response = self.receive_chunk_response_for(&request.request_id)?;
-            let mut registry = P2pSessionRegistry::default();
-            registry
-                .states
-                .insert(self.session_id.clone(), P2pSessionState::Established);
-            if !accept_p2p_chunk_response(
-                &registry,
-                &request,
-                &response,
-                &self.peer_public_key,
-                &assembler.chunk_hashes[index],
-            )? {
-                bail!("resposta de retomada não autorizada");
-            }
-            assembler.accept(&response)?;
-        }
+        self.fetch_missing_chunks(
+            &mut assembler,
+            None,
+            local_secret,
+            local_public_key,
+            request_prefix,
+        )?;
         assembler.assemble()
     }
 
@@ -18851,41 +20140,13 @@ impl P2pAuthenticatedConnection {
         local_public_key: &str,
         request_prefix: &str,
     ) -> Result<()> {
-        for index in assembler.missing_indices() {
-            let request = sign_p2p_chunk_request(
-                P2pChunkRequest {
-                    version: "db-p2p/1".into(),
-                    session_id: self.session_id.clone(),
-                    node_id: hex_hash(hash(&decode_hash(local_public_key, "public_key")?)),
-                    request_id: format!("{request_prefix}-{index}"),
-                    content_hash: assembler.content_hash.clone(),
-                    chunk_index: index,
-                    signature: String::new(),
-                },
-                local_secret,
-            )?;
-            self.send_chunk_request(&request, local_public_key)?;
-            let response = self.receive_chunk_response_for(&request.request_id)?;
-            let mut registry = P2pSessionRegistry::default();
-            registry
-                .states
-                .insert(self.session_id.clone(), P2pSessionState::Established);
-            if !accept_p2p_chunk_response(
-                &registry,
-                &request,
-                &response,
-                &self.peer_public_key,
-                &assembler.chunk_hashes[index],
-            )? {
-                bail!("resposta de retomada persistente não autorizada");
-            }
-            assembler.accept(&response)?;
-            if index % 64 == 63 {
-                assembler.save(state_path)?;
-            }
-        }
-        assembler.save(state_path)?;
-        Ok(())
+        self.fetch_missing_chunks(
+            assembler,
+            Some(state_path),
+            local_secret,
+            local_public_key,
+            request_prefix,
+        )
     }
 
     fn send_goodbye(&mut self, goodbye: &P2pSessionGoodbye, local_public_key: &str) -> Result<()> {
@@ -18924,6 +20185,7 @@ fn connect_p2p_session_with_timeout(
     validate_p2p_hello(local_hello)?;
     let expected_peer_public_key = decode_hash(expected_peer_public_key, "peer_public_key")?;
     let mut stream = TcpStream::connect(address)?;
+    let _ = stream.set_nodelay(true);
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
     write_p2p_hello(&mut stream, local_hello)?;
@@ -19220,65 +20482,64 @@ impl P2pChunkAssembler {
                 .collect(),
             expected_size: self.expected_size,
         };
-        let temporary = path.with_extension("json.tmp");
-        restricted_json(&state, &temporary)?;
-        fs::rename(temporary, path)?;
-        Ok(())
+        restricted_json(&state, path)
     }
 
     fn load(path: &Path) -> Result<Self> {
-        let state: P2pAssemblyState = serde_json::from_slice(&fs::read(path)?)?;
+        // Estado com reserva ".bak": truncado na queda recupera a
+        // versão anterior em vez de jogar o download inteiro fora.
+        let state: P2pAssemblyState =
+            read_state_json(path).context("estado de retomada ausente ou danificado")?;
         let mut assembler = Self::new(state.content_hash, state.chunk_hashes)?;
         assembler.expected_size = state.expected_size;
         if assembler.expected_size == Some(0) {
             bail!("tamanho esperado persistido inválido");
         }
-        // Estado em disco: confere cada chunk gravado no staging antes de
-        // confiar nele (hash por chunk), como no estado legado embutido.
+        // Pedaço ruim no staging (queda no meio da gravação dele) é
+        // DESCARTADO e baixado de novo — não derruba a retomada dos
+        // outros pedaços bons. O hash confere cada um antes de valer.
         if !state.received_lengths.is_empty() {
             assembler = assembler.with_staging(p2p_staging_path(path))?;
             let staging = p2p_staging_path(path);
-            let mut file =
-                File::open(&staging).context("estado de retomada sem arquivo staging")?;
-            let mut buffer = vec![0_u8; CHUNK_SIZE];
-            for (index, length) in state.received_lengths {
-                let chunk_hash = assembler
-                    .chunk_hashes
-                    .get(index)
-                    .context("índice persistido fora do manifesto")?
-                    .clone();
-                if length == 0 || length > CHUNK_SIZE {
-                    bail!("tamanho de chunk persistido inválido");
+            if let Ok(mut file) = File::open(&staging) {
+                let mut buffer = vec![0_u8; CHUNK_SIZE];
+                for (index, length) in state.received_lengths {
+                    let Some(chunk_hash) = assembler.chunk_hashes.get(index).cloned() else {
+                        continue;
+                    };
+                    if length == 0 || length > CHUNK_SIZE || assembler.has_chunk(index) {
+                        continue;
+                    }
+                    if file
+                        .seek(SeekFrom::Start(index as u64 * CHUNK_SIZE as u64))
+                        .is_err()
+                        || file.read_exact(&mut buffer[..length]).is_err()
+                    {
+                        continue;
+                    }
+                    if hex_hash(hash(&buffer[..length])) != chunk_hash {
+                        continue;
+                    }
+                    assembler.received_lengths.insert(index, length);
+                    assembler.received_bytes += length as u64;
                 }
-                file.seek(SeekFrom::Start(index as u64 * CHUNK_SIZE as u64))?;
-                file.read_exact(&mut buffer[..length])
-                    .context("staging de retomada truncado")?;
-                if hex_hash(hash(&buffer[..length])) != chunk_hash {
-                    bail!("estado de retomada contém chunk adulterado");
-                }
-                if assembler.received_lengths.insert(index, length).is_some() {
-                    bail!("estado de retomada contém chunk duplicado");
-                }
-                assembler.received_bytes += length as u64;
             }
         }
         for (index, data) in state.received {
-            let chunk_hash = assembler
-                .chunk_hashes
-                .get(index)
-                .context("índice persistido fora do manifesto")?
-                .clone();
-            if data.is_empty() || data.len() > CHUNK_SIZE {
-                bail!("tamanho de chunk persistido inválido");
-            }
-            if hex_hash(hash(&data)) != chunk_hash {
-                bail!("estado de retomada contém chunk adulterado");
-            }
-            if assembler.has_chunk(index) {
-                bail!("estado de retomada contém chunk duplicado");
+            let Some(chunk_hash) = assembler.chunk_hashes.get(index).cloned() else {
+                continue;
+            };
+            if data.is_empty()
+                || data.len() > CHUNK_SIZE
+                || assembler.has_chunk(index)
+                || hex_hash(hash(&data)) != chunk_hash
+            {
+                continue;
             }
             if assembler.staging_path.is_some() {
-                assembler.write_staging_chunk(index, &data)?;
+                if assembler.write_staging_chunk(index, &data).is_err() {
+                    continue;
+                }
                 assembler.received_lengths.insert(index, data.len());
             } else {
                 assembler.received.insert(index, data.clone());
@@ -19290,6 +20551,42 @@ impl P2pChunkAssembler {
             .is_some_and(|expected| assembler.received_bytes > expected)
         {
             bail!("estado de retomada excede o tamanho esperado");
+        }
+        Ok(assembler)
+    }
+
+    /// Estado de retomada morreu mas o staging ficou: varre os
+    /// pedaços gravados conferindo o hash de cada um contra o
+    /// manifesto e reaproveita os bons (download de GB não recomeça
+    /// do zero por causa de um JSON truncado).
+    fn recover_from_staging(
+        content_hash: String,
+        chunk_hashes: Vec<String>,
+        expected_size: u64,
+        staging_path: PathBuf,
+    ) -> Result<Self> {
+        let mut assembler = Self::new(content_hash, chunk_hashes)?
+            .with_expected_size(expected_size)?
+            .with_staging(staging_path.clone())?;
+        let Ok(mut file) = File::open(&staging_path) else {
+            return Ok(assembler);
+        };
+        let mut buffer = vec![0_u8; CHUNK_SIZE];
+        for index in 0..assembler.chunk_hashes.len() {
+            let offset = index as u64 * CHUNK_SIZE as u64;
+            if offset >= expected_size {
+                break;
+            }
+            let length = (expected_size - offset).min(CHUNK_SIZE as u64) as usize;
+            if file.seek(SeekFrom::Start(offset)).is_err()
+                || file.read_exact(&mut buffer[..length]).is_err()
+            {
+                continue;
+            }
+            if hex_hash(hash(&buffer[..length])) == assembler.chunk_hashes[index] {
+                assembler.received_lengths.insert(index, length);
+                assembler.received_bytes += length as u64;
+            }
         }
         Ok(assembler)
     }
@@ -19378,9 +20675,13 @@ fn http_response(
     write!(stream, "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nAccess-Control-Allow-Methods: GET, OPTIONS\r\nAccess-Control-Allow-Headers: X-DB-Request-ID\r\nAllow: GET, OPTIONS\r\nX-Content-Type-Options: nosniff\r\n{image_headers}X-DB-Protocol: {PROTOCOL_VERSION}\r\nX-DB-Node-ID: {node_id}\r\nX-DB-Public-Key: {public_key}\r\nX-DB-Request-ID: {request_id}\r\nX-DB-Signature: {signature}\r\nConnection: close\r\n\r\n", body.len())?;
     if let Some(rate) = max_upload_bytes_per_sec.filter(|rate| *rate > 0) {
         let started = std::time::Instant::now();
+        let mut written = 0_usize;
         for chunk in body.chunks(16 * 1024) {
             stream.write_all(chunk)?;
-            let expected = std::time::Duration::from_secs_f64(body.len() as f64 / rate as f64);
+            written += chunk.len();
+            // Ritmo pelo que já saiu, não pelo corpo inteiro (antes o
+            // primeiro pedaço esperava o tempo do corpo todo).
+            let expected = std::time::Duration::from_secs_f64(written as f64 / rate as f64);
             if expected > started.elapsed() {
                 thread::sleep(expected - started.elapsed());
             }
@@ -19870,20 +21171,30 @@ fn handle_upload_part(
             origin,
         );
     }
+    // Aplica a parte em cópias e só confirma no fim: se o disco
+    // encher no meio da gravação, hasher/pending/received ficam como
+    // estavam e a tela pode liberar espaço e reenviar a MESMA parte —
+    // antes o erro apagava o envio inteiro (GBs perdidos).
     let applied = (|| -> Result<()> {
-        session.content_hasher.update(&body);
-        session.pending.extend_from_slice(&body);
-        while session.pending.len() >= CHUNK_SIZE {
-            let chunk: Vec<u8> = session.pending.drain(..CHUNK_SIZE).collect();
-            session.chunk_hashes.push(hash(&chunk));
+        let mut hasher = session.content_hasher.clone();
+        hasher.update(&body);
+        let mut pending = session.pending.clone();
+        pending.extend_from_slice(&body);
+        let mut chunk_hashes = session.chunk_hashes.clone();
+        while pending.len() >= CHUNK_SIZE {
+            let chunk: Vec<u8> = pending.drain(..CHUNK_SIZE).collect();
+            chunk_hashes.push(hash(&chunk));
             fs::write(
                 session
                     .directory
                     .join("chunks")
-                    .join(format!("{:08}.chunk", session.chunk_hashes.len() - 1)),
+                    .join(format!("{:08}.chunk", chunk_hashes.len() - 1)),
                 &chunk,
             )?;
         }
+        session.content_hasher = hasher;
+        session.pending = pending;
+        session.chunk_hashes = chunk_hashes;
         session.received += length;
         Ok(())
     })();
@@ -19900,11 +21211,13 @@ fn handle_upload_part(
             )
         }
         Err(error) => {
-            let _ = fs::remove_dir_all(session.directory.parent().unwrap_or(&session.directory));
-            local_error(
+            let received = session.received;
+            if let Ok(mut uploads) = control.uploads.lock() {
+                uploads.insert(upload_id, session);
+            }
+            local_json(
                 stream,
-                "500 Internal Server Error",
-                &format!("não consegui guardar uma parte do arquivo: {error}"),
+                serde_json::json!({"ok": false, "received": received, "error": format!("não consegui guardar uma parte do arquivo ({error}). Libere espaço no disco e tente de novo: o envio continua de onde parou.")}),
                 origin,
             )
         }
@@ -20073,15 +21386,34 @@ fn handle_upload_finish(
             "paused": control.paused.load(Ordering::Relaxed)
         }))
     })();
-    let _ = fs::remove_dir_all(&staging_root);
     match result {
-        Ok(value) => local_json(stream, value, origin),
-        Err(error) => local_error(
-            stream,
-            "500 Internal Server Error",
-            &error.to_string(),
-            origin,
-        ),
+        Ok(value) => {
+            let _ = fs::remove_dir_all(&staging_root);
+            local_json(stream, value, origin)
+        }
+        Err(error) => {
+            // Disco cheio ao finalizar não apaga o envio: a sessão
+            // volta e a tela pode liberar espaço e finalizar de novo.
+            if session.directory.exists() {
+                if let Ok(mut uploads) = control.uploads.lock() {
+                    uploads.insert(upload_id, session);
+                }
+                local_error(
+                    stream,
+                    "500 Internal Server Error",
+                    &format!("{error}. O envio continua guardado: libere espaço e tente finalizar de novo."),
+                    origin,
+                )
+            } else {
+                let _ = fs::remove_dir_all(&staging_root);
+                local_error(
+                    stream,
+                    "500 Internal Server Error",
+                    &error.to_string(),
+                    origin,
+                )
+            }
+        }
     }
 }
 
@@ -20258,6 +21590,7 @@ fn serve_connection(
 ) -> Result<()> {
     stream.set_read_timeout(Some(std::time::Duration::from_secs(NETWORK_TIMEOUT_SECS)))?;
     stream.set_write_timeout(Some(std::time::Duration::from_secs(NETWORK_TIMEOUT_SECS)))?;
+    let _ = stream.set_nodelay(true);
     // Na porta de pares (external_only) quem chega pelo loopback é
     // relay de estranho, não o dono: nunca tratar como confiável.
     let peer_is_loopback = !external_only
@@ -21084,6 +22417,16 @@ fn serve_connection(
                     ),
                 }
             }
+            ("GET", "/local/v1/catalog") => {
+                // Catálogo da tela: com can_delete/can_edit_meta do
+                // dono/ADM. A API pública continua zerando as flags.
+                let _ = control.ensure_admin(secret);
+                let body = serde_json::to_vec(&CatalogResponse {
+                    scope: "connected-node".to_string(),
+                    items: control.catalog_items(),
+                })?;
+                local_http_response(&mut stream, "200 OK", "application/json", &body, origin)
+            }
             ("GET", "/local/v1/categories") => {
                 let _ = control.ensure_admin(secret);
                 let categories: Vec<serde_json::Value> = control
@@ -21429,8 +22772,15 @@ fn serve_connection(
                 #[derive(Deserialize, Default)]
                 struct SyncRequest {
                     peer: Option<String>,
+                    #[serde(default)]
+                    confirm_founder_adoption: Option<String>,
                 }
                 let request: SyncRequest = serde_json::from_slice(&body).unwrap_or_default();
+                if let Some(fingerprint) = &request.confirm_founder_adoption {
+                    if let Ok(mut slot) = control.confirmed_founder_adoption.lock() {
+                        *slot = Some(fingerprint.clone());
+                    }
+                }
                 // Sincronizar manualmente com um endereço é o primeiro
                 // contato: pode adotar a governança daquela rede.
                 let result = match request
@@ -22080,7 +23430,28 @@ fn serve_connection(
             .take(1000)
             .map(str::to_string)
             .collect();
-        serde_json::to_vec(&control.sync_bundle(&have, secret))?
+        // Cliente novo pagina por cursor; sem page=1, comportamento antigo.
+        let after: Option<std::collections::HashMap<String, String>> =
+            if query_value(query, "page").as_deref() == Some("1") {
+                Some(
+                    query_value(query, "after")
+                        .unwrap_or_default()
+                        .split(',')
+                        .filter_map(|item| item.trim().split_once(':'))
+                        .filter(|(kind, digest)| {
+                            !kind.is_empty()
+                                && kind.len() <= 8
+                                && digest.len() <= 64
+                                && digest.chars().all(|c| c.is_ascii_hexdigit())
+                        })
+                        .take(16)
+                        .map(|(kind, digest)| (kind.to_string(), digest.to_string()))
+                        .collect(),
+                )
+            } else {
+                None
+            };
+        serde_json::to_vec(&control.sync_bundle(&have, after.as_ref(), secret))?
     } else if route_path == "/chat" {
         // Gossip do chat geral: só leitura, mensagens/moderação assinadas
         // (quem recebe confere tudo). Sala de ADMs nunca sai por aqui.
@@ -22575,6 +23946,7 @@ fn serve_with_listener(
                             let allowed_hours_utc = allowed_hours_utc.clone();
                             let control = Arc::clone(&control);
                             thread::spawn(move || {
+                                let _slot = ConnectionSlot(active_connections);
                                 let _ = serve_connection(
                                     stream,
                                     &package,
@@ -22591,7 +23963,6 @@ fn serve_with_listener(
                                     &control,
                                     true,
                                 );
-                                active_connections.fetch_sub(1, Ordering::Relaxed);
                             });
                         }
                     });
@@ -22846,7 +24217,12 @@ fn serve_with_listener(
         let secret = secret.clone();
         thread::spawn(move || loop {
             thread::sleep(std::time::Duration::from_secs(15));
-            let _ = control.sync_known_peers(&secret);
+            // Panic numa rodada (registro venenoso) não mata a
+            // sincronização pra sempre: a próxima rodada tenta de novo.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                DEFER_PERSIST.with(|flag| flag.set(false));
+                let _ = control.sync_known_peers(&secret);
+            }));
             thread::sleep(std::time::Duration::from_secs(45));
         });
     }
@@ -22858,7 +24234,9 @@ fn serve_with_listener(
         let secret = secret.clone();
         thread::spawn(move || loop {
             thread::sleep(std::time::Duration::from_secs(30));
-            let _ = control.run_replication(&secret);
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = control.run_replication(&secret);
+            }));
             thread::sleep(std::time::Duration::from_secs(270));
         });
     }
@@ -22902,6 +24280,7 @@ fn serve_with_listener(
                 let allowed_hours_utc = allowed_hours_utc.clone();
                 let control = Arc::clone(&control);
                 thread::spawn(move || {
+                    let _slot = ConnectionSlot(active_connections);
                     let _ = serve_connection(
                         stream,
                         &package,
@@ -22918,7 +24297,6 @@ fn serve_with_listener(
                         &control,
                         false,
                     );
-                    active_connections.fetch_sub(1, Ordering::Relaxed);
                 });
             }
             Err(error) => eprintln!("conexão recusada: {error}"),
@@ -23292,13 +24670,14 @@ fn try_p2p_download_single(peer: &KnownPeer, output: &Path) -> Result<()> {
         Some(state) if state.staging_path.is_some() => state,
         Some(state) => state.with_staging(staging_path.clone())?,
         None => {
-            let _ = fs::remove_file(&staging_path);
-            P2pChunkAssembler::new(
+            // Estado danificado/ausente: tenta reaproveitar os
+            // pedaços bons já gravados no staging (hash confere).
+            P2pChunkAssembler::recover_from_staging(
                 response.manifest.content_hash.clone(),
                 response.manifest.chunk_hashes.clone(),
+                response.manifest.size,
+                staging_path.clone(),
             )?
-            .with_expected_size(response.manifest.size)?
-            .with_staging(staging_path.clone())?
         }
     };
     // Limite real é o disco: recusa antes de baixar se não couber o que
@@ -23666,6 +25045,7 @@ fn download(peer: &str, output: &Path) -> Result<()> {
         });
     save_state(&state_path, &initial_state)?;
     let shared_state = Arc::new(Mutex::new(initial_state));
+    let saved_counter = Arc::new(AtomicUsize::new(0));
     let next = Arc::new(AtomicUsize::new(0));
     let peer_cursor = Arc::new(AtomicUsize::new(0));
     let mut handles = Vec::new();
@@ -23676,6 +25056,7 @@ fn download(peer: &str, output: &Path) -> Result<()> {
         let next = Arc::clone(&next);
         let manifest = manifest.clone();
         let state = Arc::clone(&shared_state);
+        let saved_counter = Arc::clone(&saved_counter);
         let state_path = state_path.clone();
         handles.push(thread::spawn(move || -> Result<()> {
             loop {
@@ -23688,7 +25069,9 @@ fn download(peer: &str, output: &Path) -> Result<()> {
                         .lock()
                         .map_err(|_| anyhow::anyhow!("estado bloqueado"))?;
                     progress.completed[index] = true;
-                    save_state(&state_path, &progress)?;
+                    if saved_counter.fetch_add(1, Ordering::Relaxed) % 64 == 63 {
+                        save_state(&state_path, &progress)?;
+                    }
                     continue;
                 }
                 let start_peer = peer_cursor.fetch_add(1, Ordering::Relaxed) % endpoints.len();
@@ -23721,7 +25104,9 @@ fn download(peer: &str, output: &Path) -> Result<()> {
                     .lock()
                     .map_err(|_| anyhow::anyhow!("estado bloqueado"))?;
                 progress.completed[index] = true;
-                save_state(&state_path, &progress)?;
+                if saved_counter.fetch_add(1, Ordering::Relaxed) % 64 == 63 {
+                    save_state(&state_path, &progress)?;
+                }
             }
             Ok(())
         }));
@@ -23730,6 +25115,9 @@ fn download(peer: &str, output: &Path) -> Result<()> {
         handle
             .join()
             .map_err(|_| anyhow::anyhow!("worker interrompido"))??;
+    }
+    if let Ok(progress) = shared_state.lock() {
+        save_state(&state_path, &progress)?;
     }
     let mut chunk_hashes = Vec::with_capacity(manifest.chunks);
     let mut total = 0u64;
@@ -24300,13 +25688,7 @@ fn security_check(config: Option<&Path>, identity: Option<&Path>) -> Result<()> 
 fn ledger_audit(path: &Path, export: Option<&Path>) -> Result<()> {
     let ledger = load_local_ledger(path)?;
     if let Some(export) = export {
-        let temporary = export.with_extension("json.tmp");
-        write_json(&ledger.events, &temporary)?;
-        #[cfg(unix)]
-        fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))?;
-        fs::rename(&temporary, export)?;
-        #[cfg(unix)]
-        fs::set_permissions(export, fs::Permissions::from_mode(0o600))?;
+        restricted_json(&ledger.events, export)?;
         println!("events_exported: {}", export.display());
     }
     println!(
@@ -24406,10 +25788,8 @@ fn dispute_apply(input: &Path, path: &Path) -> Result<()> {
 }
 
 fn restricted_json<T: Serialize>(value: &T, path: &Path) -> Result<()> {
-    write_json(value, path)?;
-    #[cfg(unix)]
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-    Ok(())
+    let json = serde_json::to_string_pretty(value)? + "\n";
+    write_bytes_atomic_mode(json.as_bytes(), path, true)
 }
 
 fn challenge_create(
@@ -26742,6 +28122,11 @@ mod gui {
 /// Abertura de leigo: duplo clique no executável, sem argumentos.
 /// Sobe o servidor local, cria o que falta e abre a loja no navegador.
 fn open_app(autostart: bool) -> Result<()> {
+    // Atualização pendente (troca negada na vez anterior): aplica
+    // ANTES de subir a loja e reabre já na versão nova.
+    if apply_pending_update() {
+        return Ok(());
+    }
     // No Windows, nada de janela preta: a entrada é a janela gráfica.
     // O banner abaixo só aparece no console (Linux/suporte).
     #[cfg(not(windows))]
@@ -26838,7 +28223,11 @@ fn open_app(autostart: bool) -> Result<()> {
                         Err(_) => {
                             password.zeroize();
                             message_kind = LoginMessageKind::Error;
-                            message = Some("Senha incorreta. Confira e tente de novo.".to_string());
+                            message = Some(if identity_vault_file_damaged(&vault) {
+                                "O arquivo da sua conta está danificado (não é a senha). Não apague nada: restaure o backup da conta ou procure a pasta da conta antiga.".to_string()
+                            } else {
+                                "Senha incorreta. Confira e tente de novo.".to_string()
+                            });
                             continue;
                         }
                     }
@@ -27541,6 +28930,56 @@ mod tests {
             secret: hex::encode([byte; 32]),
             public_key: hex::encode(signing_key.verifying_key().to_bytes()),
         }
+    }
+
+    #[test]
+    fn sync_page_paginates_past_the_have_window() {
+        // Regressão: catálogo maior que a janela do "já tenho" travava
+        // em ~400 itens. Paginar por cursor entrega tudo, sem repetir.
+        let items: Vec<String> = (0..2500).map(|i| format!("item-{i}")).collect();
+        let have = std::collections::HashSet::new();
+        let mut after = std::collections::HashMap::new();
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..10 {
+            let (page, next) =
+                LocalControl::sync_page(&items, &have, "c", Some(&after), 1000, |item| {
+                    sync_digest(item)
+                });
+            for item in page {
+                assert!(seen.insert(item), "item repetido entre páginas");
+            }
+            match next {
+                Some(cursor) => {
+                    let (kind, digest) = cursor.split_once(':').unwrap();
+                    after.insert(kind.to_string(), digest.to_string());
+                }
+                None => break,
+            }
+        }
+        assert_eq!(seen.len(), 2500);
+    }
+
+    #[test]
+    fn p2p_chunk_data_wire_is_base64_and_reads_legacy_array() {
+        let response = P2pChunkResponse {
+            version: "db-p2p/1".into(),
+            session_id: "s".into(),
+            node_id: "n".into(),
+            request_id: "r".into(),
+            content_hash: "c".into(),
+            chunk_index: 0,
+            chunk_hash: "h".into(),
+            data: vec![0_u8, 1, 2, 250, 251, 252],
+            signature: "sig".into(),
+        };
+        let wire = serde_json::to_string(&response).unwrap();
+        assert!(wire.contains("\"data\":\"AAEC+vv8\""), "{wire}");
+        let back: P2pChunkResponse = serde_json::from_str(&wire).unwrap();
+        assert_eq!(back.data, response.data);
+        // Nó antigo mandava array de números: continua legível.
+        let legacy = wire.replace("\"AAEC+vv8\"", "[0,1,2,250,251,252]");
+        let back: P2pChunkResponse = serde_json::from_str(&legacy).unwrap();
+        assert_eq!(back.data, response.data);
     }
 
     #[test]
@@ -29149,7 +30588,11 @@ mod tests {
             serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         tampered.received.get_mut(&0).unwrap()[0] ^= 1;
         write_json(&tampered, &path).unwrap();
-        assert!(P2pChunkAssembler::load(&path).is_err());
+        // Pedaço adulterado é descartado (hash não confere) e fica
+        // faltando pra baixar de novo — não derruba a retomada toda.
+        let salvaged = P2pChunkAssembler::load(&path).unwrap();
+        assert!(salvaged.missing_indices().contains(&0));
+        assert!(salvaged.assemble().is_err());
         let _ = fs::remove_file(path);
     }
 
@@ -29530,7 +30973,10 @@ mod tests {
                 .unwrap();
             staging.write_all(&[0xff]).unwrap();
         }
-        assert!(P2pChunkAssembler::load(&state_path).is_err());
+        // Idem no staging: só o pedaço estragado fica faltando.
+        let salvaged = P2pChunkAssembler::load(&state_path).unwrap();
+        assert!(salvaged.missing_indices().contains(&0));
+        assert!(!salvaged.is_complete());
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -31305,6 +32751,8 @@ mod tests {
         assert!(control.category_known("jogo-de-vectrex"));
         // Sincroniza pra outro nó: categorias aprovadas chegam juntas.
         let other = chat_test_control(&root, "other", &common, &manifest);
+        // Nó com item publicado confirma o fundador antes de adotar.
+        *other.confirmed_founder_adoption.lock().unwrap() = Some(master.public_key.clone());
         let bundle = sync_test_bundle(&control, &master, &other);
         other
             .sync_merge_bundle(bundle, "", &common.secret, true)
@@ -32121,7 +33569,41 @@ mod tests {
         to: &LocalControl,
     ) -> SyncBundle {
         let have: std::collections::HashSet<String> = to.sync_have_digests().into_iter().collect();
-        from.sync_bundle(&have, &identity.secret)
+        from.sync_bundle(&have, None, &identity.secret)
+    }
+
+    #[test]
+    fn impostor_founder_not_adopted_by_node_with_activity() {
+        // Rafael publicou itens mas nunca agiu como ADM: governança
+        // forjada de impostor NÃO é adotada em silêncio; fica pendente
+        // de confirmação com a impressão digital do impostor.
+        let root = std::env::temp_dir().join(format!(
+            "db-impostor-test-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let manifest = manifest_from_bytes("jogo.zip".into(), b"conteudo");
+        let rafael = rendezvous_test_identity(0xc1);
+        let impostor = rendezvous_test_identity(0xc2);
+        let mine = chat_test_control(&root, "mine", &rafael, &manifest);
+        mine.ensure_admin(&rafael.secret).unwrap();
+        let evil = chat_test_control(&root, "evil", &impostor, &manifest);
+        evil.ensure_admin(&impostor.secret).unwrap();
+        let report = mine
+            .sync_merge_bundle(
+                sync_test_bundle(&evil, &impostor, &mine),
+                "127.0.0.1:7000",
+                &rafael.secret,
+                true,
+            )
+            .unwrap();
+        assert_eq!(report.governance, 0);
+        assert_eq!(report.pending_founder_adoption, impostor.public_key);
+        let view = mine.admin_view(&rafael.secret).unwrap();
+        assert_eq!(view["my_role"], "master");
+        assert_eq!(view["master_is_me"], true);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -32156,8 +33638,10 @@ mod tests {
             )
             .unwrap();
 
-        // B (virgem) sincroniza manualmente do master: adota a governança
-        // (fundador reconhecido), vê o item do master com capa na loja.
+        // B sincroniza manualmente do master e confirma o fundador
+        // (tem item publicado, adoção não é silenciosa): adota a
+        // governança, vê o item do master com capa na loja.
+        *control_b.confirmed_founder_adoption.lock().unwrap() = Some(master.public_key.clone());
         let report = control_b
             .sync_merge_bundle(
                 sync_test_bundle(&control_master, &master, &control_b),
@@ -32235,7 +33719,10 @@ mod tests {
             control_master.admin_view(&master.secret).unwrap()["proposals"][0]["status"],
             "applied"
         );
-        // Comum entra depois: adota governança, banimento e catálogo.
+        // Comum entra depois: confirma o fundador e adota governança,
+        // banimento e catálogo.
+        *control_common.confirmed_founder_adoption.lock().unwrap() =
+            Some(master.public_key.clone());
         control_common
             .sync_merge_bundle(
                 sync_test_bundle(&control_master, &master, &control_common),
@@ -32348,7 +33835,7 @@ mod tests {
         assert_eq!(control_server.credit_balance(), 2);
         // Replay do mesmo pacote não duplica.
         let bundle =
-            control_receiver.sync_bundle(&std::collections::HashSet::new(), &receiver.secret);
+            control_receiver.sync_bundle(&std::collections::HashSet::new(), None, &receiver.secret);
         control_server
             .sync_merge_bundle(bundle, "127.0.0.1:7002", &server.secret, false)
             .unwrap();
@@ -32356,7 +33843,7 @@ mod tests {
 
         // Pacote com lixo/forjado: tudo ignorado e contado, nada quebra.
         let mut garbage =
-            control_receiver.sync_bundle(&std::collections::HashSet::new(), &receiver.secret);
+            control_receiver.sync_bundle(&std::collections::HashSet::new(), None, &receiver.secret);
         garbage.catalog = (0..6)
             .map(|index| {
                 let mut record = garbage.catalog[0].clone();
@@ -32842,7 +34329,7 @@ mod tests {
 
         // Perfil sincroniza pra outro nó pelo pacote (nick + foto).
         let control_b = chat_test_control(&root, "other", &other, &manifest);
-        let bundle = control.sync_bundle(&std::collections::HashSet::new(), &me.secret);
+        let bundle = control.sync_bundle(&std::collections::HashSet::new(), None, &me.secret);
         assert_eq!(bundle.profiles.len(), 1);
         let report = control_b
             .sync_merge_bundle(bundle, "127.0.0.1:7001", &other.secret, false)
@@ -33008,7 +34495,7 @@ mod tests {
         // Outro computador que recebe a saída assinada também apaga o
         // selo; saída forjada é recusada.
         let other = chat_test_control(&root, "other", &beneficiary_a, &manifest);
-        let bundle = control.sync_bundle(&std::collections::HashSet::new(), &helper.secret);
+        let bundle = control.sync_bundle(&std::collections::HashSet::new(), None, &helper.secret);
         assert_eq!(bundle.help_attestations.len(), 10);
         assert_eq!(bundle.help_optouts.len(), 1);
         let report = other
@@ -33140,6 +34627,7 @@ mod tests {
         forged_bundle.requests[0].title = "título trocado por outro".into();
         forged_bundle.comments[0].body = "comentário trocado".into();
         forged_bundle.collections[0].title = "coleção trocada".into();
+        *control_b.confirmed_founder_adoption.lock().unwrap() = Some(author.public_key.clone());
         let report = control_b
             .sync_merge_bundle(forged_bundle, "127.0.0.1:7000", &other.secret, true)
             .unwrap();
@@ -33777,6 +35265,206 @@ mod tests {
     }
 
     #[test]
+    fn staged_swap_retries_when_access_denied_then_succeeds() {
+        // Antivírus segurando o exe novo por uns instantes (os error
+        // 5 do Rafael): tenta de novo com espera e a troca completa.
+        let base = std::env::temp_dir().join(format!("db-swap-retry-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let target = base.join("DB Universal.exe");
+        fs::write(&target, b"programa-antigo").unwrap();
+        let staged = update_sidecar_path(&base, "novo");
+        let killed_extra = std::cell::Cell::new(false);
+        let mut denied_left = 2;
+        let mut attempts = 0;
+        let outcome = stage_program_swap_with(
+            b"programa-novo",
+            &target,
+            false,
+            &[0, 0, 0],
+            &mut |from, to| {
+                if from == staged.as_path() && to == target.as_path() {
+                    attempts += 1;
+                    if denied_left > 0 {
+                        denied_left -= 1;
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "Acesso negado. (os error 5)",
+                        ));
+                    }
+                }
+                fs::rename(from, to)
+            },
+            &|_| killed_extra.set(true),
+        )
+        .unwrap();
+        assert_eq!(outcome, ProgramSwap::Done);
+        assert_eq!(attempts, 3, "negou 2 vezes, conseguiu na 3ª");
+        assert!(killed_extra.get(), "cópia extra é encerrada antes da troca");
+        assert_eq!(fs::read(&target).unwrap(), b"programa-novo");
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn staged_swap_denied_becomes_pending_and_applies_on_open() {
+        // Acesso negado persistente ao colocar o novo no lugar:
+        // rollback mantém a versão atual, a nova fica pendente ao
+        // lado e entra na próxima abertura, antes da loja.
+        let base =
+            std::env::temp_dir().join(format!("db-swap-pending-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let target = base.join("DB Universal.exe");
+        fs::write(&target, b"programa-antigo").unwrap();
+        let staged = update_sidecar_path(&base, "novo");
+        let pending = update_sidecar_path(&base, "pendente");
+        let old = update_sidecar_path(&base, "antigo");
+        // Programa novo "de verdade" pra sanidade da abertura.
+        let mut new_program = vec![b'n'; 100_001];
+        if cfg!(windows) {
+            new_program[..2].copy_from_slice(b"MZ");
+        } else {
+            new_program[..4].copy_from_slice(b"\x7fELF");
+        }
+        let outcome = stage_program_swap_with(
+            &new_program,
+            &target,
+            false,
+            &[0, 0],
+            &mut |from, to| {
+                if from == staged.as_path() && to == target.as_path() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "Acesso negado. (os error 5)",
+                    ));
+                }
+                fs::rename(from, to)
+            },
+            &|_| {},
+        )
+        .unwrap();
+        assert_eq!(outcome, ProgramSwap::Pending);
+        // Rollback intacto: versão atual no lugar, reserva consumida.
+        assert_eq!(fs::read(&target).unwrap(), b"programa-antigo");
+        assert!(!old.exists());
+        assert_eq!(fs::read(&pending).unwrap(), new_program);
+
+        // Próxima abertura: aplica a pendente e reabre na nova.
+        let spawned = std::cell::Cell::new(false);
+        let applied = apply_pending_update_with(
+            &target,
+            &[0],
+            &mut |from, to| fs::rename(from, to),
+            &|_| {},
+            &|exe| {
+                assert_eq!(exe, target.as_path());
+                spawned.set(true);
+                Ok(())
+            },
+        );
+        assert_eq!(applied, PendingUpdate::Applied);
+        assert!(spawned.get());
+        assert_eq!(fs::read(&target).unwrap(), new_program);
+        assert!(!pending.exists());
+        assert_eq!(fs::read(&old).unwrap(), b"programa-antigo");
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn staged_swap_denied_preparing_also_becomes_pending() {
+        // Negado já ao renomear o exe em uso pra reserva (cópia
+        // extra segurando): pendente ao lado, atual intacta.
+        let base =
+            std::env::temp_dir().join(format!("db-swap-pending-first-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let target = base.join("DB Universal.exe");
+        fs::write(&target, b"programa-antigo").unwrap();
+        let old = update_sidecar_path(&base, "antigo");
+        let pending = update_sidecar_path(&base, "pendente");
+        let outcome = stage_program_swap_with(
+            b"programa-novo",
+            &target,
+            false,
+            &[0],
+            &mut |from, to| {
+                if from == target.as_path() && to == old.as_path() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "Acesso negado. (os error 5)",
+                    ));
+                }
+                fs::rename(from, to)
+            },
+            &|_| {},
+        )
+        .unwrap();
+        assert_eq!(outcome, ProgramSwap::Pending);
+        assert_eq!(fs::read(&target).unwrap(), b"programa-antigo");
+        assert_eq!(fs::read(&pending).unwrap(), b"programa-novo");
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn apply_pending_denied_keeps_old_and_pending() {
+        // Abertura também negada: abre a versão atual e a pendente
+        // continua ao lado pra próxima tentativa (sem laço, sem
+        // perder nenhuma das duas).
+        let base = std::env::temp_dir().join(format!(
+            "db-apply-pending-denied-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let target = base.join("DB Universal.exe");
+        fs::write(&target, b"programa-antigo").unwrap();
+        let pending = update_sidecar_path(&base, "pendente");
+        let mut new_program = vec![b'n'; 100_001];
+        if cfg!(windows) {
+            new_program[..2].copy_from_slice(b"MZ");
+        } else {
+            new_program[..4].copy_from_slice(b"\x7fELF");
+        }
+        fs::write(&pending, &new_program).unwrap();
+        let applied = apply_pending_update_with(
+            &target,
+            &[0],
+            &mut |from, to| {
+                if from == pending.as_path() && to == target.as_path() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "Acesso negado. (os error 5)",
+                    ));
+                }
+                fs::rename(from, to)
+            },
+            &|_| {},
+            &|_| panic!("não pode reabrir se a troca foi negada"),
+        );
+        assert_eq!(applied, PendingUpdate::KeptOld);
+        assert_eq!(fs::read(&target).unwrap(), b"programa-antigo");
+        assert_eq!(fs::read(&pending).unwrap(), new_program);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn extra_copy_selection_never_includes_current_instance() {
+        let target = PathBuf::from("/pasta/DB Universal.exe");
+        let candidates = vec![
+            (10, target.clone()),
+            (11, target.clone()),
+            (12, PathBuf::from("/outra/DB Universal.exe")),
+        ];
+        assert_eq!(extra_copy_pids(&candidates, &target, 10), vec![11]);
+        assert!(is_access_denied(&std::io::Error::from_raw_os_error(5)));
+        assert!(is_access_denied(&std::io::Error::from_raw_os_error(32)));
+        assert!(!is_access_denied(&std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "sumiu"
+        )));
+    }
+
+    #[test]
     fn community_sync_bundle_backward_compat() {
         // Pacote antigo, sem os campos da comunidade, continua aceito;
         // campo futuro desconhecido é ignorado (nó antigo com pacote novo).
@@ -33869,5 +35557,388 @@ mod tests {
         assert!(validate_new_password("curta", "curta").is_err());
         assert!(validate_new_password("senha-longa-o-bastante", "outra-senha-longa").is_err());
         assert!(validate_new_password("senha-longa-o-bastante", "senha-longa-o-bastante").is_ok());
+    }
+
+    #[test]
+    fn audit2_fuzz_replay_clock_corruption_and_flood() {
+        // Fuzz na URL: "%" seguido de multibyte não entra em panic
+        // (antes: 32 pedidos vazavam o contador e matavam o nó).
+        assert_eq!(percent_decode("%1éé"), "%1éé");
+        assert_eq!(
+            query_value("content_hash=%1é&x=%41", "x").as_deref(),
+            Some("A")
+        );
+        assert_eq!(percent_decode("%zz%2"), "%zz%2");
+        // Vaga de conexão volta mesmo com panic na thread.
+        let counter = Arc::new(AtomicUsize::new(1));
+        let slot_counter = Arc::clone(&counter);
+        let panicked = thread::spawn(move || {
+            let _slot = ConnectionSlot(slot_counter);
+            panic!("fuzz");
+        })
+        .join();
+        assert!(panicked.is_err());
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+
+        let root = std::env::temp_dir().join(format!(
+            "db-audit2-test-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        fs::create_dir_all(&root).unwrap();
+
+        // Escrita concorrente no mesmo estado: arquivo final íntegro
+        // (um dos valores) e reserva ".bak" legível.
+        let state_path = root.join("estado.json");
+        let writers: Vec<_> = (0..8)
+            .map(|writer| {
+                let path = state_path.clone();
+                thread::spawn(move || {
+                    for round in 0..20 {
+                        write_json_atomic(
+                            &serde_json::json!({"writer": writer, "round": round, "blob": "x".repeat(5000)}),
+                            &path,
+                        )
+                        .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        let final_value: serde_json::Value =
+            serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+        assert!(final_value["writer"].as_u64().unwrap() < 8);
+        let backup: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join("estado.json.bak")).unwrap()).unwrap();
+        assert!(backup["writer"].as_u64().unwrap() < 8);
+
+        // Estado truncado na queda: recupera do ".bak" e guarda o
+        // corrompido ao lado em vez de descartar em silêncio.
+        fs::write(&state_path, b"{\"writer\": 3, \"rou").unwrap();
+        let recovered: serde_json::Value = read_state_json(&state_path).unwrap();
+        assert!(recovered["writer"].as_u64().unwrap() < 8);
+        assert!(fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .any(|entry| entry.file_name().to_string_lossy().contains(".corrompido-")));
+        // Principal restaurado a partir da reserva.
+        let restored: serde_json::Value =
+            serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+        assert_eq!(restored, recovered);
+
+        // Identidade danificada: erro claro e arquivo intacto (não
+        // vira identidade nova por cima).
+        let identity_path = root.join("identity.json");
+        fs::write(&identity_path, b"{\"secret\": \"abc").unwrap();
+        assert!(load_identity(&identity_path).is_err());
+        assert_eq!(fs::read(&identity_path).unwrap(), b"{\"secret\": \"abc");
+        // Cofre truncado é dano, não senha errada.
+        let vault_path = root.join("master-identity.vault");
+        let identity = rendezvous_test_identity(0x51);
+        let vault = encrypt_identity_vault(&identity, "senha-longa-o-bastante").unwrap();
+        write_json(&vault, &vault_path).unwrap();
+        assert!(!identity_vault_file_damaged(&vault_path));
+        let bytes = fs::read(&vault_path).unwrap();
+        fs::write(&vault_path, &bytes[..bytes.len() / 2]).unwrap();
+        assert!(identity_vault_file_damaged(&vault_path));
+
+        // Relógio torto / revisão absurda: capa e perfil com revisão
+        // infinita ou hora futura extrema são recusados (não travam
+        // o dono pra sempre).
+        let mut meta = ItemMeta {
+            version: "db-item-meta/1".into(),
+            content_hash: hex_hash(hash(b"item")),
+            publisher: identity.public_key.clone(),
+            node_id: identity.node_id.clone(),
+            description: "oi".into(),
+            category: None,
+            cover_hash: None,
+            cover_media_type: None,
+            cover_size: None,
+            revision: u64::MAX,
+            updated_at: now_secs(),
+            signature: String::new(),
+        };
+        meta.signature = sign_with(&identity.secret, &item_meta_payload(&meta)).unwrap();
+        assert!(verify_item_meta(&meta).is_err());
+        meta.revision = 2;
+        meta.updated_at = now_secs() + 10 * 365 * 86_400;
+        meta.signature = sign_with(&identity.secret, &item_meta_payload(&meta)).unwrap();
+        assert!(verify_item_meta(&meta).is_err());
+        meta.updated_at = now_secs();
+        meta.signature = sign_with(&identity.secret, &item_meta_payload(&meta)).unwrap();
+        assert!(verify_item_meta(&meta).is_ok());
+
+        // Edição simultânea (mesma revisão): os dois nós convergem
+        // pra mesma versão, chegue ela na ordem que chegar.
+        let author = rendezvous_test_identity(0x52);
+        let make_collection = |title: &str| {
+            sign_collection(
+                Collection {
+                    version: "db-collection/1".into(),
+                    id: hex_hash(hash(b"colecao-audit2")),
+                    author: author.public_key.clone(),
+                    node_id: author.node_id.clone(),
+                    title: title.into(),
+                    description: String::new(),
+                    items: vec![],
+                    category_filter: None,
+                    created_at: now_secs(),
+                    updated_at: now_secs(),
+                    revision: 2,
+                    deleted: false,
+                    signature: String::new(),
+                },
+                &author.secret,
+            )
+            .unwrap()
+        };
+        // Mesmo id (created_at/autor iguais na revisão 1 de origem):
+        let mut first = make_collection("versão A");
+        let mut second = make_collection("versão B");
+        second.id = first.id.clone();
+        second.signature = sign_with(&author.secret, &collection_payload(&second)).unwrap();
+        first.signature = sign_with(&author.secret, &collection_payload(&first)).unwrap();
+        let mut store_a = CommunityStore::default();
+        merge_collection(&mut store_a, first.clone()).unwrap();
+        merge_collection(&mut store_a, second.clone()).unwrap();
+        let mut store_b = CommunityStore::default();
+        merge_collection(&mut store_b, second).unwrap();
+        merge_collection(&mut store_b, first).unwrap();
+        assert_eq!(
+            store_a.collections[0].title, store_b.collections[0].title,
+            "nós divergiram na mesma revisão"
+        );
+
+        // Proposta inundada: votos demais ou validade de anos fora.
+        let mut proposal = AdminProposal {
+            version: "db-admin-proposal/1".into(),
+            proposal_id: String::new(),
+            kind: "add_category".into(),
+            title: "Nova categoria: X".into(),
+            details: String::new(),
+            member_id: None,
+            member_key: None,
+            content_hash: None,
+            reason: None,
+            new_threshold: None,
+            new_rules: None,
+            category_id: Some("categoria-x".into()),
+            category_label: Some("Categoria X".into()),
+            category_short: Some("X".into()),
+            created_at: now_secs(),
+            expires_at: now_secs() + 365 * 86_400,
+            proposer: author.public_key.clone(),
+            signature: String::new(),
+            votes: vec![],
+            status: "open".into(),
+            decided_at: None,
+            decision_note: None,
+        };
+        proposal.proposal_id = hex_hash(hash(&admin_proposal_payload(&proposal).unwrap()));
+        proposal.signature =
+            sign_with(&author.secret, &admin_proposal_payload(&proposal).unwrap()).unwrap();
+        assert!(validate_admin_proposal_signatures(&proposal).is_err());
+        proposal.expires_at = now_secs() + 14 * 86_400;
+        proposal.proposal_id = hex_hash(hash(&admin_proposal_payload(&proposal).unwrap()));
+        proposal.signature =
+            sign_with(&author.secret, &admin_proposal_payload(&proposal).unwrap()).unwrap();
+        assert!(validate_admin_proposal_signatures(&proposal).is_ok());
+        proposal.votes = (0..257)
+            .map(|_| CouncilVote {
+                voter: author.public_key.clone(),
+                approve: true,
+                signature: "00".repeat(64),
+            })
+            .collect();
+        assert!(validate_admin_proposal_signatures(&proposal).is_err());
+
+        // Banlist com validade infinita e tombstone do futuro fora.
+        let banlist = sign_banlist(
+            BanList {
+                version: "db-banlist/1".into(),
+                banned: vec![],
+                issued_at: now_secs(),
+                expires_at: u64::MAX / 2,
+                signer: author.public_key.clone(),
+                signature: String::new(),
+            },
+            &author.secret,
+        )
+        .unwrap();
+        assert!(validate_banlist(&banlist, now_secs()).is_err());
+        let mut tombstone = Tombstone {
+            version: "db-tombstone/1".into(),
+            tombstone_id: String::new(),
+            policy_id: "db-admin".into(),
+            content_hash: hex_hash(hash(b"item")),
+            reason: "apagado".into(),
+            created_at: now_secs() + 365 * 86_400,
+            signer: author.public_key.clone(),
+            signature: String::new(),
+        };
+        tombstone.tombstone_id = tombstone_id(&tombstone);
+        tombstone.signature = sign_with(&author.secret, &tombstone_payload(&tombstone)).unwrap();
+        assert!(verify_tombstone(&tombstone).is_err());
+
+        // Download: estado morto, staging com pedaços bons reaproveita;
+        // um pedaço ruim não derruba os outros.
+        let data: Vec<u8> = (0..(CHUNK_SIZE * 2 + 100))
+            .map(|i| (i % 253) as u8)
+            .collect();
+        let manifest = manifest_from_bytes("grande.bin".into(), &data);
+        let download_state = root.join("grande.p2p.state.json");
+        let staging = p2p_staging_path(&download_state);
+        fs::write(&staging, &data).unwrap();
+        fs::write(&download_state, b"{truncado").unwrap();
+        let recovered = P2pChunkAssembler::recover_from_staging(
+            manifest.content_hash.clone(),
+            manifest.chunk_hashes.clone(),
+            manifest.size,
+            staging.clone(),
+        )
+        .unwrap();
+        assert!(recovered.is_complete());
+        assert_eq!(recovered.verify_complete().unwrap(), manifest.size);
+        // Estraga o pedaço do meio: só ele fica faltando.
+        let mut damaged = data.clone();
+        damaged[CHUNK_SIZE + 10] ^= 0xff;
+        fs::write(&staging, &damaged).unwrap();
+        let partial = P2pChunkAssembler::recover_from_staging(
+            manifest.content_hash.clone(),
+            manifest.chunk_hashes.clone(),
+            manifest.size,
+            staging,
+        )
+        .unwrap();
+        assert_eq!(partial.missing_indices(), vec![1]);
+
+        // Quadro Firebase inundado: anúncio legítimo continua achável
+        // atrás de 1500 forjados.
+        let legit =
+            make_rendezvous_announcement(&identity, vec!["203.0.113.9:7001".to_string()], vec![])
+                .unwrap();
+        let mut board = serde_json::Map::new();
+        for index in 0..1500 {
+            board.insert(
+                hex_hash(hash(format!("forjado-{index}").as_bytes())),
+                serde_json::json!({"version": "db-rendezvous/1", "lixo": index}),
+            );
+        }
+        board.insert(
+            identity.node_id.clone(),
+            serde_json::to_value(&legit).unwrap(),
+        );
+        let peers = parse_firebase_board(
+            &serde_json::Value::Object(board).to_string(),
+            None,
+            "outro-no",
+        );
+        assert!(
+            peers.iter().any(|peer| peer.address == "203.0.113.9:7001"),
+            "anúncio legítimo sumiu atrás da inundação"
+        );
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn audit2_sync_flood_quota_and_deferred_persist() {
+        let root = std::env::temp_dir().join(format!(
+            "db-audit2-sync-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let package = root.join("data").join("package");
+        fs::create_dir_all(package.join("chunks")).unwrap();
+        let manifest = manifest_from_bytes("jogo.zip".into(), b"conteudo");
+        let identity = load_identity(&root.join("identity.json")).unwrap();
+        let control = LocalControl::new(
+            &package,
+            manifest,
+            availability_from_manifest(&manifest_from_bytes("jogo.zip".into(), b"conteudo")),
+            None,
+            &identity.node_id,
+            &identity.public_key,
+        );
+        // Um único proponente inundando pedidos de categoria: só a
+        // cota aberta entra; o resto é recusado sem crescer o estado.
+        let spammer = rendezvous_test_identity(0x53);
+        let proposals: Vec<AdminProposal> = (0..8)
+            .map(|index| {
+                let mut proposal = AdminProposal {
+                    version: "db-admin-proposal/1".into(),
+                    proposal_id: String::new(),
+                    kind: "add_category".into(),
+                    title: format!("Nova categoria: Spam {index}"),
+                    details: String::new(),
+                    member_id: None,
+                    member_key: None,
+                    content_hash: None,
+                    reason: None,
+                    new_threshold: None,
+                    new_rules: None,
+                    category_id: Some(format!("spam-{index}")),
+                    category_label: Some(format!("Spam {index}")),
+                    category_short: Some(format!("S{index}")),
+                    created_at: now_secs(),
+                    expires_at: now_secs() + 14 * 86_400,
+                    proposer: spammer.public_key.clone(),
+                    signature: String::new(),
+                    votes: vec![],
+                    status: "open".into(),
+                    decided_at: None,
+                    decision_note: None,
+                };
+                proposal.proposal_id = hex_hash(hash(&admin_proposal_payload(&proposal).unwrap()));
+                proposal.signature =
+                    sign_with(&spammer.secret, &admin_proposal_payload(&proposal).unwrap())
+                        .unwrap();
+                proposal
+            })
+            .collect();
+        let bundle = SyncBundle {
+            version: "db-sync/1".into(),
+            from_node_id: spammer.node_id.clone(),
+            from_public_key: spammer.public_key.clone(),
+            generated_at: now_secs(),
+            admin: SyncAdmin {
+                proposals,
+                ..SyncAdmin::default()
+            },
+            catalog: vec![],
+            metas: vec![],
+            banlist: None,
+            chat: ChatSyncBundle::default(),
+            receipts: vec![],
+            ratings: vec![],
+            help_attestations: vec![],
+            help_optouts: vec![],
+            profiles: vec![],
+            requests: vec![],
+            fulfillments: vec![],
+            collections: vec![],
+            comments: vec![],
+            next: vec![],
+        };
+        let report = control
+            .sync_merge_bundle(bundle, "", &identity.secret, false)
+            .unwrap();
+        assert_eq!(report.proposals, 5, "cota de categoria por proponente");
+        assert!(!persist_deferred(), "persistência adiada vazou da rodada");
+        let stored = control
+            .admin
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|state| state.proposals.len())
+            .unwrap_or(0);
+        assert_eq!(stored, 5);
+        // Estado gravado no fim da rodada (flush), legível do disco.
+        let on_disk: AdminState = read_state_json(&root.join("data").join(ADMIN_FILE)).unwrap();
+        assert_eq!(on_disk.proposals.len(), 5);
+        fs::remove_dir_all(root).unwrap();
     }
 }

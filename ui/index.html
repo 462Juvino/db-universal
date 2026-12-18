@@ -560,7 +560,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0d1015;border:1px so
    <div id="detailArea"></div>
   </div></section>
 
-  <section class="screen" id="biblioteca" data-screen="biblioteca"><div class="screen-inner"><div class="screen-head"><div><h2>Minha biblioteca</h2><p>Arquivos guardados neste computador e downloads desta tela.</p></div></div>
+  <section class="screen" id="biblioteca" data-screen="biblioteca"><div class="screen-inner"><div class="screen-head"><div><h2>Minha biblioteca</h2><p>Arquivos guardados neste computador e downloads desta tela.</p><p id="roleBadge" class="meta"></p></div></div>
     <div id="library"></div></div></section>
   <section class="screen" id="adicionar" data-screen="adicionar"><div class="screen-inner"><div class="screen-head"><div><h2>Adicionar um arquivo ou pasta</h2><p>São 3 passos: escolher, caprichar se quiser e apertar o botão de subir. Escolher ainda não publica nada.</p></div></div>
     <div class="drop" id="dropZone">
@@ -1126,7 +1126,7 @@ function drawLibrary(){
  const item=libItems.find(x=>x.content_hash===selectedLibrary);
  const k=itemKind(item);
  box.innerHTML=`<div class="lib-layout">
-  <div class="lib-list">${libItems.map(x=>`<button type="button" class="lib-item ${x.content_hash===selectedLibrary?"active":""}" data-lib-item="${x.content_hash}">
+  <div class="lib-list">${libItems.slice(0,200).map(x=>`<button type="button" class="lib-item ${x.content_hash===selectedLibrary?"active":""}" data-lib-item="${x.content_hash}">
     <span class="lib-thumb">${x.cover_url?`<img src="${esc(endpoint+x.cover_url)}" alt="" loading="lazy" onerror="this.remove()">`:kindIcon(itemKind(x).icon,20)}</span>
     <span><span class="t">${esc(prettyName(x.title))}</span><br><span class="s">${bytes(x.size)} · ${itemKind(x).label}</span></span>
    </button>`).join("")}</div>
@@ -1168,11 +1168,14 @@ function drawStoreExtras(list,searching){
   <div class="row-scroll">${l.slice(0,12).map(x=>cardHtml(x)).join("")}</div></div>`).join("")+collectionsRowHtml();
  allHead.innerHTML=`<h3>Todos os itens</h3><span>${list.length} item(ns)</span>`;
 }
+let catalogShown=120;
 function draw(){
  const q=$("#search").value.trim().toLowerCase(),cat=$("#categoryFilter")?$("#categoryFilter").value:"";
  let list=items.filter(x=>(!cat||x.category===cat)&&(x.title.toLowerCase().includes(q)||(x.description||"").toLowerCase().includes(q)||(x.category_label||"").toLowerCase().includes(q)));
  const sort=$("#sort").value;list.sort((a,b)=>sort==="size"?b.size-a.size:sort==="ready"?b.availability_percent-a.availability_percent:sort==="rating"?((b.rating_average||0)-(a.rating_average||0)||(b.rating_count||0)-(a.rating_count||0)):sort==="downloads"?(b.downloads||0)-(a.downloads||0):a.title.localeCompare(b.title,"pt-BR"));
- $("#catalog").innerHTML=list.length?list.map(x=>cardHtml(x)).join(""):`<div class="empty"><strong>${items.length?"Nada com esse nome":"Nenhum arquivo ainda"}</strong>${items.length?"Tente outra busca.":"Adicione o primeiro arquivo na área Adicionar — leva menos de um minuto."}</div>`;
+ const shown=list.slice(0,catalogShown);
+ $("#catalog").innerHTML=list.length?shown.map(x=>cardHtml(x)).join("")+(list.length>shown.length?`<div class="empty"><strong>Mostrando ${shown.length} de ${list.length} itens</strong>Use a busca pra achar mais rápido, ou<button type="button" id="catalogMore" style="margin-left:8px">Mostrar mais</button></div>`:""):`<div class="empty"><strong>${items.length?"Nada com esse nome":"Nenhum arquivo ainda"}</strong>${items.length?"Tente outra busca.":"Adicione o primeiro arquivo na área Adicionar — leva menos de um minuto."}</div>`;
+ const more=$("#catalogMore");if(more)more.onclick=()=>{catalogShown+=240;draw()};
  drawStoreExtras(list,!!q||!!cat);
  drawLibrary();
  if(detailHash&&document.querySelector('[data-screen="detalhe"]').classList.contains("active"))drawDetail();
@@ -1218,18 +1221,37 @@ async function runDownload(hash){
  try{
   const manifest=await getJson("/api/v1/manifest?content_hash="+encodeURIComponent(hash));
   d.total=manifest.chunks;
+  // Quatro pedaços em voo ao mesmo tempo (um por vez desperdiçava a
+  // conexão), gravando sempre em ordem. Pausar para de buscar; o que
+  // já chegou em ordem é gravado e o resto busca de novo ao continuar.
+  const buffered=new Map();let fetchNext=d.next;const inFlight=new Map();let lastDraw=0;
+  const launch=()=>{
+   while(!d.paused&&fetchNext<manifest.chunks&&inFlight.size<4){
+    const index=fetchNext++;
+    inFlight.set(index,(async()=>{
+     const r=await fetch(endpoint+"/api/v1/chunks/"+index+"?content_hash="+encodeURIComponent(hash),{cache:"no-store"});
+     if(!r.ok)throw new Error(r.status===503?"O compartilhamento está pausado neste computador. Aperte “Continuar tudo” no topo.":"Não consegui baixar um pedaço (erro "+r.status+").");
+     const part=await r.arrayBuffer();
+     const actual=await sha256Hex(part);
+     if(actual&&manifest.chunk_hashes[index]&&actual!==manifest.chunk_hashes[index])throw new Error("Um pedaço veio diferente do esperado e foi recusado. Tente de novo.");
+     return part;
+    })());
+   }
+  };
   while(d.next<manifest.chunks){
-   if(d.paused){d.running=false;draw();return}
-   const r=await fetch(endpoint+"/api/v1/chunks/"+d.next+"?content_hash="+encodeURIComponent(hash),{cache:"no-store"});
-   if(!r.ok)throw new Error(r.status===503?"O compartilhamento está pausado neste computador. Aperte “Continuar tudo” no topo.":"Não consegui baixar um pedaço (erro "+r.status+").");
-   const part=await r.arrayBuffer();
-   const actual=await sha256Hex(part);
-   if(actual&&manifest.chunk_hashes[d.next]&&actual!==manifest.chunk_hashes[d.next])throw new Error("Um pedaço veio diferente do esperado e foi recusado. Tente de novo.");
-   if(d.folder)await feedFolder(d,new Uint8Array(part));else if(d.writable)await d.writable.write(part);else d.parts[d.next]=part;
-   d.next++;d.bytes+=part.byteLength;
-   if(d.delayMs)await new Promise(r=>setTimeout(r,d.delayMs));
-   const now=Date.now();if(now-d.at>=500){downloadRate=d.bytes*1000/(now-d.at);d.bytes=0;d.at=now;$("#downloadValue").textContent=rate(downloadRate)}
-   draw();
+   launch();
+   if(!inFlight.size){d.running=false;draw();return} // pausado
+   const [index,part]=await Promise.race([...inFlight.entries()].map(([i,p])=>p.then(part=>[i,part])));
+   inFlight.delete(index);buffered.set(index,part);
+   while(buffered.has(d.next)){
+    const ready=buffered.get(d.next);buffered.delete(d.next);
+    if(d.folder)await feedFolder(d,new Uint8Array(ready));else if(d.writable)await d.writable.write(ready);else d.parts[d.next]=ready;
+    d.next++;d.bytes+=ready.byteLength;
+    if(d.delayMs)await new Promise(r=>setTimeout(r,d.delayMs));
+   }
+   const now=Date.now();
+   if(now-d.at>=500){downloadRate=d.bytes*1000/(now-d.at);d.bytes=0;d.at=now;$("#downloadValue").textContent=rate(downloadRate)}
+   if(now-lastDraw>=500){lastDraw=now;draw()}
   }
   if(d.folder){await feedFolder(d,new Uint8Array(0),true)}
   else if(d.writable){await d.writable.close();d.writable=null}
@@ -1572,9 +1594,10 @@ $("#proLeave").onclick=async()=>{
 
 async function refresh(showError=false){
  try{
-  const [catalog,status,credits,admin,chat,community]=await Promise.all([getJson("/api/v1/catalog"),getJson("/local/v1/status"),getJson("/local/v1/credits").catch(()=>null),getJson("/local/v1/admin").catch(()=>null),getJson("/local/v1/chat").catch(()=>null),getJson("/local/v1/community").catch(()=>null)]);
+  const [catalog,status,credits,admin,chat,community]=await Promise.all([getJson("/local/v1/catalog"),getJson("/local/v1/status"),getJson("/local/v1/credits").catch(()=>null),getJson("/local/v1/admin").catch(()=>null),getJson("/local/v1/chat").catch(()=>null),getJson("/local/v1/community").catch(()=>null)]);
   if(chat){chatData=chat;drawChat()}
   adminData=admin;drawAdmin();loadReplication();loadPro();
+  const rb=$("#roleBadge");if(rb)rb.textContent=admin?(admin.my_role==="master"?"👑 Você é o ADM fundador":admin.my_role==="adm"?"🗳️ Você é ADM do conselho":"Usuário comum"):"";
   items=Array.isArray(catalog.items)?catalog.items:[];localStatus=status;
   if(community)communityData=community;
   draw();drawStatus();drawCommunity();drawBackupBanner();hideNotice();
@@ -1585,7 +1608,8 @@ async function refresh(showError=false){
    $("#creditEntries").innerHTML=credits.entries.length?credits.entries.map(e=>`<p style="margin:6px 0">${e.kind==="earn"?"＋":"−"} ${e.amount} crédito(s) — ${esc(e.reason)}${e.origin?" · recibo de "+esc(e.origin)+"…":""} <span class="meta">${new Date(e.created_at*1000).toLocaleString("pt-BR")}</span></p>`).join(""):"<p>Nenhum movimento ainda. Deixe o programa aberto compartilhando para começar a ganhar.</p>";
   }
   $("#advancedSummary").textContent="Programa ligado há "+Math.floor(status.uptime_secs/60)+" min · "+status.shared_files+" arquivo(s) compartilhado(s) · total enviado nesta sessão: "+bytes(status.uploaded_bytes)+".";
-  $("#advancedData").textContent=JSON.stringify({catalogo:items,status_local:status},null,2);
+  if(document.querySelector('[data-screen="meupc"]')?.classList.contains("active"))
+   $("#advancedData").textContent=JSON.stringify({catalogo:items,status_local:status},null,2);
  }catch(e){
   $("#statusDot").className="dot off";$("#statusText").textContent="Programa não encontrado";
   $("#pauseButton").disabled=true;
@@ -1594,7 +1618,9 @@ async function refresh(showError=false){
  }
 }
 $("#refresh").onclick=()=>refresh(true);
-$("#search").oninput=draw;$("#sort").onchange=draw;if($("#categoryFilter"))$("#categoryFilter").onchange=draw;
+let searchTimer=null;
+$("#search").oninput=()=>{clearTimeout(searchTimer);searchTimer=setTimeout(()=>{catalogShown=120;draw()},120)};
+$("#sort").onchange=()=>{catalogShown=120;draw()};if($("#categoryFilter"))$("#categoryFilter").onchange=()=>{catalogShown=120;draw()};
 $("#pauseButton").onclick=async()=>{
  try{
   const pausing=!localStatus?.paused;
@@ -1898,6 +1924,9 @@ async function uploadSource(file){
   }
   const data=await r.json().catch(()=>({}));
   if(!r.ok)throw new Error(data.error||("erro "+r.status));
+  // Erro sem avançar (ex.: disco cheio): para e avisa, sem repetir a
+  // mesma parte pra sempre. O envio fica guardado no programa.
+  if(data.error&&data.received===currentUpload.offset)throw new Error(data.error);
   currentUpload.offset=data.received;show();
  }
  if(currentUpload.cancelled){notice("Envio de “"+file.name+"” cancelado e o que tinha sido enviado foi limpo.","");return null}

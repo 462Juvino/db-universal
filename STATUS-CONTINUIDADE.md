@@ -1,5 +1,71 @@
 # DB Universal — Status de Continuidade
 
+## 2026-12-18 — v0.5.11 (não publicada) — performance + defesa 2 + troca de exe + ADM
+- Performance (números no relatório da bateria, harness em
+  target/perf/): catálogo 5.000 itens 104s→142ms, chat 13,4s→29ms,
+  sync travado em 401→5.001 itens em 1,3s, download P2P 13→46 MiB/s.
+- Defesa 2ª rodada: ver entrada abaixo.
+- Atualização com acesso negado (os error 5 no PC do Rafael): retry
+  com espera, encerra cópia extra do mesmo exe, pendente aplicado na
+  próxima abertura antes da loja, rollback mantido, mensagem de pasta
+  protegida. Testes staged_swap_*/apply_pending_*/extra_copy_*.
+- ADM não reconhecido: causa era a tela buscar /api/v1/catalog, que
+  zera can_delete/can_edit_meta; nova rota local /local/v1/catalog com
+  flags (pública continua zerada), selo "Você é o ADM fundador" na
+  Biblioteca, posse do registro próprio pela data do manifesto,
+  master elegível também em modo conselho. Blindagem: nó com
+  atividade (publicou/guardou/chat) nunca adota outro fundador em
+  silêncio — fica pending_founder_adoption até confirmação explícita
+  da impressão digital (POST /local/v1/sync confirm_founder_adoption).
+  Teste impostor_founder_not_adopted_by_node_with_activity.
+- cargo test 121/121 esperado (120 + impostor), JS ok, fmt ok.
+  NÃO publicado; próxima release precisa ser v0.5.11.
+
+## 2026-12-18 — DEFESA 2ª rodada adversarial (sem subir versão, não publicado)
+- Vetores novos: fuzz das portas, replay, relógio torto, disco cheio,
+  queda no meio da escrita, edição simultânea, inundação, Firebase.
+- GRAVE provado ao vivo e corrigido: `GET ...?content_hash=%1é` entrava
+  em panic (fatia de string multibyte) e cada panic vazava o contador
+  de conexões — 32 pedidos remotos matavam o nó até reiniciar.
+  percent_decode só em bytes + vaga de conexão RAII nos dois listeners
+  e no rendezvous; threads de sync/replicação sobrevivem a panic.
+- Queda/corrupção: escrita atômica de verdade (tmp único — o fixo fazia
+  threads se atropelarem —, fsync arquivo+diretório, reserva ".bak" por
+  link duro); leitura de estado recupera do ".bak" e guarda o
+  corrompido em ".corrompido-<hora>" em vez de descartar em silêncio
+  (créditos/catálogo/chat/governança). Identidade: erro de leitura não
+  cria identidade nova por cima; cofre truncado avisa "arquivo
+  danificado", não "senha incorreta". Download: pedaço ruim descartado
+  sem derrubar a retomada; estado morto reaproveita pedaços bons do
+  staging conferindo hash. Upload: disco cheio na parte/finalização
+  mantém a sessão pra retomar (UI para e avisa). Temporário de
+  réplica/capa morto limpo na abertura.
+- Relógio/revisão: capa/perfil/pedido/coleção com revisão absurda
+  (u64::MAX travava o dono) ou hora futura extrema recusados;
+  tombstone do futuro e banlist com validade infinita recusados.
+  Edição simultânea na mesma revisão converge por desempate
+  determinístico (revisão, hora, assinatura) em capa/perfil/pedido/
+  coleção/catálogo/nota. Replay conferido: chat/recibo/voto/tombstone/
+  banlist/governança já eram idempotentes ou por última decisão.
+- Inundação: propostas com teto total (2000), cota de categoria por
+  proponente (5 abertas), votos ≤256, validade ≤31 dias; histórico/
+  tombstones/categorias/perfis com teto; aprovações de moderação ≤64;
+  recibo ≤1024 pedaços; persistência da sincronização em lote (1
+  gravação por arquivo/rodada, não por registro com trava segurada);
+  catálogo inundado não clona tudo por item na vitrine; quadro Firebase
+  varrido inteiro (forjado não esconde legítimo atrás dos 1000).
+- Testes: 2 novos (audit2_*). Bateria completa no meio de outra frente
+  mexendo no mesmo arquivo: 118 passaram, 2 falharam fora desta frente
+  (sync_page_paginates_past_the_have_window e
+  original_mode_..._duplicate, cache de presença de 5s da outra
+  frente). NÃO publicado, versão intacta (0.5.10).
+- Residuais: Sybil ainda enche a sala de chat (cota por autor + PoW
+  leve) e infla crédito/Pro; banlist antiga ainda vale em nó que nunca
+  viu o desbanimento (validade de 10 anos por desenho); tombstone é
+  permanente (republicar o mesmo conteúdo continua escondido, sem
+  "desapagar"); voto equivocado de ADM (assina sim e não) diverge por
+  primeiro-visto; erro de tipo na API local fecha a conexão sem JSON.
+
 ## 2026-12-18 — v0.5.10 (não publicada) — conserto do build Windows
 - Releases v0.5.8/v0.5.9 saíram só com pacote Linux: job Windows x64
   falhava na etapa Build (v0.5.7 último sucesso). Causa: em
