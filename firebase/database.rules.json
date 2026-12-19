@@ -150,7 +150,7 @@
               ".validate": "newData.isString() && newData.val().length <= 300"
             },
             "cover": {
-              ".validate": "newData.isString() && newData.val().length <= 70000 && newData.val().matches(/^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/)"
+              ".validate": "newData.isString() && newData.val().length <= 70000 && newData.val().matches(/^data:image\\/(png|jpeg|webp);base64,[A-Za-z0-9+\\/=]+$/)"
             }
           },
           ".validate": "!newData.hasChild('500')"
