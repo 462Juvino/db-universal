@@ -4,6 +4,7 @@
 # descoberta local assinada e o catálogo sincroniza; e a falha de
 # anúncio mostra o motivo exato, não só "confira a internet".
 set -euo pipefail
+export DB_UNIVERSAL_LOCAL_TOKEN="${DB_UNIVERSAL_LOCAL_TOKEN:-test-token-local}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 export PATH="$HOME/.cargo/bin:${PATH}:/usr/local/rustup/toolchains/1.97.1-aarch64-unknown-linux-gnu/bin"

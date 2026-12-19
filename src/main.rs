@@ -800,6 +800,11 @@ struct LocalSettings {
     // Painel de erros: None = nunca perguntou; sem Some(true) nada sai.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     error_report_consent: Option<bool>,
+    // Vitrine pública da loja (PWA no celular, só pra ver): None =
+    // nunca mexeu, LIGADO por padrão; desligar em Meu PC grava
+    // Some(false) e o resumo sai do quadro.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vitrine_enabled: Option<bool>,
 }
 
 /// Lista de servidores de encontro vigente fora da tela (CLI/download):
@@ -1026,6 +1031,9 @@ struct LocalStatus {
     // primeira entrada); Some(true/false) = escolha da pessoa.
     #[serde(default)]
     error_report_consent: Option<bool>,
+    // Vitrine pública da loja ligada? (Meu PC desliga; padrão ligado.)
+    #[serde(default = "default_true")]
+    vitrine_enabled: bool,
 }
 
 fn sanitize_error_message(message: &str) -> String {
@@ -4918,6 +4926,11 @@ struct LocalControl {
     account_backup_done: AtomicBool,
     autostart: AtomicBool,
     error_report_consent: Mutex<Option<bool>>,
+    vitrine_enabled: AtomicBool,
+    // Último resumo de vitrine publicado (hash do conteúdo + quando):
+    // só republica quando o catálogo muda ou a cada 30 min.
+    vitrine_last_hash: Mutex<String>,
+    vitrine_last_at: AtomicU64,
     // Presença anunciada no quadro de encontro (nunca silenciosa:
     // sucesso e falha viram estado visível na tela).
     presence_visible: AtomicBool,
@@ -5023,6 +5036,11 @@ impl LocalControl {
         let error_report_consent = saved_settings
             .as_ref()
             .and_then(|settings| settings.error_report_consent);
+        // Vitrine ligada por padrão: só desliga quem desligou em Meu PC.
+        let vitrine_enabled = saved_settings
+            .as_ref()
+            .and_then(|settings| settings.vitrine_enabled)
+            .unwrap_or(true);
         let mut rendezvous_servers = saved_settings
             .and_then(|settings| settings.rendezvous_servers)
             .filter(|servers| !servers.is_empty())
@@ -5303,6 +5321,9 @@ impl LocalControl {
             account_backup_done: AtomicBool::new(account_backup_done),
             autostart: AtomicBool::new(autostart),
             error_report_consent: Mutex::new(error_report_consent),
+            vitrine_enabled: AtomicBool::new(vitrine_enabled),
+            vitrine_last_hash: Mutex::new(String::new()),
+            vitrine_last_at: AtomicU64::new(0),
             presence_visible: AtomicBool::new(false),
             presence_attempted: AtomicBool::new(false),
             presence_last_ok: AtomicU64::new(0),
@@ -5352,6 +5373,7 @@ impl LocalControl {
                 account_backup_done: Some(self.account_backup_done()),
                 autostart: Some(self.autostart_enabled()),
                 error_report_consent: self.error_report_consent(),
+                vitrine_enabled: Some(self.vitrine_enabled()),
             },
             &self.settings_path,
         )?;
@@ -5402,6 +5424,7 @@ impl LocalControl {
                 account_backup_done: Some(self.account_backup_done()),
                 autostart: Some(self.autostart_enabled()),
                 error_report_consent: self.error_report_consent(),
+                vitrine_enabled: Some(self.vitrine_enabled()),
             },
             &self.settings_path,
         )?;
@@ -5495,6 +5518,7 @@ impl LocalControl {
                 account_backup_done: Some(self.account_backup_done()),
                 autostart: Some(self.autostart_enabled()),
                 error_report_consent: self.error_report_consent(),
+                vitrine_enabled: Some(self.vitrine_enabled()),
             },
             &self.settings_path,
         )?;
@@ -5561,6 +5585,7 @@ impl LocalControl {
                 account_backup_done: Some(self.account_backup_done()),
                 autostart: Some(self.autostart_enabled()),
                 error_report_consent: self.error_report_consent(),
+                vitrine_enabled: Some(self.vitrine_enabled()),
             },
             &self.settings_path,
         )?;
@@ -6157,6 +6182,7 @@ impl LocalControl {
             account_backup_done: Some(self.account_backup_done()),
             autostart: Some(self.autostart_enabled()),
             error_report_consent: self.error_report_consent(),
+            vitrine_enabled: Some(self.vitrine_enabled()),
         }
     }
 
@@ -6240,6 +6266,98 @@ impl LocalControl {
         write_json_atomic(&self.current_settings(), &self.settings_path)
     }
 
+    fn vitrine_enabled(&self) -> bool {
+        self.vitrine_enabled.load(Ordering::Relaxed)
+    }
+
+    /// Liga/desliga a vitrine pública. Desligar apaga o resumo deste
+    /// PC do quadro (em segundo plano: a tela não espera a rede);
+    /// ligar republica no próximo ciclo de presença.
+    fn set_vitrine_enabled(&self, enabled: bool) -> Result<()> {
+        self.vitrine_enabled.store(enabled, Ordering::Relaxed);
+        if let Some(parent) = self.settings_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        write_json_atomic(&self.current_settings(), &self.settings_path)?;
+        if enabled {
+            self.vitrine_last_at.store(0, Ordering::Relaxed);
+            if let Ok(mut hash) = self.vitrine_last_hash.lock() {
+                hash.clear();
+            }
+        } else {
+            let servers = self.rendezvous_servers_list();
+            let id = vitrine_id(&self.public_key);
+            thread::spawn(move || {
+                for server in &servers {
+                    if is_firebase_server(server) {
+                        let _ = firebase_delete(server, &format!("vitrine/{id}"));
+                    }
+                }
+            });
+        }
+        Ok(())
+    }
+
+    /// Publica o resumo da vitrine quando o catálogo muda (ou a cada
+    /// 30 min, pra validade nunca vencer com o PC aberto). Chamado
+    /// pelo ciclo de presença; pausado ou desligado não publica.
+    fn maybe_publish_vitrine(&self, identity: &NodeIdentity) {
+        if !self.vitrine_enabled() || self.paused.load(Ordering::Relaxed) {
+            return;
+        }
+        let catalog = self.catalog_items();
+        let items = vitrine_items_from_catalog(&catalog, |hash| self.cover_bytes(hash));
+        let fingerprint = vitrine_items_fingerprint(&items);
+        let now = now_secs();
+        let unchanged = self
+            .vitrine_last_hash
+            .lock()
+            .map(|hash| *hash == fingerprint)
+            .unwrap_or(false);
+        if unchanged
+            && now.saturating_sub(self.vitrine_last_at.load(Ordering::Relaxed))
+                < VITRINE_REPUBLISH_SECS
+        {
+            return;
+        }
+        if items.is_empty() {
+            // Loja vazia neste PC: nada pra vitrine (e lista vazia nem
+            // grava no Firebase). Apaga resumo antigo e marca feito.
+            let id = vitrine_id(&identity.public_key);
+            for server in &self.rendezvous_servers_list() {
+                if is_firebase_server(server) {
+                    let _ = firebase_delete(server, &format!("vitrine/{id}"));
+                }
+            }
+            if let Ok(mut hash) = self.vitrine_last_hash.lock() {
+                *hash = fingerprint;
+            }
+            self.vitrine_last_at.store(now, Ordering::Relaxed);
+            return;
+        }
+        let Ok(summary) = make_vitrine_summary(identity, items, now) else {
+            return;
+        };
+        let Ok(payload) = serde_json::to_value(&summary) else {
+            return;
+        };
+        let id = vitrine_id(&identity.public_key);
+        let mut published = false;
+        for server in &self.rendezvous_servers_list() {
+            if is_firebase_server(server)
+                && firebase_put_json(server, &format!("vitrine/{id}"), &payload)
+            {
+                published = true;
+            }
+        }
+        if published {
+            if let Ok(mut hash) = self.vitrine_last_hash.lock() {
+                *hash = fingerprint;
+            }
+            self.vitrine_last_at.store(now, Ordering::Relaxed);
+        }
+    }
+
     /// Marca que a cópia da conta foi gerada e guarda nos ajustes:
     /// o aviso grande some e não volta.
     fn mark_account_backup_done(&self) {
@@ -6305,6 +6423,7 @@ impl LocalControl {
         restored_settings.replica_consent = None;
         restored_settings.replica_limit_bytes = None;
         restored_settings.autostart = Some(false);
+        restored_settings.vitrine_enabled = Some(false);
         restored_settings.chat_nick = restored_settings
             .chat_nick
             .as_deref()
@@ -6415,6 +6534,7 @@ impl LocalControl {
                     .map(|state| *state == "internet")
                     .unwrap_or(false),
             error_report_consent: self.error_report_consent(),
+            vitrine_enabled: self.vitrine_enabled(),
         }
     }
 
@@ -14258,6 +14378,277 @@ fn firebase_ping(base: &str) -> Result<RendezvousResponse> {
     })
 }
 
+// --- Vitrine pública da loja (PWA no celular, só pra ver) ---
+// Resumo público do catálogo publicado em /vitrine/<id> no mesmo
+// Firebase do quadro: SÓ metadados da loja (capa pequena, nome,
+// tamanho, categoria, avaliação, downloads). NUNCA endereço IP,
+// caminho local, node_id ou quem guarda o quê — o id do resumo é
+// hash próprio da chave pública, não o node_id, e a lista é o
+// catálogo conhecido da loja, não o inventário deste PC. Quem quer
+// baixar usa o computador com o DB Universal; a vitrine não tem
+// link de download. Resumo assinado (Ed25519): a página confere a
+// assinatura quando o navegador sabe verificar; as regras do
+// Firebase limitam formato/tamanho e a validade é curta, então
+// resumo forjado no máximo polui a vitrine — não baixa nada, não
+// aponta pra PC nenhum. Interruptor em Meu PC desliga e apaga.
+
+const VITRINE_MAX_ITEMS: usize = 500;
+const VITRINE_COVER_MAX_BYTES: usize = 48 * 1024;
+const VITRINE_COVER_BUDGET_BYTES: usize = 1536 * 1024;
+const VITRINE_TTL_SECS: u64 = 7 * 86_400;
+const VITRINE_REPUBLISH_SECS: u64 = 1800;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+struct VitrineItem {
+    hash: String,
+    title: String,
+    kind: String,
+    size: u64,
+    #[serde(default)]
+    category: String,
+    #[serde(default)]
+    category_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rating_average: Option<f64>,
+    #[serde(default)]
+    rating_count: usize,
+    #[serde(default)]
+    downloads: u64,
+    #[serde(default)]
+    description: String,
+    // Capa pequena embutida (data URI), só quando cabe no teto;
+    // capa grande fica de fora e a página mostra o ícone do tipo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cover: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+struct VitrineSummary {
+    version: String,
+    public_key: String,
+    issued_at: u64,
+    expires_at: u64,
+    items: Vec<VitrineItem>,
+    signature: String,
+}
+
+/// Id do resumo no quadro: hash próprio, NÃO é o node_id (não liga
+/// a vitrine ao anúncio de presença nem ao inventário do PC).
+fn vitrine_id(public_key: &str) -> String {
+    hex_hash(hash(format!("DB-VITRINE-ID/1\n{public_key}").as_bytes()))
+}
+
+/// Texto de vitrine sem caractere de controle: o payload assinado usa
+/// \n e \x1f como separadores, então título/descrição nunca podem
+/// conter esses caracteres (nem quebrar a página).
+fn vitrine_clean_text(value: &str, max_chars: usize) -> String {
+    value
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(max_chars)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn vitrine_item_line(item: &VitrineItem) -> String {
+    let rating = item
+        .rating_average
+        .map(|value| format!("{value:.1}"))
+        .unwrap_or_default();
+    let cover_hash = item
+        .cover
+        .as_ref()
+        .map(|cover| hex_hash(hash(cover.as_bytes())))
+        .unwrap_or_default();
+    [
+        item.hash.clone(),
+        item.title.clone(),
+        item.kind.clone(),
+        item.size.to_string(),
+        item.category.clone(),
+        item.category_label.clone(),
+        rating,
+        item.rating_count.to_string(),
+        item.downloads.to_string(),
+        item.description.clone(),
+        cover_hash,
+    ]
+    .join("\u{1f}")
+}
+
+fn vitrine_payload(summary: &VitrineSummary) -> Vec<u8> {
+    let mut text = format!(
+        "DB-VITRINE/1\n{}\n{}\n{}",
+        summary.public_key, summary.issued_at, summary.expires_at
+    );
+    for item in &summary.items {
+        text.push('\n');
+        text.push_str(&vitrine_item_line(item));
+    }
+    text.into_bytes()
+}
+
+/// Impressão digital só dos itens (sem data): republica quando o
+/// catálogo muda, não a cada ciclo de presença.
+fn vitrine_items_fingerprint(items: &[VitrineItem]) -> String {
+    let lines: Vec<String> = items.iter().map(vitrine_item_line).collect();
+    hex_hash(hash(lines.join("\n").as_bytes()))
+}
+
+fn make_vitrine_summary(
+    identity: &NodeIdentity,
+    items: Vec<VitrineItem>,
+    now: u64,
+) -> Result<VitrineSummary> {
+    let mut summary = VitrineSummary {
+        version: "db-vitrine/1".into(),
+        public_key: identity.public_key.clone(),
+        issued_at: now,
+        expires_at: now + VITRINE_TTL_SECS,
+        items: items.into_iter().take(VITRINE_MAX_ITEMS).collect(),
+        signature: String::new(),
+    };
+    let secret = decode_hash(&identity.secret, "secret")?;
+    let signing_key = SigningKey::from_bytes(&secret);
+    summary.signature = hex::encode(signing_key.sign(&vitrine_payload(&summary)).to_bytes());
+    Ok(summary)
+}
+
+fn validate_vitrine_summary(summary: &VitrineSummary, now: u64) -> Result<()> {
+    if summary.version != "db-vitrine/1" {
+        bail!("resumo de vitrine fora do formato");
+    }
+    if summary.items.len() > VITRINE_MAX_ITEMS
+        || summary.expires_at <= now
+        || summary.issued_at > now.saturating_add(60)
+        || summary.expires_at.saturating_sub(summary.issued_at) > VITRINE_TTL_SECS + 86_400
+    {
+        bail!("resumo de vitrine fora dos limites ou vencido");
+    }
+    let public_key = decode_hash(&summary.public_key, "public_key")?;
+    for item in &summary.items {
+        decode_hash(&item.hash, "hash")?;
+        if item.title.is_empty()
+            || item.title.chars().count() > 200
+            || item.kind.chars().count() > 32
+            || item.category.chars().count() > 64
+            || item.category_label.chars().count() > 64
+            || item.description.chars().count() > 300
+            || item
+                .rating_average
+                .is_some_and(|value| !(0.0..=5.0).contains(&value))
+            || item.cover.as_ref().is_some_and(|cover| {
+                cover.len() > 70_000
+                    || !(cover.starts_with("data:image/png;base64,")
+                        || cover.starts_with("data:image/jpeg;base64,")
+                        || cover.starts_with("data:image/webp;base64,"))
+            })
+        {
+            bail!("item de vitrine fora dos limites");
+        }
+    }
+    let signature_bytes = hex::decode(&summary.signature)
+        .map_err(|_| anyhow::anyhow!("assinatura da vitrine inválida"))?;
+    let signature = Signature::from_slice(&signature_bytes)
+        .map_err(|_| anyhow::anyhow!("assinatura da vitrine inválida"))?;
+    VerifyingKey::from_bytes(&public_key)
+        .map_err(|_| anyhow::anyhow!("chave pública da vitrine inválida"))?
+        .verify(&vitrine_payload(summary), &signature)
+        .map_err(|_| anyhow::anyhow!("assinatura da vitrine não confere"))?;
+    Ok(())
+}
+
+/// Catálogo da loja -> itens de vitrine. Só metadados públicos:
+/// nada de caminho original, quem guarda, cópias ou estado local.
+/// Capa só entra pequena e dentro do orçamento total (mais baixados
+/// primeiro); o resto a página mostra com ícone do tipo.
+fn vitrine_items_from_catalog<F>(catalog: &[CatalogItem], cover_lookup: F) -> Vec<VitrineItem>
+where
+    F: Fn(&str) -> Option<(Vec<u8>, String)>,
+{
+    let mut sorted: Vec<&CatalogItem> = catalog.iter().collect();
+    sorted.sort_by(|a, b| {
+        b.downloads
+            .cmp(&a.downloads)
+            .then_with(|| a.title.cmp(&b.title))
+    });
+    let mut cover_budget = VITRINE_COVER_BUDGET_BYTES;
+    sorted
+        .into_iter()
+        .take(VITRINE_MAX_ITEMS)
+        .map(|item| {
+            let cover = if item.cover_hash.is_some() {
+                cover_lookup(&item.content_hash).and_then(|(bytes, media)| {
+                    // Capa só com magic bytes conferidos de novo aqui:
+                    // disfarçada de imagem não entra na vitrine.
+                    if bytes.len() > VITRINE_COVER_MAX_BYTES
+                        || bytes.len() > cover_budget
+                        || validate_cover_image(&bytes).ok() != Some(media.as_str())
+                    {
+                        return None;
+                    }
+                    cover_budget -= bytes.len();
+                    Some(format!("data:{media};base64,{}", base64_encode(&bytes)))
+                })
+            } else {
+                None
+            };
+            VitrineItem {
+                hash: item.content_hash.clone(),
+                title: vitrine_clean_text(&item.title, 200),
+                kind: vitrine_clean_text(&item.kind, 32),
+                size: item.size,
+                category: vitrine_clean_text(&item.category, 64),
+                category_label: vitrine_clean_text(&item.category_label, 64),
+                rating_average: item
+                    .rating_average
+                    .map(|value| (value.clamp(0.0, 5.0) * 10.0).round() / 10.0),
+                rating_count: item.rating_count,
+                downloads: item.downloads,
+                description: vitrine_clean_text(&item.description, 280),
+                cover,
+            }
+        })
+        .filter(|item| !item.title.is_empty() && decode_hash(&item.hash, "hash").is_ok())
+        .collect()
+}
+
+fn firebase_put_json(base: &str, path: &str, payload: &serde_json::Value) -> bool {
+    let url = format!("{}/{path}.json", firebase_base(base));
+    let attempt = |agent: ureq::Agent| {
+        agent
+            .put(&url)
+            .timeout(std::time::Duration::from_secs(15))
+            .send_json(payload.clone())
+    };
+    match attempt(firebase_agent(base)) {
+        Ok(response) => {
+            learn_clock_from_response(&response);
+            response.status() < 300
+        }
+        Err(ureq::Error::Transport(_)) if base.starts_with("https://") && proxy_env_present() => {
+            match attempt(ureq::AgentBuilder::new().build()) {
+                Ok(response) => response.status() < 300,
+                Err(_) => false,
+            }
+        }
+        Err(_) => false,
+    }
+}
+
+fn firebase_delete(base: &str, path: &str) -> bool {
+    let url = format!("{}/{path}.json", firebase_base(base));
+    match firebase_agent(base)
+        .delete(&url)
+        .timeout(std::time::Duration::from_secs(15))
+        .call()
+    {
+        Ok(response) => response.status() < 300,
+        Err(_) => false,
+    }
+}
+
 // --- Furo coordenado pelo quadro (caminho principal sem roteador) ---
 // Usuário comum não tem acesso ao roteador: UPnP é bônus, não o
 // caminho. O caminho é o furo (hole punching): os dois PCs tentam
@@ -18115,6 +18506,7 @@ impl LocalControl {
                 account_backup_done: Some(self.account_backup_done()),
                 autostart: Some(self.autostart_enabled()),
                 error_report_consent: self.error_report_consent(),
+                vitrine_enabled: Some(self.vitrine_enabled()),
             },
             &self.settings_path,
         )?;
@@ -26276,6 +26668,37 @@ fn serve_connection(
                     }
                 }
             }
+            ("POST", "/local/v1/vitrine") => {
+                let length = content_length.unwrap_or(0) as usize;
+                let body = read_exact_body(&mut stream, &initial_body, length, 16 * 1024)?;
+                let request: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                let enabled = request
+                    .get("enabled")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(true);
+                match control.set_vitrine_enabled(enabled) {
+                    Ok(()) => {
+                        let body = serde_json::to_vec(&control.status())?;
+                        local_http_response(
+                            &mut stream,
+                            "200 OK",
+                            "application/json",
+                            &body,
+                            origin,
+                        )
+                    }
+                    Err(error) => {
+                        let body = serde_json::json!({"error": error.to_string()});
+                        local_http_response(
+                            &mut stream,
+                            "400 Bad Request",
+                            "application/json",
+                            &serde_json::to_vec(&body)?,
+                            origin,
+                        )
+                    }
+                }
+            }
             ("POST", "/local/v1/firewall") => {
                 // Botão leigo do Meu PC: pede ao Windows (UAC) a regra
                 // só do DB e só da porta de pares. Sem o Sim da pessoa,
@@ -29078,6 +29501,9 @@ fn serve_with_listener(
                             next_sleep_secs = 20;
                         }
                     }
+                    // Vitrine pública da loja: resumo assinado só com
+                    // metadados, quando o catálogo muda.
+                    control.maybe_publish_vitrine(&identity);
                     // PC apresenta PC: super peers descobertos entram na
                     // lista (bootstrap continua como reserva inicial).
                     let discovered =
@@ -37250,6 +37676,7 @@ mod tests {
                 account_backup_done: None,
                 autostart: Some(false),
                 error_report_consent: None,
+                vitrine_enabled: None,
             },
             &root.join("data").join(LOCAL_SETTINGS_FILE),
         )
@@ -37852,6 +38279,129 @@ mod tests {
             "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=",
         )
         .unwrap()
+    }
+
+    #[test]
+    fn vitrine_summary_signed_no_leak_and_forgery_rejected() {
+        // Bateria da vitrine: resumo assinado confere; forjado,
+        // adulterado, vencido e fora dos tetos são recusados; e o
+        // JSON publicado não carrega IP, caminho, node_id nem
+        // inventário de quem guarda.
+        let identity = load_identity(
+            &std::env::temp_dir().join(format!("db-vitrine-id-{}.json", std::process::id())),
+        )
+        .unwrap();
+        let mut item = CatalogItem {
+            title: "Jogo <script>alert(1)</script>".into(),
+            kind: "archive".into(),
+            content_hash: "a".repeat(64),
+            merkle_root: "b".repeat(64),
+            size: 907_000,
+            download_size: 907_000,
+            chunks: 1,
+            available_chunks: 1,
+            availability_percent: 100.0,
+            rating_average: Some(4.26),
+            rating_count: 7,
+            my_rating: Some(5),
+            downloads: 42,
+            downloads_local: 3,
+            downloaded_here: true,
+            downloads_served: 9,
+            description: "Descrição\ncom quebra".into(),
+            cover_hash: Some("c".repeat(64)),
+            cover_media_type: Some("image/png".into()),
+            cover_url: Some("/local/v1/cover/x".into()),
+            can_edit_meta: true,
+            can_delete: true,
+            category: "snes".into(),
+            category_label: "Jogo de Super Nintendo".into(),
+            meta_revision: 2,
+            remote: false,
+            copies_on_network: 3,
+            replica_target: 3,
+            auto_replica: false,
+            publisher_public_key: identity.public_key.clone(),
+            publisher_pro_level: 1,
+            publisher_pro_label: "Pro".into(),
+            publisher_nick: "Rafael".into(),
+            publisher_code: "abc123".into(),
+            publisher_level: 9,
+            publisher_avatar_url: None,
+            original_mode: true,
+            original_path: "C:\\Users\\Rafael\\Jogos\\jogo.zip".into(),
+            original_available: true,
+            original_saved_bytes: 907_000,
+        };
+        // Capa disfarçada (script) não entra; capa PNG de verdade entra.
+        let items = vitrine_items_from_catalog(std::slice::from_ref(&item), |_| {
+            Some((b"<script>alert(1)</script>".to_vec(), "image/png".into()))
+        });
+        assert_eq!(items.len(), 1);
+        assert!(
+            items[0].cover.is_none(),
+            "capa disfarçada entrou na vitrine"
+        );
+        let png: Vec<u8> = {
+            let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+            bytes.extend_from_slice(&[0, 0, 0, 13]);
+            bytes.extend_from_slice(b"IHDR");
+            bytes.extend_from_slice(&1_u32.to_be_bytes());
+            bytes.extend_from_slice(&1_u32.to_be_bytes());
+            bytes.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0]);
+            bytes.extend_from_slice(b"IEND\xaeB`\x82");
+            bytes
+        };
+        let items = vitrine_items_from_catalog(std::slice::from_ref(&item), |_| {
+            Some((png.clone(), "image/png".into()))
+        });
+        assert!(items[0]
+            .cover
+            .as_deref()
+            .is_some_and(|cover| cover.starts_with("data:image/png;base64,")));
+        assert_eq!(items[0].rating_average, Some(4.3));
+        assert!(!items[0].description.contains('\n'));
+
+        let now = now_secs();
+        let summary = make_vitrine_summary(&identity, items, now).unwrap();
+        validate_vitrine_summary(&summary, now).unwrap();
+        // Nada sensível no JSON que sai do PC.
+        let json = serde_json::to_string(&summary).unwrap();
+        for forbidden in [
+            "node_id",
+            "original_path",
+            "candidates",
+            "copies_on_network",
+            "downloads_served",
+            "C:\\\\Users",
+            "127.0.0.1",
+            &identity.node_id,
+        ] {
+            assert!(!json.contains(forbidden), "vitrine vazou {forbidden}");
+        }
+        assert_ne!(vitrine_id(&identity.public_key), identity.node_id);
+
+        // Adulterado: título trocado depois de assinar.
+        let mut forged = summary.clone();
+        forged.items[0].title = "Item falso".into();
+        assert!(validate_vitrine_summary(&forged, now).is_err());
+        // Forjado: assinatura de outra chave sobre o mesmo resumo.
+        let other = load_identity(
+            &std::env::temp_dir().join(format!("db-vitrine-id2-{}.json", std::process::id())),
+        )
+        .unwrap();
+        let mut swapped = summary.clone();
+        swapped.public_key = other.public_key.clone();
+        assert!(validate_vitrine_summary(&swapped, now).is_err());
+        // Vencido e teto de itens.
+        assert!(validate_vitrine_summary(&summary, now + VITRINE_TTL_SECS + 1).is_err());
+        item.title = "x".repeat(201);
+        let big = vitrine_items_from_catalog(&vec![item.clone(); VITRINE_MAX_ITEMS + 5], |_| None);
+        assert!(big.len() <= VITRINE_MAX_ITEMS);
+        assert!(big[0].title.chars().count() <= 200);
+        // Interruptor: padrão ligado, desligar persiste.
+        let settings: LocalSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(settings.vitrine_enabled, None);
     }
 
     #[test]

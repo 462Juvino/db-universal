@@ -6,6 +6,7 @@
 # Também confere: anúncio nunca traz 127.0.0.1 e a porta de pares
 # recusa tela/controle local.
 set -euo pipefail
+export DB_UNIVERSAL_LOCAL_TOKEN="${DB_UNIVERSAL_LOCAL_TOKEN:-test-token-local}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 export PATH="$HOME/.cargo/bin:${PATH}:/usr/local/rustup/toolchains/1.97.1-aarch64-unknown-linux-gnu/bin"
@@ -63,7 +64,7 @@ while True:
     sock.sendto(packet, addr)
 PY
 python3 "$TMP/board.py" "$BOARD_PORT" "$TMP/board.json" >"$TMP/board.log" 2>&1 & PIDS+=($!)
-for _ in $(seq 1 50); do curl -fsS "http://127.0.0.1:$BOARD_PORT/rendezvous.json" >/dev/null 2>&1 && break; sleep 0.1; done
+for _ in $(seq 1 50); do curl -H "X-DB-Local-Token: test-token-local" -fsS "http://127.0.0.1:$BOARD_PORT/rendezvous.json" >/dev/null 2>&1 && break; sleep 0.1; done
 
 for node in a b r; do
   mkdir -p "$TMP/$node/data"
@@ -77,6 +78,7 @@ cat > "$TMP/r/data/local-settings.json" <<JSON
 JSON
 
 export DB_UNIVERSAL_STUN_SERVERS="off"
+export DB_UNIVERSAL_PUBLIC_IP_URLS="off"
 export NO_PROXY="127.0.0.1,127.0.0.2,localhost"
 export no_proxy="$NO_PROXY"
 export DB_UNIVERSAL_ALLOW_LOOPBACK_CANDIDATES=1
@@ -88,8 +90,8 @@ sleep 2
 DB_UNIVERSAL_PUBLIC_ADDRESS="127.0.0.2:$((PORT_A+1))" "$BIN" serve "$TMP/a/data/package" --bind "127.0.0.1:$PORT_A" --identity "$TMP/a/data/identity.json" >"$TMP/a.log" 2>&1 & PIDS+=($!)
 DB_UNIVERSAL_PUBLIC_ADDRESS="127.0.0.2:$((PORT_B+1))" "$BIN" serve "$TMP/b/data/package" --bind "127.0.0.1:$PORT_B" --identity "$TMP/b/data/identity.json" >"$TMP/b.log" 2>&1 & PIDS+=($!)
 for port in "$PORT_A" "$PORT_B" "$PORT_R"; do
-  for _ in $(seq 1 100); do curl -fsS "http://127.0.0.1:$port/api/v1/health" >/dev/null 2>&1 && break; sleep 0.1; done
-  curl -fsS "http://127.0.0.1:$port/api/v1/health" >/dev/null
+  for _ in $(seq 1 100); do curl -H "X-DB-Local-Token: test-token-local" -fsS "http://127.0.0.1:$port/api/v1/health" >/dev/null 2>&1 && break; sleep 0.1; done
+  curl -H "X-DB-Local-Token: test-token-local" -fsS "http://127.0.0.1:$port/api/v1/health" >/dev/null
 done
 sleep 3
 
@@ -101,7 +103,7 @@ base_a, base_b = f"http://127.0.0.1:{port_a}", f"http://127.0.0.1:{port_b}"
 
 def call(base, method, path, body=None, raw=False):
     req = urllib.request.Request(base + path, data=body, method=method,
-                                 headers={"Content-Type": "application/json"})
+                                 headers={"Content-Type": "application/json", "X-DB-Local-Token": "test-token-local"})
     try:
         with urllib.request.urlopen(req, timeout=30) as r:
             data = r.read()

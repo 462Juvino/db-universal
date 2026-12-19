@@ -3,6 +3,7 @@
 # com limite), sair desliga papéis/selo/vantagem e a saída assinada
 # chega no outro computador pela sincronização. API pública segue 405.
 set -euo pipefail
+export DB_UNIVERSAL_LOCAL_TOKEN="${DB_UNIVERSAL_LOCAL_TOKEN:-test-token-local}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 export PATH="$HOME/.cargo/bin:${PATH}:/usr/local/rustup/toolchains/1.97.1-aarch64-unknown-linux-gnu/bin"
@@ -33,7 +34,7 @@ for node in a b; do
 done
 wait_port() {
   for _ in $(seq 1 50); do
-    curl -fsS "http://127.0.0.1:$1/api/v1/health" >/dev/null 2>&1 && return 0
+    curl -H "X-DB-Local-Token: test-token-local" -fsS "http://127.0.0.1:$1/api/v1/health" >/dev/null 2>&1 && return 0
     sleep 0.1
   done
   return 1
@@ -43,12 +44,12 @@ PID_A=$!
 "$ROOT/target/release/db-fase0" serve "$TMP/b/data/package" --bind "127.0.0.1:$PORT_B" --identity "$TMP/b/data/identity.json" >"$TMP/b.log" 2>&1 &
 PID_B=$!
 wait_port "$PORT_A"; wait_port "$PORT_B"
-curl -fsS "http://127.0.0.1:$PORT_A/" > "$TMP/ui.html"
+curl -H "X-DB-Local-Token: test-token-local" -fsS "http://127.0.0.1:$PORT_A/" > "$TMP/ui.html"
 grep -q "Ajudar a rede e virar Pro" "$TMP/ui.html"
 grep -q "Aceito ajudar e virar Pro" "$TMP/ui.html"
 grep -q "Sair do papel de ajudante" "$TMP/ui.html"
 grep -q "prova assinada" "$TMP/ui.html"
-CODE="$(curl -sS -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$PORT_A/api/v1/pro")"
+CODE="$(curl -H "X-DB-Local-Token: test-token-local" -sS -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$PORT_A/api/v1/pro")"
 [[ "$CODE" == "405" ]]
 python3 - "http://127.0.0.1:$PORT_A" "http://127.0.0.1:$PORT_B" \
   "127.0.0.1:$PORT_A" "127.0.0.1:$PORT_B" <<'PY'
@@ -57,7 +58,7 @@ base_a, base_b, peer_a, peer_b = sys.argv[1:5]
 
 def call(base, method, path, body=None):
     req = urllib.request.Request(base + path, data=body, method=method,
-                                 headers={"Content-Type": "application/json"})
+                                 headers={"Content-Type": "application/json", "X-DB-Local-Token": "test-token-local"})
     try:
         with urllib.request.urlopen(req) as r:
             return r.status, json.loads(r.read() or b"{}")

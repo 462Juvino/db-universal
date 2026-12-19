@@ -885,6 +885,12 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0d1015;border:1px so
       <span id="autostartState">ligado</span>
     </div>
     <div class="limit" style="flex-wrap:wrap">
+      <label for="vitrineToggle">Mostrar a loja na vitrine pública (celular)</label>
+      <input id="vitrineToggle" type="checkbox" checked>
+      <span id="vitrineState">ligado</span>
+    </div>
+    <p style="margin:6px 0 0">A vitrine é uma página pública instalável no celular, só pra <b>ver</b> os itens da loja (capa, nome, tamanho, categoria e avaliação) — baixar continua só pelo computador. Nenhum endereço do seu PC aparece lá. Endereço: <b>462juvino.github.io/db-universal</b>. Desligue aqui pra este PC parar de publicar o resumo da loja.</p>
+    <div class="limit" style="flex-wrap:wrap">
       <label for="errorReportToggle">Enviar relatórios de erro pra ajudar a corrigir</label>
       <input id="errorReportToggle" type="checkbox">
       <span id="errorReportState">não perguntado ainda</span>
@@ -1503,6 +1509,7 @@ function drawStatus(){
  const et=$("#errorReportToggle");if(et&&document.activeElement!==et){et.checked=s.error_report_consent===true;$("#errorReportState").textContent=s.error_report_consent==null?"não perguntado ainda":et.checked?"ligado":"desligado"}
  if(s.error_report_consent==null&&!window.__askedErrorReport){window.__askedErrorReport=true;showConfirm("Ajudar a corrigir erros?","Quando der erro, o programa pode enviar um relatório com só: versão, sistema, memória/disco livres, tipo do erro e mensagem. Sem nome de usuário e sem caminho de arquivo pessoal no relatório. Você desliga em Meu PC quando quiser.","Pode enviar","Não enviar").then(async ok=>{try{localStatus=await localPost("/local/v1/error-report-consent",{accept:!!ok});drawStatus()}catch(e){}})}
  const at=$("#autostartToggle");if(at&&document.activeElement!==at){at.checked=s.autostart!==false;$("#autostartState").textContent=at.checked?"ligado":"desligado"}
+ const vt=$("#vitrineToggle");if(vt&&document.activeElement!==vt){vt.checked=s.vitrine_enabled!==false;$("#vitrineState").textContent=vt.checked?"ligado":"desligado"}
  if(s.disk_limit_bytes&&document.activeElement!==$("#diskLimit")){
    const gb=Math.max(1,Math.min(100,Math.round(s.disk_limit_bytes/(1024**3))));
    $("#diskLimit").value=gb;$("#diskLimitValue").textContent=gb+" GB";
@@ -1810,6 +1817,12 @@ $("#autostartToggle").onchange=async e=>{
  const enabled=e.target.checked;e.target.disabled=true;
  try{localStatus=await localPost("/local/v1/autostart",{enabled});drawStatus();toast(enabled?"Pronto: o DB Universal abre sozinho quando ligar o PC.":"Pronto: não abre mais sozinho ao ligar o PC.")}
  catch(err){e.target.checked=!enabled;notice("Não consegui mudar a abertura automática: "+err.message,"bad")}
+ e.target.disabled=false;
+};
+$("#vitrineToggle").onchange=async e=>{
+ const enabled=e.target.checked;e.target.disabled=true;
+ try{localStatus=await localPost("/local/v1/vitrine",{enabled});drawStatus();toast(enabled?"Pronto: a loja volta a aparecer na vitrine do celular.":"Pronto: este PC saiu da vitrine pública.")}
+ catch(err){e.target.checked=!enabled;notice("Não consegui mudar a vitrine: "+err.message,"bad")}
  e.target.disabled=false;
 };
 $("#saveEndpoint").onclick=()=>{endpoint=$("#endpoint").value.trim().replace(/\/$/,"");localStorage.setItem("db-universal-endpoint",endpoint);refresh(true)};

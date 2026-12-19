@@ -6,6 +6,7 @@
 # sincroniza e baixa conferindo hash. Recado forjado na caixa é
 # ignorado. Relay como reserva já é provado em test_portmap_relay.sh.
 set -euo pipefail
+export DB_UNIVERSAL_LOCAL_TOKEN="${DB_UNIVERSAL_LOCAL_TOKEN:-test-token-local}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 export PATH="$HOME/.cargo/bin:${PATH}:/usr/local/rustup/toolchains/1.97.1-aarch64-unknown-linux-gnu/bin"
@@ -54,7 +55,7 @@ HTTPServer(("127.0.0.1", port), H).serve_forever()
 PY
 
 python3 "$TMP/board.py" "$BOARD_PORT" "$TMP/board.log" >"$TMP/board-server.log" 2>&1 & PIDS+=($!)
-for _ in $(seq 1 50); do curl -fsS "http://127.0.0.1:$BOARD_PORT/rendezvous.json" >/dev/null 2>&1 && break; sleep 0.1; done
+for _ in $(seq 1 50); do curl -H "X-DB-Local-Token: test-token-local" -fsS "http://127.0.0.1:$BOARD_PORT/rendezvous.json" >/dev/null 2>&1 && break; sleep 0.1; done
 
 for node in a b; do
   mkdir -p "$TMP/$node/data"
@@ -80,8 +81,8 @@ DB_UNIVERSAL_LAN_ADDRESS="192.168.99.5" DB_UNIVERSAL_PUBLIC_ADDRESS="127.0.0.3:$
   "$BIN" serve "$TMP/b/data/package" --bind "127.0.0.1:$PORT_B" --identity "$TMP/b/data/identity.json" >"$TMP/b.log" 2>&1 & PIDS+=($!)
 
 for port in "$PORT_A" "$PORT_B"; do
-  for _ in $(seq 1 100); do curl -fsS "http://127.0.0.1:$port/api/v1/health" >/dev/null 2>&1 && break; sleep 0.1; done
-  curl -fsS "http://127.0.0.1:$port/api/v1/health" >/dev/null
+  for _ in $(seq 1 100); do curl -H "X-DB-Local-Token: test-token-local" -fsS "http://127.0.0.1:$port/api/v1/health" >/dev/null 2>&1 && break; sleep 0.1; done
+  curl -H "X-DB-Local-Token: test-token-local" -fsS "http://127.0.0.1:$port/api/v1/health" >/dev/null
 done
 sleep 3 # presença anuncia candidates nos dois lados
 
@@ -92,7 +93,7 @@ root = pathlib.Path(sys.argv[4])
 
 def call(base, method, path, body=None, raw=False):
     req = urllib.request.Request(base + path, data=body, method=method,
-                                 headers={"Content-Type": "application/json"})
+                                 headers={"Content-Type": "application/json", "X-DB-Local-Token": "test-token-local"})
     try:
         with urllib.request.urlopen(req, timeout=60) as r:
             data = r.read()

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Atualização sozinha + lugar fixo + escolha de disco, ponta a ponta local.
 set -euo pipefail
+export DB_UNIVERSAL_LOCAL_TOKEN="${DB_UNIVERSAL_LOCAL_TOKEN:-test-token-local}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 export PATH="$HOME/.cargo/bin:${PATH}"
@@ -72,7 +73,11 @@ with open(log, "wb") as out:
         if not data:
             break
         out.write(data); out.flush()
-        if "não aparece na tela" in data.decode("utf-8", "ignore") and sent < 2:
+        text = data.decode("utf-8", "ignore")
+        if "só Enter para criar conta nova" in text and not globals().get("entered"):
+            os.write(fd, b"\n")
+            globals()["entered"] = True
+        if "não aparece na tela" in text and sent < 2:
             os.write(fd, b"senha-de-teste-123\n")
             sent += 1
 PY
@@ -80,7 +85,7 @@ PY
 }
 wait_health() {
   for _ in $(seq 1 60); do
-    curl -sf "http://127.0.0.1:$APPPORT/api/v1/health" >/dev/null && return 0
+    curl -H "X-DB-Local-Token: test-token-local" -sf "http://127.0.0.1:$APPPORT/api/v1/health" >/dev/null && return 0
     sleep 0.5
   done
   echo "app não subiu"; cat "$1"; exit 1
@@ -94,8 +99,8 @@ export DB_UNIVERSAL_UPDATE_URL="http://127.0.0.1:$PORT/release.json"
 export DB_UNIVERSAL_EXE_PATH="$TMP/programa/DB Universal" DB_UNIVERSAL_UPDATE_NO_RESTART=1
 run_app "$TMP/app1.log"
 wait_health "$TMP/app1.log"
-curl -sf "http://127.0.0.1:$APPPORT/local/v1/update-check" | grep -q '"update_available":true'
-curl -sf -X POST -H 'Content-Type: application/json' -d '{}' \
+curl -H "X-DB-Local-Token: test-token-local" -sf "http://127.0.0.1:$APPPORT/local/v1/update-check" | grep -q '"update_available":true'
+curl -H "X-DB-Local-Token: test-token-local" -sf -X POST -H 'Content-Type: application/json' -d '{}' \
   "http://127.0.0.1:$APPPORT/local/v1/update-now" | grep -q '"ok":true'
 wait "$APP_PID" 2>/dev/null || true
 sleep 1
@@ -109,8 +114,8 @@ unset DB_UNIVERSAL_UPDATE_URL DB_UNIVERSAL_EXE_PATH DB_UNIVERSAL_UPDATE_NO_RESTA
 export DB_UNIVERSAL_POINTER_DIR="$TMP/fixo"
 run_app "$TMP/app2.log"
 wait_health "$TMP/app2.log"
-curl -sf "http://127.0.0.1:$APPPORT/local/v1/storage" | grep -q "$TMP/casa"
-curl -sf -X POST -H 'Content-Type: application/json' \
+curl -H "X-DB-Local-Token: test-token-local" -sf "http://127.0.0.1:$APPPORT/local/v1/storage" | grep -q "$TMP/casa"
+curl -H "X-DB-Local-Token: test-token-local" -sf -X POST -H 'Content-Type: application/json' \
   -d "{\"path\":\"$TMP/disco-grande\"}" \
   "http://127.0.0.1:$APPPORT/local/v1/storage/move" | grep -q '"ok":true'
 wait "$APP_PID" 2>/dev/null || true
@@ -123,7 +128,7 @@ echo "STORAGE_MOVE_OK"
 unset DB_UNIVERSAL_HOME
 run_app "$TMP/app3.log"
 wait_health "$TMP/app3.log"
-curl -sf "http://127.0.0.1:$APPPORT/local/v1/storage" | grep -q "$TMP/disco-grande"
+curl -H "X-DB-Local-Token: test-token-local" -sf "http://127.0.0.1:$APPPORT/local/v1/storage" | grep -q "$TMP/disco-grande"
 grep -q "Bem-vindo de volta" "$TMP/app3.log"
 kill "$APP_PID" 2>/dev/null || true
 echo "STORAGE_REMEMBERED_OK"
@@ -155,7 +160,11 @@ with open(log, "wb") as out:
         if not data:
             break
         out.write(data); out.flush()
-        if "não aparece na tela" in data.decode("utf-8", "ignore") and sent < 2:
+        text = data.decode("utf-8", "ignore")
+        if "só Enter para criar conta nova" in text and not globals().get("entered"):
+            os.write(fd, b"\n")
+            globals()["entered"] = True
+        if "não aparece na tela" in text and sent < 2:
             os.write(fd, b"senha-de-teste-123\n")
             sent += 1
 PY

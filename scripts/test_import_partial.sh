@@ -4,6 +4,7 @@
 # progresso, capa disfarçada e atalho recusados, índice da pasta
 # conferido e pedaço do arquivo escolhido com hash/slice certos.
 set -euo pipefail
+export DB_UNIVERSAL_LOCAL_TOKEN="${DB_UNIVERSAL_LOCAL_TOKEN:-test-token-local}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 export PATH="$HOME/.cargo/bin:${PATH}:/usr/local/rustup/toolchains/1.97.1-aarch64-unknown-linux-gnu/bin"
@@ -36,13 +37,15 @@ python3 -c "open('$TMP/Pack/sub/b.txt','wb').write(bytes([7])*3000)"
 "$ROOT/target/release/db-fase0" serve "$TMP/a/data/package" --bind "127.0.0.1:$PORT" --identity "$TMP/a/data/identity.json" >"$TMP/a.log" 2>&1 &
 PID=$!
 for _ in $(seq 1 50); do
-  curl -fsS "http://127.0.0.1:$PORT/api/v1/health" >/dev/null 2>&1 && break
+  curl -H "X-DB-Local-Token: test-token-local" -fsS "http://127.0.0.1:$PORT/api/v1/health" >/dev/null 2>&1 && break
   sleep 0.1
 done
-curl -fsS "http://127.0.0.1:$PORT/" > "$TMP/ui.html"
+curl -H "X-DB-Local-Token: test-token-local" -fsS "http://127.0.0.1:$PORT/" > "$TMP/ui.html"
 grep -q "Importar uma pasta inteira" "$TMP/ui.html"
 grep -q "Ver arquivos dentro" "$TMP/ui.html"
 grep -q "Baixar selecionados" "$TMP/ui.html"
+grep -q "Não consegui varrer essa pasta" "$TMP/ui.html"
+grep -q "import/preview/status" "$TMP/ui.html"
 python3 - "http://127.0.0.1:$PORT" "$TMP" <<'PY'
 import hashlib, json, os, sys, time, urllib.error, urllib.request
 base, tmp = sys.argv[1], sys.argv[2]
@@ -50,7 +53,7 @@ base, tmp = sys.argv[1], sys.argv[2]
 def call(method, path, body=None, raw=False):
     req = urllib.request.Request(base + path, data=body, method=method,
                                  headers={"Content-Type": "application/json",
-                                          "X-DB-Local-Control": "1"})
+                                          "X-DB-Local-Control": "1", "X-DB-Local-Token": "test-token-local"})
     try:
         with urllib.request.urlopen(req) as r:
             data = r.read()
@@ -60,11 +63,31 @@ def call(method, path, body=None, raw=False):
         return e.code, data if raw else json.loads(data or b"{}")
 
 roms = os.path.join(tmp, "ROMs")
-code, preview = call("POST", "/local/v1/import/preview", json.dumps({"path": roms}).encode())
-assert code == 200, preview
+def preview_of(path):
+    # Prévia roda em segundo plano: POST devolve na hora e o
+    # resultado/erro ficam no status (não somem da tela).
+    code, started = call("POST", "/local/v1/import/preview", json.dumps({"path": path}).encode())
+    assert code == 200 and started["running"], started
+    for _ in range(200):
+        code, status = call("GET", "/local/v1/import/preview/status")
+        if status["finished"]:
+            return status
+        time.sleep(0.05)
+    raise AssertionError("prévia não terminou")
+
+status = preview_of(roms)
+assert not status["error"], status
+preview = status["result"]
 assert preview["items"] == 2, preview
 assert preview["covers_matched"] == 1 and preview["covers_invalid"] == 1, preview
 assert preview["skipped_symlinks"] >= 1, preview
+# Pasta que dá erro: o erro fica guardado no status pra tela mostrar
+# dentro da caixa (antes ia pro aviso do topo e sumia no redesenho).
+status = preview_of(os.path.join(tmp, "nao-existe"))
+assert status["finished"] and "não achei essa pasta" in status["error"], status
+# E de novo na pasta boa: resultado volta (erro não trava a caixa).
+status = preview_of(roms)
+assert status["result"]["items"] == 2, status
 # Prévia não publica nada.
 code, catalog = call("GET", "/local/v1/catalog")
 titles = [i["title"] for i in catalog["items"]]

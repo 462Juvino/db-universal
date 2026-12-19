@@ -44,6 +44,9 @@ with open(log, "wb") as out:
             break
         out.write(data); out.flush()
         text = data.decode("utf-8", "ignore")
+        if "só Enter para criar conta nova" in text and not globals().get("entered"):
+            os.write(fd, b"\n")
+            globals()["entered"] = True
         if ("não aparece na tela" in text) and sent < 2:
             os.write(fd, b"senha-de-teste-123\n")
             sent += 1

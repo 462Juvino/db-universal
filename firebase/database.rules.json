@@ -90,6 +90,73 @@
         ".read": true
       }
     },
+    "vitrine": {
+      ".read": true,
+      "$id": {
+        "$other": {
+          ".validate": false
+        },
+        ".validate": "newData.hasChildren(['version','public_key','issued_at','expires_at','items','signature'])",
+        ".write": "(!newData.exists() && data.exists()) || (newData.exists() && newData.child('version').val() === 'db-vitrine/1' && newData.child('expires_at').isNumber() && newData.child('expires_at').val() * 1000 > now && newData.child('expires_at').val() * 1000 < now + 691200000 && newData.child('issued_at').isNumber() && newData.child('issued_at').val() * 1000 < now + 60000 && newData.child('issued_at').val() * 1000 > now - 691200000)",
+        "version": {
+          ".validate": "newData.isString() && newData.val() === 'db-vitrine/1'"
+        },
+        "public_key": {
+          ".validate": "newData.isString() && newData.val().matches(/^[0-9a-f]{64}$/)"
+        },
+        "signature": {
+          ".validate": "newData.isString() && newData.val().matches(/^[0-9a-f]{128}$/)"
+        },
+        "issued_at": {
+          ".validate": "newData.isNumber()"
+        },
+        "expires_at": {
+          ".validate": "newData.isNumber()"
+        },
+        "items": {
+          "$i": {
+            "$other": {
+              ".validate": false
+            },
+            ".validate": "$i.matches(/^([0-9]|[1-9][0-9]|[1-4][0-9][0-9])$/) && newData.hasChildren(['hash','title','kind','size','category','category_label','rating_count','downloads','description'])",
+            "hash": {
+              ".validate": "newData.isString() && newData.val().matches(/^[0-9a-f]{64}$/)"
+            },
+            "title": {
+              ".validate": "newData.isString() && newData.val().length >= 1 && newData.val().length <= 200"
+            },
+            "kind": {
+              ".validate": "newData.isString() && newData.val().length <= 32"
+            },
+            "size": {
+              ".validate": "newData.isNumber() && newData.val() >= 0 && newData.val() <= 9007199254740991"
+            },
+            "category": {
+              ".validate": "newData.isString() && newData.val().length <= 64"
+            },
+            "category_label": {
+              ".validate": "newData.isString() && newData.val().length <= 64"
+            },
+            "rating_average": {
+              ".validate": "newData.isNumber() && newData.val() >= 0 && newData.val() <= 5"
+            },
+            "rating_count": {
+              ".validate": "newData.isNumber() && newData.val() >= 0 && newData.val() <= 1000000000"
+            },
+            "downloads": {
+              ".validate": "newData.isNumber() && newData.val() >= 0 && newData.val() <= 1000000000000"
+            },
+            "description": {
+              ".validate": "newData.isString() && newData.val().length <= 300"
+            },
+            "cover": {
+              ".validate": "newData.isString() && newData.val().length <= 70000 && newData.val().matches(/^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/)"
+            }
+          },
+          ".validate": "!newData.hasChild('500')"
+        }
+      }
+    },
     "erros": {
       "$id": {
         "$other": {

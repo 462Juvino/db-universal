@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export DB_UNIVERSAL_LOCAL_TOKEN="${DB_UNIVERSAL_LOCAL_TOKEN:-test-token-local}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 export PATH="$HOME/.cargo/bin:${PATH}:/usr/local/rustup/toolchains/1.97.1-aarch64-unknown-linux-gnu/bin"
@@ -20,25 +21,25 @@ printf 'arquivo para despublicar\n' > "$TMP/inicial.txt"
 "$ROOT/target/release/db-fase0" serve "$TMP/data/package" --bind "127.0.0.1:$PORT" --identity "$TMP/data/identity.json" >"$TMP/server.log" 2>&1 &
 PID=$!
 for _ in $(seq 1 50); do
-  curl -fsS "http://127.0.0.1:$PORT/api/v1/health" >/dev/null 2>&1 && break
+  curl -H "X-DB-Local-Token: test-token-local" -fsS "http://127.0.0.1:$PORT/api/v1/health" >/dev/null 2>&1 && break
   sleep 0.1
 done
 BASE="http://127.0.0.1:$PORT"
-curl -fsS "$BASE/" > "$TMP/ui.html"
+curl -H "X-DB-Local-Token: test-token-local" -fsS "$BASE/" > "$TMP/ui.html"
 grep -q "Administração" "$TMP/ui.html"
 grep -q "só ADM vota" "$TMP/ui.html"
 # Site externo não controla a administração
-CODE="$(curl -sS -o /dev/null -w '%{http_code}' -H 'Origin: https://evil.example' "$BASE/local/v1/admin")"
+CODE="$(curl -H "X-DB-Local-Token: test-token-local" -sS -o /dev/null -w '%{http_code}' -H 'Origin: https://evil.example' "$BASE/local/v1/admin")"
 [[ "$CODE" == "403" ]]
 # API pública continua somente leitura
-CODE="$(curl -sS -o /dev/null -w '%{http_code}' -X POST "$BASE/api/v1/metadata")"
+CODE="$(curl -H "X-DB-Local-Token: test-token-local" -sS -o /dev/null -w '%{http_code}' -X POST "$BASE/api/v1/metadata")"
 [[ "$CODE" == "405" ]]
 python3 - "$BASE" "$TMP" <<'PY'
 import json, pathlib, sys, urllib.error, urllib.request
 base, root = sys.argv[1], pathlib.Path(sys.argv[2])
 def call(method, path, body=None):
     req = urllib.request.Request(base + path, data=body, method=method,
-                                 headers={"Content-Type": "application/json"})
+                                 headers={"Content-Type": "application/json", "X-DB-Local-Token": "test-token-local"})
     try:
         with urllib.request.urlopen(req) as r:
             return r.status, json.loads(r.read() or b"{}")

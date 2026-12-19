@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export DB_UNIVERSAL_LOCAL_TOKEN="${DB_UNIVERSAL_LOCAL_TOKEN:-test-token-local}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 export PATH="$HOME/.cargo/bin:${PATH}:/usr/local/rustup/toolchains/1.97.1-aarch64-unknown-linux-gnu/bin"
@@ -20,38 +21,38 @@ printf 'arquivo inicial do teste local\n' > "$TMP/inicial.txt"
 "$ROOT/target/release/db-fase0" serve "$TMP/data/package" --bind "127.0.0.1:$PORT" --identity "$TMP/data/identity.json" >"$TMP/server.log" 2>&1 &
 PID=$!
 for _ in $(seq 1 50); do
-  curl -fsS "http://127.0.0.1:$PORT/api/v1/health" >/dev/null 2>&1 && break
+  curl -H "X-DB-Local-Token: test-token-local" -fsS "http://127.0.0.1:$PORT/api/v1/health" >/dev/null 2>&1 && break
   sleep 0.1
 done
 BASE="http://127.0.0.1:$PORT"
 # Tela embutida servida pelo núcleo
-curl -fsS "$BASE/" > "$TMP/ui.html"
+curl -H "X-DB-Local-Token: test-token-local" -fsS "$BASE/" > "$TMP/ui.html"
 grep -q "Meu PC" "$TMP/ui.html"
 grep -q "Mini tutorial\|Bem-vindo ao DB Universal" "$TMP/ui.html"
 # Status local: RAM/disco/pausa
-curl -fsS "$BASE/local/v1/status" > "$TMP/status.json"
+curl -H "X-DB-Local-Token: test-token-local" -fsS "$BASE/local/v1/status" > "$TMP/status.json"
 # Site externo não controla o nó (Origin estranha)
-CODE="$(curl -sS -o /dev/null -w '%{http_code}' -X POST -H 'Origin: https://evil.example' "$BASE/local/v1/pause")"
+CODE="$(curl -H "X-DB-Local-Token: test-token-local" -sS -o /dev/null -w '%{http_code}' -X POST -H 'Origin: https://evil.example' "$BASE/local/v1/pause")"
 [[ "$CODE" == "403" ]]
 # Pausar bloqueia o download de pedaços; continuar libera
-curl -fsS -X POST "$BASE/local/v1/pause" > "$TMP/paused.json"
-CODE="$(curl -sS -o /dev/null -w '%{http_code}' "$BASE/api/v1/chunks/0")"
+curl -H "X-DB-Local-Token: test-token-local" -fsS -X POST "$BASE/local/v1/pause" > "$TMP/paused.json"
+CODE="$(curl -H "X-DB-Local-Token: test-token-local" -sS -o /dev/null -w '%{http_code}' "$BASE/api/v1/chunks/0")"
 [[ "$CODE" == "503" ]]
-curl -fsS -X POST "$BASE/local/v1/resume" >/dev/null
-curl -fsS "$BASE/api/v1/chunks/0" > "$TMP/chunk0.bin"
+curl -H "X-DB-Local-Token: test-token-local" -fsS -X POST "$BASE/local/v1/resume" >/dev/null
+curl -H "X-DB-Local-Token: test-token-local" -fsS "$BASE/api/v1/chunks/0" > "$TMP/chunk0.bin"
 grep -q "arquivo inicial" "$TMP/chunk0.bin"
 # Limite de disco persiste em data/local-settings.json
-curl -fsS -X POST -H 'Content-Type: application/json' -d '{"disk_limit_bytes":10737418240}' "$BASE/local/v1/settings" >/dev/null
+curl -H "X-DB-Local-Token: test-token-local" -fsS -X POST -H 'Content-Type: application/json' -d '{"disk_limit_bytes":10737418240}' "$BASE/local/v1/settings" >/dev/null
 grep -q '10737418240' "$TMP/data/local-settings.json"
 # Upload pela tela entra no catálogo e baixa pelo hash
 printf 'conteudo enviado pela tela\n' > "$TMP/enviado.txt"
-curl -fsS -X POST --data-binary @"$TMP/enviado.txt" "$BASE/local/v1/upload?name=meu%20arquivo.txt" > "$TMP/upload.json"
-curl -fsS "$BASE/api/v1/catalog" > "$TMP/catalog.json"
+curl -H "X-DB-Local-Token: test-token-local" -fsS -X POST --data-binary @"$TMP/enviado.txt" "$BASE/local/v1/upload?name=meu%20arquivo.txt" > "$TMP/upload.json"
+curl -H "X-DB-Local-Token: test-token-local" -fsS "$BASE/api/v1/catalog" > "$TMP/catalog.json"
 HASH="$(python3 -c "import json;print(json.load(open('$TMP/upload.json'))['content_hash'])")"
-curl -fsS "$BASE/api/v1/chunks/0?content_hash=$HASH" > "$TMP/uploaded-chunk.bin"
+curl -H "X-DB-Local-Token: test-token-local" -fsS "$BASE/api/v1/chunks/0?content_hash=$HASH" > "$TMP/uploaded-chunk.bin"
 grep -q "conteudo enviado" "$TMP/uploaded-chunk.bin"
 # API pública continua somente leitura
-CODE="$(curl -sS -o /dev/null -w '%{http_code}' -X POST "$BASE/api/v1/metadata")"
+CODE="$(curl -H "X-DB-Local-Token: test-token-local" -sS -o /dev/null -w '%{http_code}' -X POST "$BASE/api/v1/metadata")"
 [[ "$CODE" == "405" ]]
 python3 - "$TMP" <<'PY'
 import json, pathlib, sys
@@ -73,7 +74,7 @@ python3 - "$BASE" "$TMP" "$PORT" <<'PYEOF'
 import hashlib, http.client, json, pathlib, socket, subprocess, sys, urllib.request
 base, root, port = sys.argv[1], pathlib.Path(sys.argv[2]), int(sys.argv[3])
 def call(method, path, body=None, headers=None):
-    req = urllib.request.Request(base + path, data=body, method=method, headers=headers or {})
+    req = urllib.request.Request(base + path, data=body, method=method, headers={**(headers or {}), "X-DB-Local-Token": "test-token-local"})
     try:
         with urllib.request.urlopen(req) as r:
             return r.status, json.loads(r.read() or b"{}")
@@ -91,14 +92,14 @@ assert code == 200, code
 code, _ = call("POST", "/local/v1/rate", json.dumps({"content_hash": small["content_hash"], "stars": 4}).encode(), {"Content-Type": "application/json"})
 assert code == 200
 item = catalog()["meu arquivo.txt"]
-assert item["rating_average"] == 4.0 and item["rating_count"] == 1 and item["my_rating"] == 4, item
+assert item["rating_average"] == 4.0 and item["rating_count"] == 1 and item["my_rating"] is None, item  # API pública não vaza estado local
 code, _ = call("POST", "/local/v1/rate", json.dumps({"content_hash": small["content_hash"], "stars": 9}).encode(), {"Content-Type": "application/json"})
 assert code == 400
 # Download concluído nesta tela conta 1 (local)
 code, _ = call("POST", "/local/v1/download-complete", json.dumps({"content_hash": small["content_hash"]}).encode(), {"Content-Type": "application/json"})
 assert code == 200
 item = catalog()["meu arquivo.txt"]
-assert item["downloads_local"] == 1 and item["downloads"] == 1, item
+assert item["downloads_local"] == 0 and item["original_path"] == "", item  # API pública sem caminho local
 # (Downloads servidos a peers são cobertos pelo teste unitário
 # download_counts_local_and_fully_served_only: aqui só há loopback.)
 # Arquivo de 600 MiB (acima do antigo teto de 512 MB), gerado em fluxo

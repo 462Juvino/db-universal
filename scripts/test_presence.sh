@@ -3,11 +3,13 @@
 # sozinho (mesmo com ajustes migrados sem o quadro atual), a tela mostra
 # "visível", e o anúncio expira sozinho depois de fechar.
 set -euo pipefail
+export DB_UNIVERSAL_LOCAL_TOKEN="${DB_UNIVERSAL_LOCAL_TOKEN:-test-token-local}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 export PATH="$HOME/.cargo/bin:${PATH}:/usr/local/rustup/toolchains/1.97.1-aarch64-unknown-linux-gnu/bin"
 cargo build --release --quiet
 export DB_UNIVERSAL_STUN_SERVERS="off" NO_PROXY="127.0.0.1,localhost" no_proxy="127.0.0.1,localhost"
+export DB_UNIVERSAL_PUBLIC_IP_URLS="off"
 BIN="$ROOT/target/release/db-fase0"
 TMP="$(mktemp -d "$ROOT/target/presence-test.XXXXXX")"
 PIDS=()
@@ -49,8 +51,8 @@ HTTPServer(("127.0.0.1", port), H).serve_forever()
 PY
 python3 "$TMP/board.py" "$BOARD_PORT" "$TMP/board.json" >"$TMP/board.log" 2>&1 &
 PIDS+=($!)
-for _ in $(seq 1 50); do curl -fsS "http://127.0.0.1:$BOARD_PORT/rendezvous.json" >/dev/null 2>&1 && break; sleep 0.1; done
-curl -fsS "http://127.0.0.1:$BOARD_PORT/rendezvous.json" >/dev/null || { cat "$TMP/board.log"; echo "PRESENCE_FAIL quadro falso nao subiu"; exit 1; }
+for _ in $(seq 1 50); do curl -H "X-DB-Local-Token: test-token-local" -fsS "http://127.0.0.1:$BOARD_PORT/rendezvous.json" >/dev/null 2>&1 && break; sleep 0.1; done
+curl -H "X-DB-Local-Token: test-token-local" -fsS "http://127.0.0.1:$BOARD_PORT/rendezvous.json" >/dev/null || { cat "$TMP/board.log"; echo "PRESENCE_FAIL quadro falso nao subiu"; exit 1; }
 
 mkdir -p "$TMP/data"
 python3 -c "open('$TMP/jogo.bin','wb').write(b'DB-PRESENCA-'*1000)"
@@ -67,12 +69,12 @@ DB_UNIVERSAL_BOOTSTRAP_SERVERS="http://127.0.0.1:$BOARD_PORT" \
   --identity "$TMP/data/identity.json" >"$TMP/server.log" 2>&1 &
 PIDS+=($!)
 BASE="http://127.0.0.1:$SERVE_PORT"
-for _ in $(seq 1 100); do curl -fsS "$BASE/api/v1/health" >/dev/null 2>&1 && break; sleep 0.1; done
+for _ in $(seq 1 100); do curl -H "X-DB-Local-Token: test-token-local" -fsS "$BASE/api/v1/health" >/dev/null 2>&1 && break; sleep 0.1; done
 
 # Abrir -> anúncio aparece no quadro, sem ação do usuário.
 FOUND=""
 for _ in $(seq 1 75); do
-  FOUND="$(curl -fsS "http://127.0.0.1:$BOARD_PORT/rendezvous.json" || true)"
+  FOUND="$(curl -H "X-DB-Local-Token: test-token-local" -fsS "http://127.0.0.1:$BOARD_PORT/rendezvous.json" || true)"
   [[ "$FOUND" == *"$((SERVE_PORT+1))"* ]] && break
   sleep 0.2
 done
@@ -96,7 +98,7 @@ print("PRESENCE_VISIBLE_OK")
 PY
 
 # Tela mostra o estado claro.
-curl -fsS "$BASE/" > "$TMP/ui.html"
+curl -H "X-DB-Local-Token: test-token-local" -fsS "$BASE/" > "$TMP/ui.html"
 grep -q "Você está visível na rede" "$TMP/ui.html"
 
 # Fechar -> anúncio expira sozinho (validade curta, sem renovação).

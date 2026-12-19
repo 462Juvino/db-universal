@@ -8,6 +8,7 @@
 #    forjada no relay é recusada.
 # 3) Candidate IPv6 [::1] anunciado e usado na sincronização.
 set -euo pipefail
+export DB_UNIVERSAL_LOCAL_TOKEN="${DB_UNIVERSAL_LOCAL_TOKEN:-test-token-local}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 export PATH="$HOME/.cargo/bin:${PATH}:/usr/local/rustup/toolchains/1.97.1-aarch64-unknown-linux-gnu/bin"
@@ -253,8 +254,8 @@ DB_UNIVERSAL_LAN_ADDRESS="192.168.96.5" DB_UNIVERSAL_PUBLIC_ADDRESS="203.0.113.6
   "$BIN" serve "$TMP/e/data/package" --bind "127.0.0.1:$PORT_E" --identity "$TMP/e/data/identity.json" >"$TMP/e.log" 2>&1 & PIDS+=($!)
 
 for port in "$PORT_A" "$PORT_B" "$PORT_C" "$PORT_D" "$PORT_E"; do
-  for _ in $(seq 1 100); do curl -fsS "http://127.0.0.1:$port/api/v1/health" >/dev/null 2>&1 && break; sleep 0.1; done
-  curl -fsS "http://127.0.0.1:$port/api/v1/health" >/dev/null
+  for _ in $(seq 1 100); do curl -H "X-DB-Local-Token: test-token-local" -fsS "http://127.0.0.1:$port/api/v1/health" >/dev/null 2>&1 && break; sleep 0.1; done
+  curl -H "X-DB-Local-Token: test-token-local" -fsS "http://127.0.0.1:$port/api/v1/health" >/dev/null
 done
 sleep 4 # presença anuncia nos cinco
 
@@ -265,7 +266,7 @@ root = pathlib.Path(sys.argv[5])
 
 def call(base, method, path, body=None, raw=False):
     req = urllib.request.Request(base + path, data=body, method=method,
-                                 headers={"Content-Type": "application/json"})
+                                 headers={"Content-Type": "application/json", "X-DB-Local-Token": "test-token-local"})
     try:
         with urllib.request.urlopen(req, timeout=180) as r:
             data = r.read()

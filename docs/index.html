@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src https://db-universal-encontro-default-rtdb.firebaseio.com; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="theme-color" content="#0a0f1c">
+<meta name="description" content="Vitrine da loja do DB Universal: veja os itens da rede pelo celular. Pra baixar, use o computador com o DB Universal.">
+<title>DB Universal — Vitrine da loja</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icon-192.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topo">
+  <img class="logo" src="icon.svg" alt="" width="44" height="44">
+  <div class="topo-texto">
+    <h1>DB Universal</h1>
+    <p>Vitrine da loja — só pra ver pelo celular</p>
+  </div>
+  <button id="instalar" class="instalar" type="button" hidden>Instalar app</button>
+</header>
+
+<section class="aviso">
+  <strong>Viu algo que quer?</strong>
+  <span>Baixe pelo computador com o DB Universal — aqui no celular é só a vitrine, sem download.</span>
+  <a class="botao" href="https://github.com/462Juvino/db-universal/releases/latest" rel="noopener noreferrer">Baixar o DB Universal pro computador</a>
+</section>
+
+<section class="ferramentas">
+  <input id="busca" type="search" placeholder="Buscar na loja…" autocomplete="off" aria-label="Buscar na loja">
+  <select id="categoria" aria-label="Filtrar por categoria">
+    <option value="">Todas as categorias</option>
+  </select>
+  <select id="ordem" aria-label="Ordenar">
+    <option value="downloads">Mais baixados</option>
+    <option value="rating">Melhor avaliados</option>
+    <option value="title">Nome (A–Z)</option>
+    <option value="size">Menor tamanho</option>
+  </select>
+</section>
+
+<p id="estado" class="estado" role="status">Carregando a loja…</p>
+<main id="grade" class="grade" aria-live="polite"></main>
+
+<footer class="rodape">
+  <p id="atualizado"></p>
+  <p>Catálogo assinado pelos computadores da rede e conferido nesta página. Nenhum endereço de computador aparece aqui.</p>
+</footer>
+
+<script src="app.js"></script>
+</body>
+</html>

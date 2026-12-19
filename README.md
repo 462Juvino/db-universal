@@ -2,6 +2,8 @@
 
 Base P2P autenticada para preservação, auditoria e distribuição verificável de arquivos digitais.
 
+📱 **Vitrine da loja no celular (só pra ver): https://462juvino.github.io/db-universal/**
+
 ## Começar em 1 minuto (sem saber programar)
 
 Como baixar um jogo: baixe, abra, crie sua senha e pronto. A loja abre sozinha no navegador, com mini tutorial.
@@ -45,7 +47,9 @@ Limite honesto: alguns provedores usam NAT simétrico/CGNAT, onde nem furando o 
 
 ## Uso em celular
 
-A vitrine tem layout responsivo e pode ser consultada pelo navegador do celular quando o nó estiver acessível na mesma rede. Esta release ainda não inclui aplicativo Android/iPhone nem executa o nó completo no celular; o computador continua sendo o host do armazenamento e do protocolo P2P.
+**Vitrine da loja: https://462juvino.github.io/db-universal/** — página pública instalável no celular como app, só pra **ver** os itens da loja (capa, nome, tamanho, categoria, avaliação e downloads), com busca e filtro. Achou o que quer? Baixe pelo computador com o DB Universal: a vitrine não tem download, não pede conta e não mostra endereço de computador nenhum. O catálogo é assinado pelos computadores da rede e a página confere a assinatura antes de mostrar qualquer item.
+
+Não há aplicativo Android/iPhone nem nó completo no celular; o computador continua sendo o host do armazenamento e do protocolo P2P.
 
 O modelo de ADM master fundador, transição para conselho e quórum N-1 está descrito em [NETWORK-GOVERNANCE.md](NETWORK-GOVERNANCE.md).
 

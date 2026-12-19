@@ -6,6 +6,7 @@
 # mentira (nova versão avisa, rede morta fica em silêncio); API pública
 # continua somente leitura; logo novo na tela servida.
 set -euo pipefail
+export DB_UNIVERSAL_LOCAL_TOKEN="${DB_UNIVERSAL_LOCAL_TOKEN:-test-token-local}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 export PATH="$HOME/.cargo/bin:${PATH}:/usr/local/rustup/toolchains/1.97.1-aarch64-unknown-linux-gnu/bin"
@@ -45,7 +46,7 @@ python3 -m http.server "$PORT_UPD" --bind 127.0.0.1 --directory "$TMP/release" >
 PID_UPD=$!
 wait_port() {
   for _ in $(seq 1 50); do
-    curl -fsS "http://127.0.0.1:$1/api/v1/health" >/dev/null 2>&1 && return 0
+    curl -H "X-DB-Local-Token: test-token-local" -fsS "http://127.0.0.1:$1/api/v1/health" >/dev/null 2>&1 && return 0
     sleep 0.1
   done
   return 1
@@ -59,7 +60,7 @@ DB_UNIVERSAL_UPDATE_URL="http://127.0.0.1:1/latest.json" \
   --identity "$TMP/b/data/identity.json" >"$TMP/b.log" 2>&1 &
 PID_B=$!
 wait_port "$PORT_A"; wait_port "$PORT_B"
-curl -fsS "http://127.0.0.1:$PORT_A/" > "$TMP/ui.html"
+curl -H "X-DB-Local-Token: test-token-local" -fsS "http://127.0.0.1:$PORT_A/" > "$TMP/ui.html"
 grep -q "5ee7d1" "$TMP/ui.html"          # logo autoral embutido
 grep -q 'data-nav="pedidos"' "$TMP/ui.html"
 grep -q 'data-nav="colecoes"' "$TMP/ui.html"
@@ -67,7 +68,7 @@ grep -q "Coleções da comunidade" "$TMP/ui.html"
 grep -q "Comentários" "$TMP/ui.html"
 grep -q "Verificar atualização" "$TMP/ui.html"
 # API pública continua somente leitura, inclusive rota nova imaginada.
-CODE="$(curl -sS -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$PORT_A/api/v1/community")"
+CODE="$(curl -H "X-DB-Local-Token: test-token-local" -sS -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$PORT_A/api/v1/community")"
 [[ "$CODE" == "405" ]]
 python3 - "http://127.0.0.1:$PORT_A" "http://127.0.0.1:$PORT_B" \
   "127.0.0.1:$PORT_A" "127.0.0.1:$PORT_B" <<'PY'
@@ -76,7 +77,7 @@ base_a, base_b, peer_a, peer_b = sys.argv[1:5]
 
 def call(base, method, path, body=None):
     req = urllib.request.Request(base + path, data=body, method=method,
-                                 headers={"Content-Type": "application/json"})
+                                 headers={"Content-Type": "application/json", "X-DB-Local-Token": "test-token-local"})
     try:
         with urllib.request.urlopen(req) as r:
             return r.status, json.loads(r.read() or b"{}")

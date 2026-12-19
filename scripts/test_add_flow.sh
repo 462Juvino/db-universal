@@ -3,6 +3,7 @@
 # submeter"): escolher/arrastar/colar caminho só PREPARA; quem publica
 # é o botão grande "Subir pra rede" do rodapé fixo, nos dois modos.
 set -euo pipefail
+export DB_UNIVERSAL_LOCAL_TOKEN="${DB_UNIVERSAL_LOCAL_TOKEN:-test-token-local}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 export PATH="$HOME/.cargo/bin:${PATH}:/usr/local/rustup/toolchains/1.97.1-aarch64-unknown-linux-gnu/bin"
@@ -23,10 +24,10 @@ printf 'jogo de teste' > "$TMP/meus jogos/jogo.sfc"
 "$ROOT/target/release/db-fase0" serve "$TMP/a/data/package" --bind "127.0.0.1:$PORT" --identity "$TMP/a/data/identity.json" >"$TMP/a.log" 2>&1 &
 PID=$!
 for _ in $(seq 1 50); do
-  curl -fsS "http://127.0.0.1:$PORT/api/v1/health" >/dev/null 2>&1 && break
+  curl -H "X-DB-Local-Token: test-token-local" -fsS "http://127.0.0.1:$PORT/api/v1/health" >/dev/null 2>&1 && break
   sleep 0.1
 done
-curl -fsS "http://127.0.0.1:$PORT/" > "$TMP/ui.html"
+curl -H "X-DB-Local-Token: test-token-local" -fsS "http://127.0.0.1:$PORT/" > "$TMP/ui.html"
 # Tela: 3 passos visíveis, rodapé fixo, botão grande desabilitado com
 # motivo, item preparado com trocar/remover, sucesso com 2 saídas.
 for marker in "Escolha o arquivo ou a pasta" "Categoria, capa e descrição" \
@@ -61,7 +62,7 @@ original = os.path.join(tmp, "meus jogos", "jogo.sfc")
 
 def call(method, path, body=None):
     req = urllib.request.Request(base + path, data=body, method=method,
-                                 headers={"Content-Type": "application/json"})
+                                 headers={"Content-Type": "application/json", "X-DB-Local-Token": "test-token-local"})
     try:
         with urllib.request.urlopen(req) as r:
             return r.status, json.loads(r.read() or b"{}")

@@ -9,6 +9,7 @@
 #    sem endereço público): sincronizam e baixam SÓ pelo relay
 #    (super peer com consentimento), estado "relay" na tela.
 set -euo pipefail
+export DB_UNIVERSAL_LOCAL_TOKEN="${DB_UNIVERSAL_LOCAL_TOKEN:-test-token-local}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 export PATH="$HOME/.cargo/bin:${PATH}:/usr/local/rustup/toolchains/1.97.1-aarch64-unknown-linux-gnu/bin"
@@ -100,7 +101,7 @@ PY
 
 python3 "$TMP/board.py" "$BOARD_PORT" "$TMP/board.json" >"$TMP/board.log" 2>&1 & PIDS+=($!)
 python3 "$TMP/router.py" "$ROUTER_PORT" "$TMP/router.log" >"$TMP/router-server.log" 2>&1 & PIDS+=($!)
-for _ in $(seq 1 50); do curl -fsS "http://127.0.0.1:$BOARD_PORT/rendezvous.json" >/dev/null 2>&1 && break; sleep 0.1; done
+for _ in $(seq 1 50); do curl -H "X-DB-Local-Token: test-token-local" -fsS "http://127.0.0.1:$BOARD_PORT/rendezvous.json" >/dev/null 2>&1 && break; sleep 0.1; done
 
 for node in a b r c; do
   mkdir -p "$TMP/$node/data"
@@ -113,6 +114,7 @@ cat > "$TMP/r/data/local-settings.json" <<JSON
 JSON
 
 export DB_UNIVERSAL_STUN_SERVERS="off"
+export DB_UNIVERSAL_PUBLIC_IP_URLS="off"
 export NO_PROXY="127.0.0.1,127.0.0.2,localhost"
 export no_proxy="$NO_PROXY"
 export DB_UNIVERSAL_ALLOW_LOOPBACK_CANDIDATES=1
@@ -134,8 +136,8 @@ DB_UNIVERSAL_NATPMP=off DB_UNIVERSAL_PCP=off \
   "$BIN" serve "$TMP/c/data/package" --bind "127.0.0.1:$PORT_C" --identity "$TMP/c/data/identity.json" >"$TMP/c.log" 2>&1 & PIDS+=($!)
 
 for port in "$PORT_A" "$PORT_B" "$PORT_R" "$PORT_C"; do
-  for _ in $(seq 1 100); do curl -fsS "http://127.0.0.1:$port/api/v1/health" >/dev/null 2>&1 && break; sleep 0.1; done
-  curl -fsS "http://127.0.0.1:$port/api/v1/health" >/dev/null
+  for _ in $(seq 1 100); do curl -H "X-DB-Local-Token: test-token-local" -fsS "http://127.0.0.1:$port/api/v1/health" >/dev/null 2>&1 && break; sleep 0.1; done
+  curl -H "X-DB-Local-Token: test-token-local" -fsS "http://127.0.0.1:$port/api/v1/health" >/dev/null
 done
 
 python3 - "$PORT_A" "$PORT_B" "$PORT_C" "$TMP" <<'PY'
@@ -145,7 +147,7 @@ root = pathlib.Path(sys.argv[4])
 
 def call(base, method, path, body=None, raw=False):
     req = urllib.request.Request(base + path, data=body, method=method,
-                                 headers={"Content-Type": "application/json"})
+                                 headers={"Content-Type": "application/json", "X-DB-Local-Token": "test-token-local"})
     try:
         with urllib.request.urlopen(req, timeout=30) as r:
             data = r.read()

@@ -2,6 +2,7 @@
 # Abertura automática: padrão ligado, interruptor na tela Meu PC,
 # caminho do exe atualizado e bandeja esperando sem pedir senha.
 set -euo pipefail
+export DB_UNIVERSAL_LOCAL_TOKEN="${DB_UNIVERSAL_LOCAL_TOKEN:-test-token-local}"
 cd "$(dirname "$0")/.."
 grep -q 'id="autostartToggle"' ui/index.html
 grep -q 'Abrir o DB Universal quando ligar o PC' ui/index.html

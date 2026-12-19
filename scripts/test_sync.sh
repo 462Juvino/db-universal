@@ -4,6 +4,7 @@
 # item da rede com recibo de crédito, voto em outro PC aplicando,
 # banimento e despublicação propagando, API pública somente leitura.
 set -euo pipefail
+export DB_UNIVERSAL_LOCAL_TOKEN="${DB_UNIVERSAL_LOCAL_TOKEN:-test-token-local}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 export PATH="$HOME/.cargo/bin:${PATH}:/usr/local/rustup/toolchains/1.97.1-aarch64-unknown-linux-gnu/bin"
@@ -35,7 +36,7 @@ done
 "$ROOT/target/release/db-fase0" identity --output "$TMP/offender.json" >/dev/null
 wait_port() {
   for _ in $(seq 1 50); do
-    curl -fsS "http://127.0.0.1:$1/api/v1/health" >/dev/null 2>&1 && return 0
+    curl -H "X-DB-Local-Token: test-token-local" -fsS "http://127.0.0.1:$1/api/v1/health" >/dev/null 2>&1 && return 0
     sleep 0.1
   done
   return 1
@@ -47,12 +48,12 @@ PID_B=$!
 "$ROOT/target/release/db-fase0" serve "$TMP/c/data/package" --bind "127.0.0.1:$PORT_C" --identity "$TMP/c/data/identity.json" >"$TMP/c.log" 2>&1 &
 PID_C=$!
 wait_port "$PORT_A"; wait_port "$PORT_B"; wait_port "$PORT_C"
-curl -fsS "http://127.0.0.1:$PORT_A/" > "$TMP/ui.html"
+curl -H "X-DB-Local-Token: test-token-local" -fsS "http://127.0.0.1:$PORT_A/" > "$TMP/ui.html"
 grep -q "syncValue" "$TMP/ui.html"
 grep -q "Rede sincronizada" "$TMP/ui.html"
 grep -q "Banir um usuário da rede" "$TMP/ui.html"
 # API pública continua somente leitura.
-CODE="$(curl -sS -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$PORT_A/api/v1/sync")"
+CODE="$(curl -H "X-DB-Local-Token: test-token-local" -sS -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$PORT_A/api/v1/sync")"
 [[ "$CODE" == "405" ]]
 python3 - "http://127.0.0.1:$PORT_A" "http://127.0.0.1:$PORT_B" "http://127.0.0.1:$PORT_C" \
   "127.0.0.1:$PORT_A" "127.0.0.1:$PORT_B" "$TMP" <<'PY'
@@ -63,7 +64,7 @@ PNG = base64.b64decode(
 
 def call(base, method, path, body=None, raw=False):
     req = urllib.request.Request(base + path, data=body, method=method,
-                                 headers={"Content-Type": "application/json"})
+                                 headers={"Content-Type": "application/json", "X-DB-Local-Token": "test-token-local"})
     try:
         with urllib.request.urlopen(req) as r:
             data = r.read()

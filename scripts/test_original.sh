@@ -3,6 +3,7 @@
 # outro nó baixa servido direto do original com hash conferido,
 # mover deixa indisponível, apontar de novo volta, duplicar depois.
 set -euo pipefail
+export DB_UNIVERSAL_LOCAL_TOKEN="${DB_UNIVERSAL_LOCAL_TOKEN:-test-token-local}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 export PATH="$HOME/.cargo/bin:${PATH}:/usr/local/rustup/toolchains/1.97.1-aarch64-unknown-linux-gnu/bin"
@@ -42,11 +43,11 @@ PID_A=$!
 PID_B=$!
 for port in "$PORT_A" "$PORT_B"; do
   for _ in $(seq 1 50); do
-    curl -fsS "http://127.0.0.1:$port/api/v1/health" >/dev/null 2>&1 && break
+    curl -H "X-DB-Local-Token: test-token-local" -fsS "http://127.0.0.1:$port/api/v1/health" >/dev/null 2>&1 && break
     sleep 0.1
   done
 done
-curl -fsS "http://127.0.0.1:$PORT_A/" > "$TMP/ui.html"
+curl -H "X-DB-Local-Token: test-token-local" -fsS "http://127.0.0.1:$PORT_A/" > "$TMP/ui.html"
 grep -q "Usar o arquivo onde ele está" "$TMP/ui.html"
 grep -q "Duplicar pro DB" "$TMP/ui.html"
 grep -q "Apontar de novo" "$TMP/ui.html"
@@ -59,7 +60,7 @@ expected_hash = hashlib.sha256(content).hexdigest()
 
 def call(base, method, path, body=None, raw=False):
     req = urllib.request.Request(base + path, data=body, method=method,
-                                 headers={"Content-Type": "application/json"})
+                                 headers={"Content-Type": "application/json", "X-DB-Local-Token": "test-token-local"})
     try:
         with urllib.request.urlopen(req) as r:
             data = r.read()
