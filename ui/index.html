@@ -1030,7 +1030,7 @@ function starsHtml(item){
 }
 function downloadAction(item){
  const d=downloads.get(item.content_hash);
- if(d&&d.done)return `<button data-download="${item.content_hash}">Baixar de novo</button>`;
+ if((d&&d.done)||item.downloaded_here)return `<button data-download="${item.content_hash}">Baixado ✓ — baixar de novo</button>`;
  if(d&&d.paused)return `<button class="primary" data-resume="${item.content_hash}">Continuar download</button>`;
  if(d)return `<button data-pause-download="${item.content_hash}">Pausar download</button>`;
  return `<button class="primary" data-download="${item.content_hash}">Baixar</button>`;
@@ -1052,7 +1052,7 @@ function cardHtml(item){
    ${item.description?`<div class="desc">${esc(item.description)}</div>`:""}
    <div>${starsHtml(item)} <span class="meta">${item.rating_count?item.rating_average.toFixed(1).replace(".",",")+" · "+item.rating_count+(item.rating_count===1?" avaliação":" avaliações"):"Sem avaliações"}</span></div>
    <div class="meta">${bytes(item.size)} · ${item.downloads||0} download(s) · ${item.copies_on_network||0} cópia(s) na rede</div>
-   <div class="${ready||item.remote?"ready":"missing"}">${item.remote?"Na rede, pronto para baixar":ready?"Pronto para baixar":"Faltando pedaços ("+Math.round(item.availability_percent)+"%)"}</div>
+   <div class="${ready||item.remote?"ready":"missing"}">${item.downloaded_here?"Baixado neste computador ✓":item.remote?"Na rede, pronto para baixar":ready?"Pronto para baixar":"Faltando pedaços ("+Math.round(item.availability_percent)+"%)"}</div>
    ${progressHtml(item)}
    <div class="grow"></div>
    <div class="card-actions">${downloadAction(item)}</div>
@@ -1113,7 +1113,7 @@ function drawDetail(){
    <div class="panel"><h3>Sobre</h3>
     <p>${item.description?esc(item.description):"Quem publicou ainda não escreveu uma descrição."}</p>
     ${rateHtml(item)}
-    <p class="${ready||item.remote?"ready":"missing"}">${item.remote?"Guardado em outro computador da rede, pronto para baixar":ready?"Pronto para baixar":"Faltando pedaços ("+Math.round(item.availability_percent)+"%)"}</p>
+    <p class="${ready||item.remote?"ready":"missing"}">${item.downloaded_here?"Baixado neste computador ✓":item.remote?"Guardado em outro computador da rede, pronto para baixar":ready?"Pronto para baixar":"Faltando pedaços ("+Math.round(item.availability_percent)+"%)"}</p>
     ${progressHtml(item)}
    </div>
    <div>
@@ -1161,7 +1161,7 @@ function drawDetail(){
  };
 }
 function drawLibrary(){
- const libItems=items.filter(x=>!x.remote);
+ const libItems=items.filter(x=>!x.remote||x.downloaded_here);
  const box=$("#library");
  if(!libItems.length){box.innerHTML=`<div class="empty"><strong>Nada por aqui ainda</strong>Quando um arquivo estiver guardado neste PC, ele aparece aqui. Adicione um na área “Adicionar” ou baixe da Loja.</div>`;return}
  if(!libItems.some(x=>x.content_hash===selectedLibrary))selectedLibrary=libItems[0].content_hash;

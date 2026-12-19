@@ -1,5 +1,22 @@
 # DB Universal — Status de Continuidade
 
+## 2026-12-18 — v0.5.23 (não publicada) — "Baixado ✓" sobrevive a refresh
+- Defeito do Rafael 21:22: baixava, aparecia "baixar de novo", mas
+  ao atualizar a tela voltava como se nunca tivesse baixado.
+- Causa provada: o programa JÁ gravava o download concluído no
+  disco (downloads_local em data/local-stats.json), mas a tela
+  decidia o botão só pela memória da aba (Map downloads) e
+  ignorava o estado salvo; a biblioteca ainda escondia item
+  baixado da rede (só listava !remote).
+- Correção: campo downloaded_here no catálogo (download local
+  concluído ou item completo neste PC; API pública zera), loja e
+  detalhe mostram "Baixado neste computador ✓" e botão
+  "Baixado ✓ — baixar de novo", biblioteca inclui baixados da
+  rede. Nada é apagado nem rebaixado à toa.
+- Testes: cargo 139/139 (download_counts estendido: controle novo
+  no mesmo disco continua downloaded_here), JS node --check OK,
+  cargo fmt limpo.
+
 ## 2026-12-18 — v0.5.22 (não publicada) — download não pausa sozinho + exclusão propaga
 - Progresso real do Rafael: regras novas coladas, PC da casa achou a
   loja e baixou o 3 Ninjas, mas download pausava sozinho; no PC da

@@ -602,6 +602,11 @@ struct CatalogItem {
     my_rating: Option<u8>,
     downloads: u64,
     downloads_local: u64,
+    // Já baixado NESTE computador (download concluído gravado no
+    // disco) ou guardado completo aqui: a loja mostra "Baixado ✓"
+    // mesmo depois de atualizar a tela ou reabrir o programa.
+    #[serde(default)]
+    downloaded_here: bool,
     downloads_served: u64,
     // Capa e descrição estilo loja, vindas dos metadados assinados por
     // quem publicou (db-item-meta/1). Sem capa, a tela mantém o fundo
@@ -9124,6 +9129,7 @@ fn catalog_item(
         my_rating: rating.and_then(|(_, _, mine)| *mine),
         downloads: downloads.local.saturating_add(downloads.served),
         downloads_local: downloads.local,
+        downloaded_here: downloads.local > 0 || availability_percent >= 100.0,
         downloads_served: downloads.served,
         description: meta.map(|m| m.description.clone()).unwrap_or_default(),
         cover_hash: meta.and_then(|m| m.cover_hash.clone()),
@@ -9206,6 +9212,7 @@ fn remote_catalog_item(
         my_rating: rating.and_then(|(_, _, mine)| *mine),
         downloads: downloads.local.saturating_add(downloads.served),
         downloads_local: downloads.local,
+        downloaded_here: downloads.local > 0,
         downloads_served: downloads.served,
         description: meta.map(|m| m.description.clone()).unwrap_or_default(),
         cover_hash: meta.and_then(|m| m.cover_hash.clone()),
@@ -27250,6 +27257,7 @@ fn serve_connection(
                 item.original_path.clear();
                 item.my_rating = None;
                 item.downloads_local = 0;
+                item.downloaded_here = false;
                 item.can_delete = false;
                 item.can_edit_meta = false;
                 item
@@ -36739,6 +36747,19 @@ mod tests {
         assert_eq!(item.downloads_local, 1);
         assert_eq!(item.downloads_served, 1);
         assert_eq!(item.downloads, 2);
+        assert!(item.downloaded_here);
+        // Estado de baixado sobrevive a reabrir o programa: controle
+        // novo no mesmo disco continua marcando o item como baixado.
+        let reloaded = LocalControl::new(
+            &package,
+            manifest.clone(),
+            availability_from_manifest(&manifest),
+            None,
+            &identity.node_id,
+            &identity.public_key,
+        );
+        assert!(reloaded.catalog_items()[0].downloaded_here);
+        assert_eq!(reloaded.catalog_items()[0].downloads_local, 1);
         fs::remove_dir_all(root).unwrap();
     }
 
