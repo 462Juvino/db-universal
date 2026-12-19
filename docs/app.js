@@ -184,7 +184,7 @@ async function validSummary(raw, nowSecs) {
   if (typeof raw.signature !== "string" || !HEX128.test(raw.signature)) return null;
   if (!Number.isSafeInteger(raw.issued_at) || !Number.isSafeInteger(raw.expires_at)) return null;
   if (raw.expires_at <= nowSecs || raw.issued_at > nowSecs + 60) return null;
-  if (raw.expires_at - raw.issued_at > 8 * 86400) return null;
+  if (raw.expires_at - raw.issued_at > 31 * 86400) return null;
   if (!Array.isArray(raw.items) || raw.items.length > MAX_ITEMS) return null;
   const items = [];
   for (const rawItem of raw.items) {

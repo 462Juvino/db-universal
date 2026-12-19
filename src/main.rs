@@ -5200,7 +5200,7 @@ struct LocalControl {
     // Estado visível da vitrine (publicou quantos itens / falhou):
     // divergência loja×vitrine nunca pode ser silenciosa.
     vitrine_status: Mutex<String>,
-    bulletin_seen: Mutex<std::collections::HashMap<String, u64>>,
+    bulletin_seen: Mutex<std::collections::HashMap<String, String>>,
     bulletin_last_hash: Mutex<String>,
     bulletin_last_at: AtomicU64,
     // Presença anunciada no quadro de encontro (nunca silenciosa:
@@ -6885,10 +6885,14 @@ impl LocalControl {
                 let Ok(mut seen) = self.bulletin_seen.lock() else {
                     continue;
                 };
-                if seen.get(&id).is_some_and(|at| *at >= bulletin.issued_at) {
+                // Visto é pela assinatura (conteúdo), não pelo
+                // issued_at: republicação imediata no mesmo segundo
+                // (importou/apagou) era ignorada por quem já tinha
+                // visto o boletim anterior daquele segundo.
+                if seen.get(&id).is_some_and(|sig| sig == &bulletin.signature) {
                     continue;
                 }
-                seen.insert(id, bulletin.issued_at);
+                seen.insert(id, bulletin.signature.clone());
                 if seen.len() > 4096 {
                     seen.clear();
                 }
@@ -15164,7 +15168,10 @@ fn firebase_ping(base: &str) -> Result<RendezvousResponse> {
 const VITRINE_MAX_ITEMS: usize = 500;
 const VITRINE_COVER_MAX_BYTES: usize = 512 * 1024;
 const VITRINE_COVER_BUDGET_BYTES: usize = 1536 * 1024;
-const VITRINE_TTL_SECS: u64 = 7 * 86_400;
+// 30 dias: fundador offline nao esvazia a vitrine (ultimo resumo
+// assinado continua valendo, pagina mostra a data). Item novo de
+// outro PC so entra na vitrine quando o fundador voltar e republicar.
+const VITRINE_TTL_SECS: u64 = 30 * 86_400;
 const VITRINE_REPUBLISH_SECS: u64 = 1800;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -41331,6 +41338,43 @@ mod tests {
         );
         assert_eq!(hashes(&a), hashes(&b), "exclusão em massa convergiu");
         assert_eq!(hashes(&a).len(), 2);
+
+        // Fundador OFFLINE: rede continua sem ele. Item novo de
+        // outro PC aparece nos demais só pelo boletim dele, a
+        // exclusão do ADM continua propagando, ninguém vira
+        // fundador e, quando ele voltar, recebe o item novo.
+        let novo = manifest_from_bytes("Jogo Novo do pc teste.sfc".into(), b"novo");
+        b.catalog_records
+            .lock()
+            .unwrap()
+            .push(replica_test_record(&pc_teste, &novo, ""));
+        // Terceiro só fala com o pc teste (fundador desligado).
+        c.merge_bulletins(
+            vec![bulletin_of(&b, &pc_teste)],
+            &adm.public_key,
+            &terceiro.secret,
+        );
+        assert_eq!(hashes(&b), hashes(&c), "loja igual sem o fundador");
+        assert!(
+            hashes(&c).contains(&novo.content_hash),
+            "item novo de outro PC apareceu sem o fundador"
+        );
+        assert!(
+            !hashes(&c).contains(&mario.content_hash),
+            "exclusão do ADM propagou sem ele online"
+        );
+        for (control, secret) in [(&b, &pc_teste.secret), (&c, &terceiro.secret)] {
+            let view = control.admin_view(secret).unwrap();
+            assert_eq!(view["master_code"], nick_code(&adm.public_key));
+            assert_ne!(view["role"], "master", "ninguém vira fundador");
+        }
+        // Fundador volta: funde o boletim do pc teste e iguala.
+        a.merge_bulletins(
+            vec![bulletin_of(&b, &pc_teste)],
+            &adm.public_key,
+            &adm.secret,
+        );
+        assert_eq!(hashes(&a), hashes(&b), "fundador voltou e igualou");
         fs::remove_dir_all(root).unwrap();
     }
 
