@@ -8538,6 +8538,7 @@ impl LocalControl {
     ) -> Result<serde_json::Value> {
         decode_hash(content_hash, "content_hash")?;
         self.ensure_admin(secret)?;
+        self.ensure_local_catalog_records(secret);
         if self.tombstoned_hashes().contains(content_hash) {
             bail!("este item já foi apagado da rede");
         }
@@ -8571,30 +8572,69 @@ impl LocalControl {
         } else {
             reason.trim()
         };
-        let mut record = Tombstone {
-            version: "db-tombstone/1".into(),
-            tombstone_id: String::new(),
-            policy_id: "db-admin".into(),
-            content_hash: content_hash.to_string(),
-            reason: reason.to_string(),
-            created_at: now_secs(),
-            signer: self.public_key.clone(),
-            signature: String::new(),
-        };
-        record.tombstone_id = tombstone_id(&record);
-        record.signature = sign_with(secret, &tombstone_payload(&record))?;
-        verify_tombstone(&record)?;
+        // Mesmo item publicado de novo com outro tamanho vira outro
+        // hash e outro card (GTA 197 GB e 200 GB na loja do Rafael):
+        // apagar um deixava o gêmeo. Apaga junto os gêmeos de mesmo
+        // título e mesmo publicador original.
+        let mut targets: Vec<String> = vec![content_hash.to_string()];
+        let twin_candidates: Vec<String> = self
+            .catalog_records
+            .lock()
+            .map(|records| {
+                let titles: Vec<String> = records
+                    .iter()
+                    .filter(|item| item.record.content_hash == content_hash)
+                    .map(|item| item.record.title.trim().to_lowercase())
+                    .collect();
+                records
+                    .iter()
+                    .filter(|item| {
+                        !targets.contains(&item.record.content_hash)
+                            && titles.contains(&item.record.title.trim().to_lowercase())
+                    })
+                    .map(|item| item.record.content_hash.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for hash in twin_candidates {
+            if targets.contains(&hash) {
+                continue;
+            }
+            let twin_originals = self.original_publishers(&hash);
+            if twin_originals.contains(&self.public_key)
+                || (i_am_admin && twin_originals.iter().any(|key| originals.contains(key)))
+            {
+                targets.push(hash);
+            }
+        }
+        let deleted_count = targets.len();
         {
             let mut admin = self
                 .admin
                 .lock()
                 .map_err(|_| anyhow::anyhow!("administração bloqueada"))?;
             let state = admin.as_mut().context("administração indisponível")?;
-            if !state
-                .tombstones
-                .iter()
-                .any(|item| item.content_hash == content_hash)
-            {
+            for target in &targets {
+                if state
+                    .tombstones
+                    .iter()
+                    .any(|item| &item.content_hash == target)
+                {
+                    continue;
+                }
+                let mut record = Tombstone {
+                    version: "db-tombstone/1".into(),
+                    tombstone_id: String::new(),
+                    policy_id: "db-admin".into(),
+                    content_hash: target.clone(),
+                    reason: reason.to_string(),
+                    created_at: now_secs(),
+                    signer: self.public_key.clone(),
+                    signature: String::new(),
+                };
+                record.tombstone_id = tombstone_id(&record);
+                record.signature = sign_with(secret, &tombstone_payload(&record))?;
+                verify_tombstone(&record)?;
                 state.tombstones.push(record);
             }
             self.persist_admin(state);
@@ -8604,24 +8644,74 @@ impl LocalControl {
             "ok": true,
             "content_hash": content_hash,
             "deleted": true,
+            "deleted_count": deleted_count,
             "note": "Item apagado da rede: some do catálogo pra todo mundo e as cópias param de ser servidas. O arquivo original neste PC não foi apagado.",
         }))
     }
 
+    /// Lápide vale quando quem assinou é ADM/fundador OU o publicador
+    /// original do item. A autorização é conferida na hora de usar, não
+    /// só na chegada: a lápide costuma viajar no MESMO pacote do
+    /// catálogo e a governança é juntada antes do catálogo — conferir
+    /// só na chegada recusava a exclusão do dono e o item excluído
+    /// ficava na loja pra sempre (caso GTA do Rafael). Lápide de
+    /// desconhecido fica guardada mas inerte: só passa a valer se o
+    /// catálogo provar que o assinante é o dono, ou virar ADM.
     fn tombstoned_hashes(&self) -> std::collections::HashSet<String> {
-        self.admin
-            .lock()
-            .ok()
-            .and_then(|admin| {
-                admin.as_ref().map(|state| {
-                    state
-                        .tombstones
-                        .iter()
-                        .map(|item| item.content_hash.clone())
-                        .collect()
-                })
+        let Some((governance, tombstones)) = self.admin.lock().ok().and_then(|admin| {
+            admin
+                .as_ref()
+                .map(|state| (state.governance.clone(), state.tombstones.clone()))
+        }) else {
+            return std::collections::HashSet::new();
+        };
+        if tombstones.is_empty() {
+            return std::collections::HashSet::new();
+        }
+        // Publicador original por hash, numa passada só.
+        let mut originals: std::collections::HashMap<String, (u64, Vec<String>)> =
+            std::collections::HashMap::new();
+        if let Ok(records) = self.catalog_records.lock() {
+            for item in records.iter() {
+                let seen_at = if item.first_seen_ms > 0 {
+                    item.first_seen_ms
+                } else {
+                    item.record.updated_at.saturating_mul(1000)
+                };
+                match originals.get_mut(&item.record.content_hash) {
+                    None => {
+                        originals.insert(
+                            item.record.content_hash.clone(),
+                            (seen_at, vec![item.record.publisher.clone()]),
+                        );
+                    }
+                    Some((earliest, publishers)) => {
+                        if seen_at < *earliest {
+                            *earliest = seen_at;
+                            *publishers = vec![item.record.publisher.clone()];
+                        } else if seen_at == *earliest
+                            && !publishers.contains(&item.record.publisher)
+                        {
+                            publishers.push(item.record.publisher.clone());
+                        }
+                    }
+                }
+            }
+        }
+        tombstones
+            .iter()
+            .filter(|tombstone| {
+                admin_eligible(&governance, &tombstone.signer)
+                    || originals
+                        .get(&tombstone.content_hash)
+                        .is_some_and(|(_, publishers)| publishers.contains(&tombstone.signer))
+                    // Eu apaguei o meu item: vale aqui mesmo sem registro
+                    // de catálogo (pacote local sem registro ainda).
+                    || (tombstone.signer == self.public_key
+                        && self.package_for_hash(Some(&tombstone.content_hash)).is_some())
             })
-            .unwrap_or_default()
+            .map(|item| item.content_hash.clone())
+            .collect()
     }
 
     fn add_package(&self, package: SharedPackage) -> bool {
@@ -20275,15 +20365,13 @@ impl LocalControl {
             for tombstone in remote.tombstones.into_iter().take(SYNC_MAX_PROPOSALS) {
                 // Vale tombstone de ADM/fundador OU de quem publicou o
                 // item originalmente (dono apagando o que é dele).
-                let authorized = tombstone.signer == governance.master_public_key
-                    || governance
-                        .council
-                        .iter()
-                        .any(|member| member.public_key == tombstone.signer)
-                    || self
-                        .original_publishers(&tombstone.content_hash)
-                        .contains(&tombstone.signer);
-                if !authorized || verify_tombstone(&tombstone).is_err() {
+                // Guarda toda lápide com assinatura válida, mesmo sem
+                // autorização conhecida AINDA: ela pode ter chegado
+                // antes do catálogo que prova quem é o dono (inclusive
+                // no mesmo pacote — governança junta antes do catálogo).
+                // Quem decide se ela vale é tombstoned_hashes(), na
+                // hora de usar; lápide de estranho fica inerte.
+                if verify_tombstone(&tombstone).is_err() {
                     report.invalid += 1;
                     continue;
                 }
@@ -20984,7 +21072,128 @@ impl LocalControl {
         total
     }
 
-    /// Manifesto completo de um item da rede, buscado na origem e
+    /// Todos os endereços conhecidos de computadores que guardam este
+    /// item: fontes do catálogo + quem anuncia o item no quadro agora.
+    /// Ordem: casa, direto, ajudante, reserva. Antes o download tentava
+    /// UM endereço só — se era o público inalcançável de um NAT
+    /// simétrico, pausava mesmo com o PC do lado na mesma casa ou um
+    /// ajudante online (caso do Rafael na rede móvel).
+    fn item_source_addresses(&self, content_hash: &str) -> Vec<(String, String)> {
+        let mut sources: Vec<(String, String)> = Vec::new();
+        let mut push = |sources: &mut Vec<(String, String)>, address: &str, node_id: &str| {
+            if !address.is_empty()
+                && node_id != self.node_id
+                && !sources.iter().any(|(known, _)| known == address)
+            {
+                sources.push((address.to_string(), node_id.to_string()));
+            }
+        };
+        if let Ok(records) = self.catalog_records.lock() {
+            for item in records
+                .iter()
+                .filter(|item| item.record.content_hash == content_hash)
+            {
+                push(&mut sources, &item.source_address, &item.source_node_id);
+            }
+        }
+        for peer in rendezvous_query_all(
+            &self.rendezvous_servers_list(),
+            Some(content_hash),
+            &self.node_id,
+        ) {
+            push(&mut sources, &peer.address, &peer.node_id);
+        }
+        sources.sort_by_key(|(address, _)| sync_address_rank(address));
+        sources.truncate(24);
+        sources
+    }
+
+    /// Busca um caminho do item tentando cada fonte/endereço até um
+    /// responder. Erro final diz quantos tentou e o último motivo —
+    /// nunca um "404" mudo que a tela transforma em pausa silenciosa.
+    fn remote_fetch(
+        &self,
+        content_hash: &str,
+        path: &str,
+        punch_first: bool,
+    ) -> Result<(Vec<u8>, String, String)> {
+        let sources = self.item_source_addresses(content_hash);
+        if sources.is_empty() {
+            bail!(
+                "nenhum computador com este item está visível na rede agora;                  deixe o DB aberto que ele procura sozinho"
+            );
+        }
+        if punch_first {
+            // Avisa os donos pra furarem de volta ao mesmo tempo.
+            let mut punched: Vec<String> = Vec::new();
+            for (address, node_id) in &sources {
+                if node_id.is_empty()
+                    || address.starts_with("relay://")
+                    || address.starts_with("wss://")
+                    || punched.contains(node_id)
+                {
+                    continue;
+                }
+                punched.push(node_id.clone());
+                if let Ok(guard) = OWN_IDENTITY.lock() {
+                    if let Some(identity) = guard.as_ref() {
+                        let own = self
+                            .own_candidates
+                            .lock()
+                            .map(|c| c.clone())
+                            .unwrap_or_default();
+                        if !own.is_empty() {
+                            if let Ok(request) = make_punch_request(identity, own) {
+                                punch_request_send(
+                                    &self.rendezvous_servers_list(),
+                                    node_id,
+                                    &request,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            if !punched.is_empty()
+                && self
+                    .rendezvous_servers_list()
+                    .iter()
+                    .any(|server| is_firebase_server(server))
+            {
+                thread::sleep(std::time::Duration::from_millis(1200));
+            }
+        }
+        let mut last_error = String::new();
+        let mut tried = 0_usize;
+        for (address, expected_node) in &sources {
+            tried += 1;
+            match request_with_identity_address(address, path) {
+                Ok((body, node_id, public_key)) => {
+                    if !expected_node.is_empty() && &node_id != expected_node {
+                        last_error = "computador de origem trocou de identidade".into();
+                        continue;
+                    }
+                    return Ok((body, node_id, public_key));
+                }
+                Err(error) => {
+                    last_error = format!("{error:#}");
+                }
+            }
+        }
+        let has_helper = sources
+            .iter()
+            .any(|(a, _)| a.starts_with("relay://") || a.starts_with("wss://"));
+        bail!(
+            "não consegui falar com nenhum dos {tried} endereço(s) que guardam este item              (último motivo: {last_error}). {}",
+            if has_helper {
+                "Nem pelo ajudante abriu caminho agora."
+            } else {
+                "Nenhum ajudante alcançável está online pra repassar —                  quando um aparecer, o download continua sozinho."
+            }
+        )
+    }
+
+    /// Manifesto completo de um item da rede, buscado numa fonte e
     /// conferido contra o registro assinado do catálogo.
     fn remote_manifest(&self, content_hash: &str) -> Result<Manifest> {
         if let Some(manifest) = self
@@ -20998,17 +21207,11 @@ impl LocalControl {
         let known = self
             .known_catalog_item(content_hash)
             .context("item não está no catálogo da rede")?;
-        if known.source_address.is_empty() {
-            bail!("não sei em qual computador este item está agora");
-        }
-        let (body, node_id, _) = request_with_identity_address(
-            &known.source_address,
+        let (body, _, _) = self.remote_fetch(
+            content_hash,
             &format!("/api/v1/manifest?content_hash={content_hash}"),
-        )
-        .context("não consegui falar com o computador que guarda este item")?;
-        if !known.source_node_id.is_empty() && node_id != known.source_node_id {
-            bail!("computador de origem trocou de identidade");
-        }
+            true,
+        )?;
         let manifest: Manifest = serde_json::from_slice(&body)?;
         validate_manifest(&manifest)?;
         if manifest.content_hash != known.record.content_hash
@@ -21027,23 +21230,20 @@ impl LocalControl {
         Ok(manifest)
     }
 
-    /// Pedaço de item da rede: busca na origem, confere o hash e assina o
-    /// recibo de crédito pra quem serviu.
+    /// Pedaço de item da rede: busca numa fonte, confere o hash e assina
+    /// o recibo de crédito pra quem serviu.
     fn remote_chunk(&self, content_hash: &str, index: usize, secret: &str) -> Result<Vec<u8>> {
-        let known = self
-            .known_catalog_item(content_hash)
-            .context("item não está no catálogo da rede")?;
         let manifest = self.remote_manifest(content_hash)?;
         let expected = manifest
             .chunk_hashes
             .get(index)
             .context("pedaço fora do manifesto")?
             .clone();
-        let (bytes, node_id, public_key) = request_with_identity_address(
-            &known.source_address,
+        let (bytes, node_id, public_key) = self.remote_fetch(
+            content_hash,
             &format!("/api/v1/chunks/{index}?content_hash={content_hash}"),
-        )
-        .context("não consegui falar com o computador que guarda este item")?;
+            false,
+        )?;
         if hex_hash(hash(&bytes)) != expected {
             bail!("pedaço veio diferente do hash esperado e foi recusado");
         }
@@ -27306,22 +27506,40 @@ fn serve_connection(
             // confere o hash e assina o recibo de crédito pra ele.
             if peer_is_loopback {
                 if let Some(hash) = requested_hash.as_deref() {
-                    if let Ok(data) = control.remote_chunk(hash, index, secret) {
-                        control
-                            .uploaded_bytes
-                            .fetch_add(data.len() as u64, Ordering::Relaxed);
-                        return http_response(
-                            &mut stream,
-                            "200 OK",
-                            "application/octet-stream",
-                            &data,
-                            node_id,
-                            request_id,
-                            raw_path,
-                            secret,
-                            public_key,
-                            max_upload_bytes_per_sec,
-                        );
+                    match control.remote_chunk(hash, index, secret) {
+                        Ok(data) => {
+                            control
+                                .uploaded_bytes
+                                .fetch_add(data.len() as u64, Ordering::Relaxed);
+                            return http_response(
+                                &mut stream,
+                                "200 OK",
+                                "application/octet-stream",
+                                &data,
+                                node_id,
+                                request_id,
+                                raw_path,
+                                secret,
+                                public_key,
+                                max_upload_bytes_per_sec,
+                            );
+                        }
+                        Err(error) => {
+                            // Motivo exato pra tela: pausa muda vira
+                            // "tentando de novo: <motivo>".
+                            return http_response(
+                                &mut stream,
+                                "502 Bad Gateway",
+                                "text/plain; charset=utf-8",
+                                format!("{error:#}").as_bytes(),
+                                node_id,
+                                request_id,
+                                raw_path,
+                                secret,
+                                public_key,
+                                max_upload_bytes_per_sec,
+                            );
+                        }
                     }
                 }
             }
@@ -37339,6 +37557,89 @@ mod tests {
             .catalog_items()
             .iter()
             .any(|item| item.content_hash == manifest2.content_hash));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn tombstone_arriving_with_catalog_and_twin_delete() {
+        // Caso GTA do Rafael: lápide e catálogo chegam no MESMO pacote
+        // num PC que nunca viu o item; e o mesmo item publicado com
+        // outro tamanho (outro hash) some junto ao apagar.
+        let root = std::env::temp_dir().join(format!(
+            "db-tombstone-test-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let manifest = manifest_from_bytes("GTA VI v1.0.2".into(), b"versao um");
+        let twin = manifest_from_bytes("GTA VI v1.0.2".into(), b"versao dois maior");
+        let other = manifest_from_bytes("outro.zip".into(), b"outro");
+        let owner = rendezvous_test_identity(0xb1);
+        let fresh = rendezvous_test_identity(0xb2);
+        let stranger = rendezvous_test_identity(0xb3);
+        let control_owner = chat_test_control(&root, "owner", &owner, &manifest);
+        control_owner.ensure_admin(&owner.secret).unwrap();
+        let governance = control_owner
+            .admin
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .governance
+            .clone();
+        // Dono também publica o gêmeo (registro de catálogo assinado).
+        let control_twin = chat_test_control(&root, "twin", &owner, &twin);
+        chat_test_install_governance(&control_twin, &governance);
+        let bundle = sync_test_bundle(&control_twin, &owner, &control_owner);
+        control_owner
+            .sync_merge_bundle(bundle, "", &owner.secret, false)
+            .unwrap();
+        // Dono apaga: os dois hashes somem aqui.
+        let deleted = control_owner
+            .delete_item(&manifest.content_hash, "", &owner.secret)
+            .unwrap();
+        assert_eq!(deleted["deleted_count"], 2);
+        // PC novo recebe catálogo + lápides juntos: nada aparece.
+        let control_fresh = chat_test_control(&root, "fresh", &fresh, &other);
+        chat_test_install_governance(&control_fresh, &governance);
+        let bundle = sync_test_bundle(&control_owner, &owner, &control_fresh);
+        control_fresh
+            .sync_merge_bundle(bundle, "", &fresh.secret, false)
+            .unwrap();
+        assert!(!control_fresh
+            .catalog_items()
+            .iter()
+            .any(|item| item.content_hash == manifest.content_hash
+                || item.content_hash == twin.content_hash));
+        // Lápide de estranho é inerte: não apaga item de outro.
+        let control_stranger = chat_test_control(&root, "stranger", &stranger, &manifest);
+        chat_test_install_governance(&control_stranger, &governance);
+        // Estranho tenta apagar o "outro" do fresh via lápide forjada
+        // de autoria dele (assinatura válida, sem ser dono nem ADM).
+        let mut record = Tombstone {
+            version: "db-tombstone/1".into(),
+            tombstone_id: String::new(),
+            policy_id: "db-admin".into(),
+            content_hash: other.content_hash.clone(),
+            reason: "sabotagem".into(),
+            created_at: now_secs(),
+            signer: stranger.public_key.clone(),
+            signature: String::new(),
+        };
+        record.tombstone_id = tombstone_id(&record);
+        record.signature = sign_with(&stranger.secret, &tombstone_payload(&record)).unwrap();
+        {
+            let mut admin = control_stranger.admin.lock().unwrap();
+            admin.as_mut().unwrap().tombstones.push(record);
+        }
+        let bundle = sync_test_bundle(&control_stranger, &stranger, &control_fresh);
+        control_fresh
+            .sync_merge_bundle(bundle, "", &fresh.secret, false)
+            .unwrap();
+        assert!(control_fresh
+            .catalog_items()
+            .iter()
+            .any(|item| item.content_hash == other.content_hash));
         fs::remove_dir_all(root).unwrap();
     }
 

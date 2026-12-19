@@ -1,5 +1,37 @@
 # DB Universal — Status de Continuidade
 
+## 2026-12-18 — v0.5.22 (não publicada) — download não pausa sozinho + exclusão propaga
+- Progresso real do Rafael: regras novas coladas, PC da casa achou a
+  loja e baixou o 3 Ninjas, mas download pausava sozinho; no PC da
+  rede móvel (Win7) não baixava; GTA excluído continuava na loja.
+- Causas provadas: (1) tela transformava QUALQUER erro de pedaço em
+  "pausado" sem retentar e o aviso sumia no redesenho; (2) programa
+  buscava manifesto/pedaço num ÚNICO endereço (o público inalcançável
+  do NAT simétrico), sem tentar casa/ajudante/outras fontes, e o erro
+  virava 404 mudo; (3) lápide de exclusão viaja no mesmo pacote do
+  catálogo, mas governança junta antes do catálogo e a autorização
+  era conferida só na chegada — dono ainda desconhecido, lápide
+  recusada e item excluído ficava pra sempre. Gêmeo do mesmo item
+  com outro tamanho/hash também ficava.
+- Correções: download tenta de novo sozinho com backoff e motivo
+  visível no card ("Tentando de novo sozinho… <motivo>"), só pausa
+  se a pessoa pausar; programa tenta TODAS as fontes/endereços do
+  item (catálogo + quadro, casa→direto→ajudante→reserva, furo
+  avisado) e erro final diz quantos tentou, último motivo e se há
+  ajudante online (502 com texto pra tela, nunca 404 mudo); lápide
+  verificada fica guardada e a autorização é conferida na hora de
+  usar (ADM/dono), lápide de estranho inerte; apagar remove junto
+  gêmeos de mesmo título e mesmo publicador original.
+- Testes: cargo 139/139 (novo
+  tombstone_arriving_with_catalog_and_twin_delete: lápide+catálogo
+  juntos num PC novo somem os dois hashes, estranho não apaga),
+  NAT_RELAY_OK (sync+download direto e via relay com hash), JS
+  node --check OK, cargo fmt limpo.
+- Limite honesto: NAT simétrico dos dois lados sem ajudante
+  alcançável online continua sem caminho — agora o download fica
+  tentando e dizendo isso, em vez de pausar calado. Prova final é
+  no PC da rede móvel do Rafael com a v0.5.22 nos três PCs.
+
 ## 2026-12-18 — v0.5.21 (não publicada) — contents vazio + casa primeiro
 - Causa provada do 401 do notebook Win7 "pc teste" (data já certa):
   nó novo sem arquivos anuncia contents=[]; o Firebase apaga lista

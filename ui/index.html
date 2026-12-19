@@ -1038,7 +1038,7 @@ function downloadAction(item){
 function progressHtml(item){
  const d=downloads.get(item.content_hash);
  const pct=d&&d.total?Math.round(d.next/d.total*100):0;
- return `<div class="progress ${d?"show":""}"><small>${d?(d.done?"Download concluído":(d.paused?"Pausado em ":"Baixando… ")+pct+"%"):""}</small><div class="track"><div class="fill" style="width:${d&&d.done?100:pct}%"></div></div></div>`;
+ return `<div class="progress ${d?"show":""}"><small>${d?(d.done?"Download concluído":d.waiting?("Tentando de novo sozinho… "+pct+"% — "+esc(d.waiting)):(d.paused?"Pausado por você em ":"Baixando… ")+pct+"%"):""}</small><div class="track"><div class="fill" style="width:${d&&d.done?100:pct}%"></div></div></div>`;
 }
 function rateHtml(item){
  return `<div class="rate" aria-label="Avaliar ${esc(item.title)}"><span>Sua nota:</span>${[1,2,3,4,5].map(n=>`<button type="button" data-rate="${item.content_hash}" data-stars="${n}" class="${item.my_rating&&n<=item.my_rating?"on":""}" title="${n} estrela(s)">${item.my_rating&&n<=item.my_rating?"★":"☆"}</button>`).join("")}</div>`;
@@ -1258,10 +1258,38 @@ async function startDownload(hash){
  downloads.set(hash,{delayMs:plan?plan.delay_ms:0,parts:[],writable,folder:folderDir?{root:folderDir,buffer:new Uint8Array(0),index:null,entry:0,remaining:0,writable:null,pos:0}:null,next:0,total:item.chunks,paused:false,done:false,name:item.title,size:item.size,bytes:0,at:Date.now()});
  draw();runDownload(hash);
 }
+// Baixa um pedaço tentando de novo sozinho, com o motivo visível.
+// Download NUNCA pausa sozinho em silêncio: ou a pessoa pausa, ou ele
+// continua tentando (direto, furo e ajudante são tentados no programa)
+// até o caminho abrir. Antes qualquer erro virava "pausado" e a
+// pessoa tinha que clicar de novo sem saber o porquê.
+async function fetchChunkWithRetry(hash,index,state,redraw){
+ let waitMs=2000;
+ for(;;){
+  if(state.paused)throw new Error("__pausado__");
+  try{
+   const r=await fetch(endpoint+"/api/v1/chunks/"+index+"?content_hash="+encodeURIComponent(hash),{cache:"no-store"});
+   if(r.ok){state.waiting="";return await r.arrayBuffer()}
+   const detail=(await r.text().catch(()=>"")).trim();
+   throw new Error(r.status===503?"O compartilhamento está pausado neste computador. Aperte “Continuar tudo” no topo.":detail||("erro "+r.status));
+  }catch(e){
+   if(state.paused)throw new Error("__pausado__");
+   state.waiting=(e.message||"sem caminho agora")+" Nova tentativa em "+Math.round(waitMs/1000)+"s — pode deixar aberto.";
+   if(redraw)redraw();
+   await new Promise(r=>setTimeout(r,waitMs));
+   waitMs=Math.min(waitMs*2,30000);
+  }
+ }
+}
 async function runDownload(hash){
  const d=downloads.get(hash);if(!d||d.running)return;d.running=true;draw();
  try{
-  const manifest=await getJson("/api/v1/manifest?content_hash="+encodeURIComponent(hash));
+  let manifest=null;
+  for(let waitMs=2000;!manifest;waitMs=Math.min(waitMs*2,30000)){
+   if(d.paused){d.running=false;draw();return}
+   try{manifest=await getJson("/api/v1/manifest?content_hash="+encodeURIComponent(hash));d.waiting=""}
+   catch(e){d.waiting="Procurando quem guarda este item… "+(e.message||"")+" Tentando de novo sozinho.";draw();await new Promise(r=>setTimeout(r,waitMs))}
+  }
   d.total=manifest.chunks;
   // Quatro pedaços em voo ao mesmo tempo (um por vez desperdiçava a
   // conexão), gravando sempre em ordem. Pausar para de buscar; o que
@@ -1271,9 +1299,7 @@ async function runDownload(hash){
    while(!d.paused&&fetchNext<manifest.chunks&&inFlight.size<4){
     const index=fetchNext++;
     inFlight.set(index,(async()=>{
-     const r=await fetch(endpoint+"/api/v1/chunks/"+index+"?content_hash="+encodeURIComponent(hash),{cache:"no-store"});
-     if(!r.ok)throw new Error(r.status===503?"O compartilhamento está pausado neste computador. Aperte “Continuar tudo” no topo.":"Não consegui baixar um pedaço (erro "+r.status+").");
-     const part=await r.arrayBuffer();
+     const part=await fetchChunkWithRetry(hash,index,d,draw);
      const actual=await sha256Hex(part);
      if(actual&&manifest.chunk_hashes[index]&&actual!==manifest.chunk_hashes[index])throw new Error("Um pedaço veio diferente do esperado e foi recusado. Tente de novo.");
      return part;
@@ -1305,7 +1331,9 @@ async function runDownload(hash){
   d.done=true;d.parts=[];downloadRate=0;$("#downloadValue").textContent="0 KB/s";
   localPost("/local/v1/download-complete",{content_hash:hash}).then(()=>refresh()).catch(()=>{});
   toast("Pronto! "+d.name+" foi baixado e conferido ✓");
- }catch(e){d.paused=true;notice(e.message||"O download parou. Você pode continuar de onde estava.","bad")}
+ }catch(e){
+  if(e.message!=="__pausado__"&&!d.paused){d.paused=true;notice("Download parou: "+(e.message||"motivo desconhecido")+" Aperte Continuar download pra retomar de onde estava.","bad")}
+ }
  d.running=false;draw();
 }
 
@@ -1966,9 +1994,7 @@ async function runPartialDownload(){
    while(p.chunkPos<entry.size){
     if(p.paused){p.running=false;drawDetail();return}
     const pos=start+p.chunkPos,index=Math.floor(pos/chunkSize);
-    const r=await fetch(endpoint+"/api/v1/chunks/"+index+"?content_hash="+encodeURIComponent(fv.hash),{cache:"no-store"});
-    if(!r.ok)throw new Error("Não consegui baixar um pedaço (erro "+r.status+"). Você pode continuar de onde estava.");
-    const part=await r.arrayBuffer();
+    const part=await fetchChunkWithRetry(fv.hash,index,p,drawDetail);
     const actual=await sha256Hex(part);
     if(actual&&manifest.chunk_hashes[index]&&actual!==manifest.chunk_hashes[index])throw new Error("Um pedaço veio diferente do esperado e foi recusado. Tente continuar de novo.");
     const from=pos-index*chunkSize,take=Math.min(entry.size-p.chunkPos,part.byteLength-from);
@@ -1980,7 +2006,7 @@ async function runPartialDownload(){
   }
   p.done=true;p.current="";toast("Pronto! Arquivos selecionados baixados e conferidos ✓");
   localPost("/local/v1/download-complete",{content_hash:fv.hash}).catch(()=>{});
- }catch(e){p.paused=true;notice(e.message||"O download parou. Você pode continuar de onde estava.","bad")}
+ }catch(e){if(e.message!=="__pausado__"&&!p.paused){p.paused=true;notice("Download parou: "+(e.message||"motivo desconhecido")+" Aperte Continuar download pra retomar.","bad")}}
  p.running=false;drawDetail();
 }
 async function startPartialDownload(){
