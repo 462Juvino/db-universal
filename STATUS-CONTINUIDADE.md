@@ -1,5 +1,25 @@
 # DB Universal — Status de Continuidade
 
+## 2026-12-18 — v0.5.24 (não publicada) — relógio errado não barra mais o anúncio
+- Samsung Win7 v0.5.22 seguia com HTTP 401 mesmo após regras novas
+  coladas. Prova AO VIVO no quadro real: anúncio sem contents
+  (candidates CGNAT+hotspot) = 200, region/rendezvous_address/
+  IPv6/relay/8 candidates = 200; relógio 2 min adiantado = 401,
+  3h atrasado (fuso errado) = 401, 2 min atrasado = 200. Regras
+  ao vivo JÁ são as novas; o único campo que explica o 401 do
+  Samsung é issued_at/expires_at fora da janela (-600s/+60s) —
+  relógio/fuso do notebook ainda fora, mesmo com a data certa.
+- Correção no programa: aprende a hora certa do cabeçalho Date
+  das respostas do Firebase (inclusive da resposta 401) e assina
+  anúncios/recados com now_secs() corrigido (desvio >30s e
+  <=30 dias). Primeira tentativa pode falhar, a de 20s depois já
+  sai com hora certa. Tela diz o desvio exato ("relógio X min
+  atrasado/adiantado, já corrigi por dentro"). Mensagem de
+  contents vazio, que era inalcançável (ureq devolve Status como
+  erro), agora sai no caminho certo.
+- Testes: cargo 140/140 (novo clock_offset_learned_from_server_date),
+  cargo fmt limpo. Não publicada.
+
 ## 2026-12-18 — v0.5.23 (não publicada) — "Baixado ✓" sobrevive a refresh
 - Defeito do Rafael 21:22: baixava, aparecia "baixar de novo", mas
   ao atualizar a tela voltava como se nunca tivesse baixado.

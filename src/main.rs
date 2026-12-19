@@ -24,7 +24,7 @@ use std::{
     net::{TcpListener, TcpStream, UdpSocket},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     thread,
@@ -13663,13 +13663,29 @@ fn firebase_base(address: &str) -> String {
 
 /// Traduz a falha do anúncio pro motivo exato em português simples:
 /// a tela nunca mais diz só "confira a internet" sem dizer o quê.
-fn announce_error_detail(error: &ureq::Error) -> String {
+fn announce_error_detail(error: &ureq::Error, contents_empty: bool) -> String {
     match error {
-        ureq::Error::Status(code, _response) => {
-            let body = String::new();
+        ureq::Error::Status(code, response) => {
+            // A resposta recusada também traz a hora do servidor:
+            // se o relógio deste PC está fora da janela das regras,
+            // aprende o desvio e a próxima tentativa (20s) já sai
+            // assinada com a hora corrigida.
+            let skew = learn_clock_from_response(response);
             if *code == 400 || *code == 401 || *code == 403 {
+                if let Some(skew) = skew {
+                    let minutes = skew.abs() / 60;
+                    return format!(
+                        "o quadro de encontro recusou o anúncio (HTTP {code}): o relógio deste PC está {minutes} min {} da hora certa. Já corrigi por dentro do programa e vou tentar de novo sozinho.",
+                        if skew > 0 { "atrasado" } else { "adiantado" }
+                    );
+                }
+                if contents_empty {
+                    return format!(
+                        "o quadro de encontro recusou o anúncio (HTTP {code}): este PC ainda não publicou arquivo e as regras antigas do quadro exigem arquivo publicado pra anunciar; atualize as regras do Firebase (contents opcional)."
+                    );
+                }
                 format!(
-                    "o quadro de encontro recusou o anúncio (HTTP {code}). Causa comum: relógio deste PC errado — confira data e hora do Windows."
+                    "o quadro de encontro recusou o anúncio (HTTP {code}). Causa comum: relógio deste PC errado — confira data, hora e fuso do Windows."
                 )
             } else {
                 format!("o quadro de encontro respondeu erro HTTP {code}.")
@@ -13721,18 +13737,19 @@ fn firebase_announce(base: &str, announcement: &RendezvousAnnouncement) -> Resul
         {
             match attempt(ureq::AgentBuilder::new().build()) {
                 Ok(response) => response,
-                Err(_) => bail!("{}", announce_error_detail(&error)),
+                Err(_) => bail!(
+                    "{}",
+                    announce_error_detail(&error, announcement.contents.is_empty())
+                ),
             }
         }
-        Err(error) => bail!("{}", announce_error_detail(&error)),
+        Err(error) => bail!(
+            "{}",
+            announce_error_detail(&error, announcement.contents.is_empty())
+        ),
     };
+    learn_clock_from_response(&response);
     if response.status() >= 300 {
-        if announcement.contents.is_empty() {
-            bail!(
-                "o quadro de encontro recusou o anúncio (HTTP {}): campo contents vazio — as regras antigas do quadro exigem arquivo publicado pra anunciar; atualize as regras do Firebase (contents opcional)",
-                response.status()
-            );
-        }
         bail!(
             "o quadro de encontro recusou o anúncio (HTTP {})",
             response.status()
@@ -13762,6 +13779,7 @@ fn firebase_query(
         .timeout(std::time::Duration::from_secs(15))
         .call()
         .map_err(|error| anyhow::anyhow!("Firebase não respondeu: {error}"))?;
+    learn_clock_from_response(&response);
     let body = read_capped_string(response, 8 * 1024 * 1024)
         .map_err(|_| anyhow::anyhow!("quadro de anúncios grande demais"))?;
     Ok(parse_firebase_board(&body, content_hash, own_node_id))
@@ -13845,6 +13863,7 @@ fn firebase_ping(base: &str) -> Result<RendezvousResponse> {
         .timeout(std::time::Duration::from_secs(10))
         .call()
         .map_err(|error| anyhow::anyhow!("Firebase não respondeu: {error}"))?;
+    learn_clock_from_response(&response);
     let body = read_capped_string(response, 1024 * 1024)?;
     let known = serde_json::from_str::<std::collections::HashMap<String, serde_json::Value>>(&body)
         .map(|board| board.len())
@@ -15701,11 +15720,101 @@ fn now_millis() -> u64 {
         .as_millis() as u64
 }
 
-fn now_secs() -> u64 {
+fn raw_now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+// Relógio do PC errado (notebook antigo com data/fuso trocado) fazia o
+// quadro recusar o anúncio com HTTP 401 pra sempre: as regras exigem
+// issued_at dentro de -600s/+60s do relógio DO SERVIDOR. O programa
+// aprende a hora certa do cabeçalho Date das respostas do Firebase
+// (HTTPS) e passa a assinar anúncios/recados com a hora corrigida —
+// leigo não precisa acertar relógio nem fuso pra entrar na rede.
+static CLOCK_OFFSET_SECS: AtomicI64 = AtomicI64::new(0);
+
+fn now_secs() -> u64 {
+    let offset = CLOCK_OFFSET_SECS.load(Ordering::Relaxed);
+    if offset >= 0 {
+        raw_now_secs().saturating_add(offset as u64)
+    } else {
+        raw_now_secs().saturating_sub(offset.unsigned_abs())
+    }
+}
+
+/// Desvio que vale corrigir: mais de 30s (abaixo é ruído do cabeçalho
+/// Date, resolução de 1s) e no máximo 30 dias (além disso é resposta
+/// estranha, não relógio de PC).
+fn clock_offset_for(server_epoch: u64, raw_epoch: u64) -> Option<i64> {
+    let skew = server_epoch as i64 - raw_epoch as i64;
+    if skew.abs() > 30 && skew.abs() <= 30 * 24 * 3600 {
+        Some(skew)
+    } else {
+        None
+    }
+}
+
+/// Aprende o desvio do relógio a partir da hora do servidor.
+/// Devolve o desvio em segundos quando corrigiu.
+fn learn_clock_offset(server_epoch: u64) -> Option<i64> {
+    let skew = clock_offset_for(server_epoch, raw_now_secs())?;
+    CLOCK_OFFSET_SECS.store(skew, Ordering::Relaxed);
+    eprintln!("WARN clock_offset_learned skew_secs={skew}");
+    Some(skew)
+}
+
+/// "Fri, 18 Dec 2026 21:27:07 GMT" -> epoch. Sem dependência nova.
+fn parse_http_date(value: &str) -> Option<u64> {
+    let parts: Vec<&str> = value.split_whitespace().collect();
+    if parts.len() != 6 {
+        return None;
+    }
+    let day: i64 = parts[1].parse().ok()?;
+    let month: i64 = match parts[2] {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts[3].parse().ok()?;
+    let mut time = parts[4].split(':');
+    let hour: i64 = time.next()?.parse().ok()?;
+    let minute: i64 = time.next()?.parse().ok()?;
+    let second: i64 = time.next()?.parse().ok()?;
+    if !(1..=31).contains(&day)
+        || !(0..24).contains(&hour)
+        || !(0..60).contains(&minute)
+        || !(0..61).contains(&second)
+    {
+        return None;
+    }
+    // Dias desde 1970-01-01 (algoritmo civil de Howard Hinnant).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    let epoch = days * 86400 + hour * 3600 + minute * 60 + second;
+    u64::try_from(epoch).ok()
+}
+
+/// Toda resposta do quadro ensina a hora certa (cabeçalho Date).
+fn learn_clock_from_response(response: &ureq::Response) -> Option<i64> {
+    let date = response.header("date")?;
+    learn_clock_offset(parse_http_date(date)?)
 }
 
 fn proposal_payload(proposal: &GovernanceProposal) -> Vec<u8> {
@@ -34098,6 +34207,30 @@ mod tests {
         let mut tampered = list.clone();
         tampered.banned.push(other.node_id.clone());
         assert!(validate_banlist(&tampered, now_secs()).is_err());
+    }
+
+    #[test]
+    fn clock_offset_learned_from_server_date() {
+        // Cabeçalho Date do Firebase -> epoch exato.
+        assert_eq!(
+            parse_http_date("Fri, 18 Dec 2026 21:27:07 GMT"),
+            Some(1_797_629_227)
+        );
+        assert_eq!(parse_http_date("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0));
+        assert_eq!(parse_http_date("lixo"), None);
+        // Notebook com fuso errado (3h atrás): corrige.
+        assert_eq!(
+            clock_offset_for(10_000_000, 10_000_000 - 3 * 3600),
+            Some(3 * 3600)
+        );
+        // Relógio 2 min adiantado: corrige (janela das regras é +60s).
+        assert_eq!(clock_offset_for(10_000_000, 10_000_000 + 120), Some(-120));
+        // Ruído pequeno e absurdo grande: não mexe.
+        assert_eq!(clock_offset_for(10_000_000, 10_000_010), None);
+        assert_eq!(
+            clock_offset_for(10_000_000, 10_000_000 - 40 * 24 * 3600),
+            None
+        );
     }
 
     #[test]
