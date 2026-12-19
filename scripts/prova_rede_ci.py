@@ -28,19 +28,57 @@ WORK = ROOT / "target" / "prova-rede"
 BOARD = "https://db-universal-encontro-default-rtdb.firebaseio.com/rendezvous.json"
 TARGET_NODE_PREFIX = os.environ.get("PROVA_TARGET_NODE", "bc24d47e")
 TARGET_HASH_PREFIX = os.environ.get("PROVA_TARGET_HASH", "f0fd2f41")
-ALIVE_MINUTES = int(os.environ.get("PROVA_ALIVE_MINUTES", "10"))
+ALIVE_MINUTES = int(os.environ.get("PROVA_ALIVE_MINUTES", "3"))
 PORT = 17000
 BASE = f"http://127.0.0.1:{PORT}"
 
-IP_RE = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b")
+IPV4_RE = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b")
+# IPv6 entre colchetes, com zona (%eth0) e porta opcionais: [fe80::1%eth0]:7001
+IPV6_BRACKET_RE = re.compile(r"\[([0-9A-Fa-f:.]+(?:%[\w.-]+)?)\](?::\d+)?")
+# IPv6 solto: forma cheia ou comprimida com ::, zona opcional.
+IPV6_BARE_RE = re.compile(
+    r"(?<![\w:.])"
+    r"(?:[0-9A-Fa-f]{1,4}:){2,7}(?:[0-9A-Fa-f]{1,4}|\d{1,3}(?:\.\d{1,3}){3})"
+    r"|(?<![\w:.])[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4})*::"
+    r"(?:[0-9A-Fa-f]{0,4}(?::(?:[0-9A-Fa-f]{0,4}|\d{1,3}(?:\.\d{1,3}){3}))*)?"
+    r"(?:%[\w.-]+)?"
+    r"(?![\w:])"
+)
+MAC_RE = re.compile(r"\b(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b")
+# Autoridade de URL (host[:porta]) e candidate relay:/wss: com host.
+URL_AUTHORITY_RE = re.compile(r"(\b[a-zA-Z][a-zA-Z0-9+.-]*://)[^\s/'\"<>]+")
+RELAY_HOST_RE = re.compile(r"\b(relay|wss):[^\s'\"<>,;]+")
 
 
 def log(msg):
     print(f"[{time.strftime('%H:%M:%S', time.gmtime())}Z] {msg}", flush=True)
 
 
+def _is_ipv6(value):
+    try:
+        return isinstance(
+            ipaddress.ip_address(value.split("%", 1)[0]), ipaddress.IPv6Address)
+    except ValueError:
+        return False
+
+
 def sanitize(text):
-    return IP_RE.sub("[ip]", text)
+    """Remove qualquer endereço do texto: IPv4, IPv6 (solto, entre
+    colchetes, com zona e porta), MAC, host de URL e candidate
+    relay:/wss:. O log do CI é público."""
+    text = re.sub(
+        r"(?<![\w:.])[0-9A-Fa-f:]*::[0-9A-Fa-f:]*"
+        r"\d{1,3}(?:\.\d{1,3}){3}(?![\w:.])",
+        lambda m: "[ip]" if _is_ipv6(m.group(0)) else m.group(0), text)
+    text = IPV6_BRACKET_RE.sub(
+        lambda m: "[ip]" if _is_ipv6(m.group(1)) else m.group(0), text)
+    text = IPV6_BARE_RE.sub(
+        lambda m: "[ip]" if _is_ipv6(m.group(0)) else m.group(0), text)
+    text = IPV4_RE.sub("[ip]", text)
+    text = MAC_RE.sub("[mac]", text)
+    text = URL_AUTHORITY_RE.sub(r"\1[host]", text)
+    text = RELAY_HOST_RE.sub(r"\1:[host]", text)
+    return text
 
 
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -91,9 +129,9 @@ def catalog_items():
     return data.get("items", [])
 
 
-def sync_once(peer=None):
+def sync_once(peer=None, timeout=60):
     body = {"peer": peer} if peer else {}
-    code, data = call("POST", "/local/v1/sync", body, timeout=120)
+    code, data = call("POST", "/local/v1/sync", body, timeout=timeout)
     report = data.get("report", {}) if isinstance(data, dict) else {}
     numeric = {k: v for k, v in report.items() if isinstance(v, (int, float))}
     return code, numeric
@@ -240,7 +278,7 @@ def main():
         # Sincroniza até o catálogo trazer o conteúdo alvo, alternando
         # sincronização geral e direta com o candidate público do alvo.
         target_item = None
-        for attempt in range(1, 11):
+        for attempt in range(1, 9):
             peer = f"{target[0]}:{target[1]}" if target and attempt % 2 == 0 else None
             code, report = sync_once(peer)
             if attempt == 3:
@@ -255,7 +293,7 @@ def main():
             if found:
                 target_item = found[0]
                 break
-            time.sleep(8)
+            time.sleep(5)
 
         proof_ok = False
         if target_item:
@@ -309,7 +347,7 @@ def main():
         log(f"ficando vivo por {ALIVE_MINUTES} min para o download do item de teste")
         for minute in range(1, ALIVE_MINUTES + 1):
             time.sleep(60)
-            code, report = sync_once()
+            code, report = sync_once(timeout=45)
             log(f"vivo há {minute} min (sync HTTP {code}, report={report})")
         log("encerrando o nó temporário")
         return 0 if proof_ok else 1
