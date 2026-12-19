@@ -11,13 +11,13 @@
         ".write": "(!newData.exists() && data.exists() && data.child('expires_at').val() * 1000 < now) || (newData.exists() && newData.child('node_id').val() === $node_id && newData.child('version').val() === 'db-rendezvous/1' && newData.child('expires_at').isNumber() && newData.child('expires_at').val() * 1000 > now && newData.child('expires_at').val() * 1000 < now + 600000 && newData.child('issued_at').isNumber() && newData.child('issued_at').val() * 1000 < now + 60000 && newData.child('issued_at').val() * 1000 > now - 600000)",
         "candidates": {
           "$i": {
-            ".validate": "newData.isString() && newData.val().length <= 64"
+            ".validate": "$i.matches(/^[0-7]$/) && newData.isString() && newData.val().length <= 64"
           },
           ".validate": "newData.hasChildren() && !newData.hasChild('8')"
         },
         "contents": {
           "$i": {
-            ".validate": "newData.isString() && newData.val().length === 64"
+            ".validate": "$i.matches(/^([0-9]|[1-9][0-9]|1[0-2][0-9])$/) && newData.isString() && newData.val().matches(/^[0-9a-f]{64}$/)"
           },
           ".validate": "!newData.hasChild('128')"
         },
@@ -28,13 +28,13 @@
           ".validate": "newData.isNumber()"
         },
         "node_id": {
-          ".validate": "newData.isString() && newData.val().length === 64 && newData.val() === $node_id"
+          ".validate": "newData.isString() && newData.val().matches(/^[0-9a-f]{64}$/) && newData.val() === $node_id"
         },
         "nonce": {
-          ".validate": "newData.isString() && newData.val().length >= 16 && newData.val().length <= 64"
+          ".validate": "newData.isString() && newData.val().matches(/^[0-9a-f]{16,64}$/)"
         },
         "public_key": {
-          ".validate": "newData.isString() && newData.val().length === 64"
+          ".validate": "newData.isString() && newData.val().matches(/^[0-9a-f]{64}$/)"
         },
         "region": {
           ".validate": "newData.isString() && newData.val().length <= 32"
@@ -43,7 +43,7 @@
           ".validate": "newData.isString() && newData.val().length <= 64"
         },
         "signature": {
-          ".validate": "newData.isString() && newData.val().length === 128"
+          ".validate": "newData.isString() && newData.val().matches(/^[0-9a-f]{128}$/)"
         },
         "version": {
           ".validate": "newData.isString() && newData.val() === 'db-rendezvous/1'"
@@ -58,10 +58,10 @@
             ".validate": false
           },
           ".validate": "newData.hasChildren(['version','from_node_id','public_key','candidates','issued_at','expires_at','nonce','signature'])",
-          ".write": "(!newData.exists() && data.exists()) || (newData.exists() && newData.child('from_node_id').val() === $from && newData.child('version').val() === 'db-punch/1' && newData.child('expires_at').isNumber() && newData.child('expires_at').val() * 1000 > now && newData.child('expires_at').val() * 1000 < now + 180000 && newData.child('issued_at').isNumber() && newData.child('issued_at').val() * 1000 < now + 60000)",
+          ".write": "(!newData.exists() && data.exists() && data.child('expires_at').val() * 1000 < now) || (newData.exists() && newData.child('from_node_id').val() === $from && newData.child('version').val() === 'db-punch/1' && newData.child('expires_at').isNumber() && newData.child('expires_at').val() * 1000 > now && newData.child('expires_at').val() * 1000 < now + 180000 && newData.child('issued_at').isNumber() && newData.child('issued_at').val() * 1000 < now + 60000)",
           "candidates": {
             "$i": {
-              ".validate": "newData.isString() && newData.val().length <= 64"
+              ".validate": "$i.matches(/^[0-7]$/) && newData.isString() && newData.val().length <= 64"
             },
             ".validate": "newData.hasChildren() && !newData.hasChild('8')"
           },
@@ -69,19 +69,19 @@
             ".validate": "newData.isNumber()"
           },
           "from_node_id": {
-            ".validate": "newData.isString() && newData.val().length === 64 && newData.val() === $from"
+            ".validate": "newData.isString() && newData.val().matches(/^[0-9a-f]{64}$/) && newData.val() === $from"
           },
           "issued_at": {
             ".validate": "newData.isNumber()"
           },
           "nonce": {
-            ".validate": "newData.isString() && newData.val().length >= 16 && newData.val().length <= 64"
+            ".validate": "newData.isString() && newData.val().matches(/^[0-9a-f]{16,64}$/)"
           },
           "public_key": {
-            ".validate": "newData.isString() && newData.val().length === 64"
+            ".validate": "newData.isString() && newData.val().matches(/^[0-9a-f]{64}$/)"
           },
           "signature": {
-            ".validate": "newData.isString() && newData.val().length === 128"
+            ".validate": "newData.isString() && newData.val().matches(/^[0-9a-f]{128}$/)"
           },
           "version": {
             ".validate": "newData.isString() && newData.val() === 'db-punch/1'"
@@ -98,19 +98,19 @@
         ".validate": "newData.hasChildren(['version','os','ram_bytes','disk_free_bytes','kind','message','created_at'])",
         ".write": "!data.exists() && newData.exists()",
         "version": {
-          ".validate": "newData.isString() && newData.val().length <= 32"
+          ".validate": "newData.isString() && newData.val().matches(/^[0-9]+\\.[0-9]+\\.[0-9]+$/)"
         },
         "os": {
-          ".validate": "newData.isString() && newData.val().length <= 32"
+          ".validate": "newData.isString() && newData.val().matches(/^[a-z]{1,16}$/)"
         },
         "ram_bytes": {
-          ".validate": "newData.isNumber() && newData.val() >= 0"
+          ".validate": "newData.isNumber() && newData.val() >= 0 && newData.val() <= 1099511627776"
         },
         "disk_free_bytes": {
-          ".validate": "newData.isNumber() && newData.val() >= 0"
+          ".validate": "newData.isNumber() && newData.val() >= 0 && newData.val() <= 1125899906842624"
         },
         "kind": {
-          ".validate": "newData.isString() && newData.val().length <= 64"
+          ".validate": "newData.isString() && newData.val().matches(/^[a-z0-9_-]{1,64}$/)"
         },
         "message": {
           ".validate": "newData.isString() && newData.val().length <= 500"

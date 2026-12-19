@@ -1,5 +1,36 @@
 # DB Universal — Status de Continuidade
 
+## 2026-12-19 — v0.5.27 (não publicada) — auditoria adversarial vazamento/brechas
+- Pedido do Rafael 2026-12-18 23:10. Três frentes somente leitura
+  (vazamento, invasão, abuso) + correções com prova.
+- FECHADO: token por execução em todo /local/v1 (entregue só na
+  tela com Host loopback exato; avatar GET exceção), Host/Origin
+  com porta numérica exata; pendente de atualização só aplica com
+  prova SHA-256 gravada na criação e sem symlink (plantado sem
+  prova é apagado, teste novo); pausado barra toda a API pública
+  exceto health; catálogo público sem downloads_served/original_*;
+  painel de erros com sanitização robusta (caminho com espaço,
+  UNC, e-mail, IP), RAM/disco arredondados, anti-spam 1/min e
+  mesmo erro 1/h; regras Firebase: chaves candidates/contents só
+  numéricas com teto real (não-numérica furava), punch delete só
+  expirado, hex/formato e tetos em /erros; teto padrão de upload
+  8 MiB/s por resposta no app; capa/avatar respeitam limite de
+  disco e teto de 512 MiB de metadados; mensagem removida do chat
+  não viaja mais com corpo; relay com ritmo 16 MiB/s + teto 4 GiB;
+  cota de 100 tombstones por assinante estranho (ADM isento).
+- RESÍDUO honesto: quadro Firebase público liga node_id a IP/
+  inventário/horários e escrita sem autenticação permite
+  sobrescrever anúncio alheio (DoS até reanunciar) e spam em
+  /erros no mesmo banco da presença — regra RTDB não verifica
+  assinatura nem faz rate limit; separar projeto de erros e/ou
+  escrita verificada é o próximo passo. Um ADM sozinho ainda forja
+  governança/banlist (quórum real pendente), fundador TOFU sem
+  chave pinada, quarentena só por hash exato, sybil infla
+  crédito/Pro/rating, originalidade por data declarada pode ser
+  retrodatada, atualização sem assinatura própria (hash da mesma
+  release), API de pares sem autenticação do solicitante.
+- Rafael precisa colar as regras novas no console do Firebase.
+
 ## 2026-12-18 — v0.5.25 (não publicada) — loja utilizável, capa em todos, catálogo converge
 - Fileiras da loja: atualização de 4s redesenhava e resetava a
   rolagem (último jogo impossível de ver). Agora captureScroll/

@@ -694,6 +694,11 @@ struct ServeConfig {
 
 fn apply_profile(mut config: ServeConfig) -> Result<ServeConfig> {
     let Some(profile) = config.profile.as_deref() else {
+        // Teto padrão de upload por resposta: app comum não serve
+        // sem limite pra qualquer um da internet (abuso de banda).
+        config
+            .max_upload_bytes_per_sec
+            .get_or_insert(8 * 1024 * 1024);
         return Ok(config);
     };
     let values = match profile {
@@ -1024,19 +1029,68 @@ struct LocalStatus {
 }
 
 fn sanitize_error_message(message: &str) -> String {
-    // Tira caminhos pessoais (C:\Users\nome, /home/nome) e limita.
+    // Relatório de erro sai do PC: nenhum caminho pessoal, e-mail ou
+    // IP pode ir junto. Caminho com espaço é consumido até aspas/;/
+    // fim da linha (privacidade primeiro, mesmo cortando o resto).
     let mut out = String::new();
-    for word in message.split_whitespace() {
-        let lower = word.to_lowercase();
-        if lower.contains(":\\users\\") || lower.starts_with("/home/") || lower.contains("/users/")
-        {
-            out.push_str("[caminho] ");
-        } else {
-            out.push_str(word);
+    let chars: Vec<char> = message.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let rest: String = chars[i..].iter().collect();
+        let lower = rest.to_lowercase();
+        let path_start = (chars[i].is_ascii_alphabetic()
+            && chars.get(i + 1) == Some(&':')
+            && matches!(chars.get(i + 2), Some('\\' | '/')))
+            || lower.starts_with("\\\\")
+            || lower.starts_with("/home/")
+            || lower.starts_with("/users/")
+            || lower.starts_with("~/");
+        if path_start {
+            out.push_str("[caminho]");
+            i += 1;
+            while i < chars.len() && !matches!(chars[i], '"' | '\'' | ';' | '\n' | '\r') {
+                i += 1;
+            }
+            continue;
+        }
+        // Palavra a palavra: e-mail e IP viram marcador.
+        if chars[i].is_whitespace() {
             out.push(' ');
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < chars.len() && !chars[i].is_whitespace() {
+            i += 1;
+        }
+        let word: String = chars[start..i].iter().collect();
+        let core = word.trim_matches(|c: char| "\"'(),[]{}".contains(c));
+        let is_email =
+            core.contains('@') && core.rsplit('@').next().is_some_and(|d| d.contains('.'));
+        let is_ipv4 = core
+            .split(':')
+            .next()
+            .is_some_and(|h| h.parse::<std::net::Ipv4Addr>().is_ok());
+        let is_ipv6 = core.contains("::")
+            && core
+                .trim_matches(|c| c == '[' || c == ']')
+                .split('%')
+                .next()
+                .is_some_and(|h| h.parse::<std::net::Ipv6Addr>().is_ok());
+        if is_email {
+            out.push_str("[email]");
+        } else if is_ipv4 || is_ipv6 {
+            out.push_str("[ip]");
+        } else {
+            out.push_str(&word);
         }
     }
-    out.trim().chars().take(500).collect()
+    out.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(500)
+        .collect()
 }
 
 fn error_report_payload(
@@ -1048,8 +1102,8 @@ fn error_report_payload(
     serde_json::json!({
         "version": APP_VERSION,
         "os": std::env::consts::OS,
-        "ram_bytes": ram_bytes.unwrap_or(0),
-        "disk_free_bytes": disk_free.unwrap_or(0),
+        "ram_bytes": ram_bytes.map(|v| v / (16 * 1024 * 1024) * (16 * 1024 * 1024)).unwrap_or(0),
+        "disk_free_bytes": disk_free.map(|v| v / (1024 * 1024 * 1024) * (1024 * 1024 * 1024)).unwrap_or(0),
         "kind": kind.chars().take(64).collect::<String>(),
         "message": sanitize_error_message(message),
         "created_at": now_secs(),
@@ -4420,14 +4474,41 @@ fn protected_folder_message(dir: &Path) -> String {
 
 /// Guarda a versão nova como pendente ao lado do exe, pra entrar na
 /// próxima abertura. false = nem isso deu (pasta protegida).
+fn pending_proof_path(pending: &Path) -> PathBuf {
+    pending.with_extension("sha256")
+}
+
+fn file_sha256_hex(path: &Path) -> Option<String> {
+    let mut file = fs::File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer).ok()?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Some(hex::encode(hasher.finalize()))
+}
+
 fn save_pending_update(
     staged: &Path,
     pending: &Path,
     delays_ms: &[u64],
     rename: &mut dyn FnMut(&Path, &Path) -> std::io::Result<()>,
 ) -> bool {
+    // Prova de origem: hash do programa baixado e conferido fica
+    // gravado; pendente plantado sem prova (pasta extraída da rede,
+    // outro usuário) não é executado na abertura.
+    let Some(digest) = file_sha256_hex(staged) else {
+        return false;
+    };
     let _ = fs::remove_file(pending);
-    rename_with_retry_using(staged, pending, delays_ms, rename).is_ok()
+    if !rename_with_retry_using(staged, pending, delays_ms, rename).is_ok() {
+        return false;
+    }
+    fs::write(pending_proof_path(pending), digest).is_ok()
 }
 
 /// Desfaz a troca: tira o que estiver no lugar e volta a reserva,
@@ -4616,6 +4697,17 @@ fn apply_pending_update_with(
     // tamanho mínimo): pendente quebrada é apagada e a versão atual
     // abre — nunca trava a abertura nem entra em laço.
     let valid = (|| {
+        if fs::symlink_metadata(&pending)
+            .ok()?
+            .file_type()
+            .is_symlink()
+        {
+            return None;
+        }
+        let proof = fs::read_to_string(pending_proof_path(&pending)).ok()?;
+        if file_sha256_hex(&pending)? != proof.trim() {
+            return None;
+        }
         if fs::metadata(&pending).ok()?.len() < 100_000 {
             return None;
         }
@@ -4630,8 +4722,10 @@ fn apply_pending_update_with(
     .unwrap_or(false);
     if !valid {
         let _ = fs::remove_file(&pending);
+        let _ = fs::remove_file(pending_proof_path(&pending));
         return PendingUpdate::KeptOld;
     }
+    let _ = fs::remove_file(pending_proof_path(&pending));
     // Cópia extra segurando o exe (bandeja) sai antes da troca.
     kill_extra(target_exe);
     let old = update_sidecar_path(dir, "antigo");
@@ -4653,6 +4747,9 @@ fn apply_pending_update_with(
         // Versão nova não abriu: ela volta a ser pendente e a antiga
         // volta pro lugar, sem perder nenhuma das duas.
         let _ = rename_with_retry_using(target_exe, &pending, delays_ms, rename);
+        if let Some(digest) = file_sha256_hex(&pending) {
+            let _ = fs::write(pending_proof_path(&pending), digest);
+        }
         rollback_program_swap(&old, target_exe, delays_ms, rename);
         return PendingUpdate::KeptOld;
     }
@@ -6106,6 +6203,22 @@ impl LocalControl {
     ) -> bool {
         if self.error_report_consent() != Some(true) {
             return false;
+        }
+        // Anti-spam: no máximo 1 relatório por minuto e o mesmo erro
+        // só de novo depois de 1 hora — erro em loop não inunda o
+        // painel nem a cota do Firebase.
+        static LAST: Mutex<Option<(u64, String)>> = Mutex::new(None);
+        let now = now_secs();
+        let fingerprint = format!("{kind}:{}", sanitize_error_message(message));
+        if let Ok(mut last) = LAST.lock() {
+            if let Some((at, previous)) = last.as_ref() {
+                if now.saturating_sub(*at) < 60
+                    || (previous == &fingerprint && now.saturating_sub(*at) < 3600)
+                {
+                    return false;
+                }
+            }
+            *last = Some((now, fingerprint));
         }
         send(error_report_payload(
             kind,
@@ -8928,6 +9041,29 @@ impl LocalControl {
         fs::create_dir_all(&library)?;
         let final_package = library.join(&cover_hash);
         if !final_package.exists() {
+            // Metadado remoto também ocupa disco: capa/avatar novos
+            // respeitam o limite do usuário e um teto próprio, senão
+            // Sybil enche o PC com capas de 2 MiB fora da quota.
+            let cover_bytes: u64 = self
+                .packages
+                .lock()
+                .map(|packages| {
+                    packages
+                        .iter()
+                        .filter(|package| package.manifest.kind == "cover")
+                        .map(|package| package.manifest.size)
+                        .sum()
+                })
+                .unwrap_or(0);
+            if cover_bytes.saturating_add(bytes.len() as u64) > 512 * 1024 * 1024 {
+                bail!("limite de capas/fotos guardadas neste computador atingido");
+            }
+            if let Some(limit) = self.disk_limit() {
+                let used = directory_size_cached(&self.data_directory);
+                if used.saturating_add(bytes.len() as u64) > limit {
+                    bail!("limite de disco definido por você atingido");
+                }
+            }
             let temporary = library.join(format!(
                 ".tmp-cover-{}-{}",
                 std::process::id(),
@@ -9560,27 +9696,36 @@ fn parse_vmrss_bytes(status: &str) -> Option<u64> {
     })
 }
 
+fn loopback_host_port(value: &str) -> bool {
+    // Host exato com porta numérica opcional: "127.0.0.1:7000@evil"
+    // e "localhost:abc" não passam.
+    let value = value.trim().to_ascii_lowercase();
+    for host in ["127.0.0.1", "localhost", "[::1]"] {
+        if value == host {
+            return true;
+        }
+        if let Some(port) = value.strip_prefix(&format!("{host}:")) {
+            return !port.is_empty()
+                && port.len() <= 5
+                && port.chars().all(|c| c.is_ascii_digit())
+                && port.parse::<u16>().is_ok();
+        }
+    }
+    false
+}
+
 fn local_request_allowed(peer_is_loopback: bool, host: Option<&str>, origin: Option<&str>) -> bool {
     if !peer_is_loopback {
         return false;
     }
-    // Proteção contra DNS rebinding: o Host precisa ser local.
-    let host_ok = host.is_some_and(|host| {
-        let host = host.trim().to_ascii_lowercase();
-        host == "localhost"
-            || host.starts_with("localhost:")
-            || host == "127.0.0.1"
-            || host.starts_with("127.0.0.1:")
-            || host == "[::1]"
-            || host.starts_with("[::1]:")
-    });
-    if !host_ok {
+    // Proteção contra DNS rebinding: o Host precisa ser local exato.
+    if !host.is_some_and(loopback_host_port) {
         return false;
     }
     // Um site qualquer aberto no navegador não pode controlar o nó.
-    // Origin precisa ser loopback EXATO (127.0.0.1.evil.com não passa)
-    // e "null" (iframe sandboxed/arquivo html baixado) é recusado.
-    // Sem Origin = cliente nativo local (scripts/CLI), não navegador.
+    // Origin precisa ser loopback EXATO e "null" (iframe sandboxed/
+    // arquivo html baixado) é recusado. Sem Origin = cliente nativo
+    // local, que ainda precisa do token do controle local.
     match origin {
         None => true,
         Some(origin) => {
@@ -9588,15 +9733,43 @@ fn local_request_allowed(peer_is_loopback: bool, host: Option<&str>, origin: Opt
             let Some(rest) = origin.strip_prefix("http://") else {
                 return false;
             };
-            let host = rest.split('/').next().unwrap_or("");
-            host == "127.0.0.1"
-                || host.starts_with("127.0.0.1:")
-                || host == "localhost"
-                || host.starts_with("localhost:")
-                || host == "[::1]"
-                || host.starts_with("[::1]:")
+            loopback_host_port(rest.split('/').next().unwrap_or(""))
         }
     }
+}
+
+/// Token do controle local: gerado a cada execução, entregue só
+/// dentro da tela servida neste PC (Host loopback conferido) e
+/// exigido em todo /local/v1. Outro processo/usuário local ou
+/// página de outro localhost não controla a conta. Testes podem
+/// fixar via ambiente. Foto de perfil (GET avatar) é exceção:
+/// <img> não manda header e a foto já é pública na rede.
+fn local_token() -> &'static str {
+    static TOKEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TOKEN.get_or_init(|| {
+        if let Ok(value) = std::env::var("DB_UNIVERSAL_LOCAL_TOKEN") {
+            if value.len() >= 8 {
+                return value;
+            }
+        }
+        let mut bytes = [0u8; 32];
+        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut bytes);
+        hex::encode(bytes)
+    })
+}
+
+fn local_token_ok(provided: Option<&str>) -> bool {
+    let expected = local_token().as_bytes();
+    let Some(provided) = provided else {
+        return false;
+    };
+    let provided = provided.as_bytes();
+    provided.len() == expected.len()
+        && provided
+            .iter()
+            .zip(expected)
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+            == 0
 }
 
 fn sanitize_upload_name(name: &str) -> String {
@@ -12868,21 +13041,45 @@ fn read_json_line(stream: &mut TcpStream, maximum: usize) -> Result<serde_json::
 /// Copia bytes nos dois sentidos até um lado fechar (com timeout de
 /// ociosidade nos sockets, definido por quem chama).
 fn pipe_streams(a: TcpStream, b: TcpStream) {
-    let Ok(mut a_read) = a.try_clone() else {
+    let Ok(a_read) = a.try_clone() else {
         return;
     };
-    let Ok(mut b_write) = b.try_clone() else {
+    let Ok(b_write) = b.try_clone() else {
         return;
     };
-    // Teto de volume por sessão de relay: ajudante não vira banda infinita.
+    // Teto de volume e ritmo por sessão de relay: ajudante não vira
+    // proxy de banda genérico na conta de quem ajuda.
     const RELAY_MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
-    let forward = thread::spawn(move || {
-        let _ = std::io::copy(&mut a_read.take(RELAY_MAX_BYTES), &mut b_write);
-        let _ = b_write.shutdown(std::net::Shutdown::Write);
-    });
-    let (mut b_read, mut a_write) = (b, a);
-    let _ = std::io::copy(&mut b_read.take(RELAY_MAX_BYTES), &mut a_write);
-    let _ = a_write.shutdown(std::net::Shutdown::Write);
+    const RELAY_RATE_BYTES_PER_SEC: u64 = 16 * 1024 * 1024;
+    fn copy_paced(mut from: TcpStream, mut to: TcpStream) {
+        let started = std::time::Instant::now();
+        let mut moved: u64 = 0;
+        let mut buffer = [0u8; 64 * 1024];
+        loop {
+            if moved >= RELAY_MAX_BYTES {
+                break;
+            }
+            let want = ((RELAY_MAX_BYTES - moved) as usize).min(buffer.len());
+            match from.read(&mut buffer[..want]) {
+                Ok(0) | Err(_) => break,
+                Ok(read) => {
+                    if to.write_all(&buffer[..read]).is_err() {
+                        break;
+                    }
+                    moved += read as u64;
+                    let expected = std::time::Duration::from_secs_f64(
+                        moved as f64 / RELAY_RATE_BYTES_PER_SEC as f64,
+                    );
+                    if let Some(wait) = expected.checked_sub(started.elapsed()) {
+                        thread::sleep(wait);
+                    }
+                }
+            }
+        }
+        let _ = to.shutdown(std::net::Shutdown::Write);
+    }
+    let forward = thread::spawn(move || copy_paced(a_read, b_write));
+    copy_paced(b, a);
     let _ = forward.join();
 }
 
@@ -16181,6 +16378,25 @@ fn tombstone_id(record: &Tombstone) -> String {
     ))
 }
 
+fn tombstone_signer_quota_ok(state: &AdminState, tombstone: &Tombstone) -> bool {
+    // Sybil não enche os 5.000 lugares com lápide inerte e bloqueia
+    // a quarentena real: estranho tem cota por assinante; ADM da
+    // governança local é isento.
+    let is_admin = tombstone.signer == state.governance.master_public_key
+        || state
+            .governance
+            .council
+            .iter()
+            .any(|member| member.public_key == tombstone.signer);
+    is_admin
+        || state
+            .tombstones
+            .iter()
+            .filter(|item| item.signer == tombstone.signer)
+            .count()
+            < 100
+}
+
 fn verify_tombstone(record: &Tombstone) -> Result<()> {
     if record.version != "db-tombstone/1"
         || record.created_at > now_secs() + 300
@@ -18468,12 +18684,28 @@ impl LocalControl {
         let Ok(store) = self.chat.lock() else {
             return ChatSyncBundle::default();
         };
+        // Mensagem removida não viaja mais com corpo: quem busca o
+        // pacote público não lê o que a moderação tirou.
+        let removed: std::collections::HashSet<&str> = store
+            .moderation
+            .iter()
+            .filter(|record| record.action == "remove_message")
+            .filter_map(|record| record.message_id.as_deref())
+            .collect();
         ChatSyncBundle {
             messages: store
                 .messages
                 .iter()
                 .filter(|message| message.room == "geral")
-                .cloned()
+                .map(|message| {
+                    let mut message = message.clone();
+                    if removed.contains(message.id.as_str()) {
+                        message.body.clear();
+                        message.ciphertext.clear();
+                        message.cipher_nonce.clear();
+                    }
+                    message
+                })
                 .collect(),
             moderation: store
                 .moderation
@@ -20510,6 +20742,7 @@ impl LocalControl {
                     continue;
                 }
                 if state.tombstones.len() < 5000
+                    && tombstone_signer_quota_ok(state, tombstone)
                     && !state
                         .tombstones
                         .iter()
@@ -20739,6 +20972,7 @@ impl LocalControl {
                     continue;
                 }
                 if state.tombstones.len() < 5000
+                    && tombstone_signer_quota_ok(state, &tombstone)
                     && !state
                         .tombstones
                         .iter()
@@ -25867,7 +26101,9 @@ fn serve_connection(
     // Na porta de pares (external_only) tela e controle NUNCA entram,
     // nem via relay (que chega pelo loopback local).
     if method == "GET" && (path == "/" || path == "/index.html") {
-        if external_only || !peer_is_loopback {
+        if external_only
+            || !local_request_allowed(peer_is_loopback, header("host"), header("origin"))
+        {
             return http_response(
                 &mut stream,
                 "403 Forbidden",
@@ -25885,7 +26121,9 @@ fn serve_connection(
             &mut stream,
             "200 OK",
             "text/html; charset=utf-8",
-            include_str!("../ui/index.html").as_bytes(),
+            include_str!("../ui/index.html")
+                .replace("__DB_LOCAL_TOKEN__", local_token())
+                .as_bytes(),
             header("origin"),
         );
     }
@@ -25894,8 +26132,11 @@ fn serve_connection(
     if path.starts_with("/local/v1/") {
         let origin = header("origin");
         let sec_fetch_cross = matches!(header("sec-fetch-site"), Some("cross-site" | "same-site"));
+        let token_ok = (method == "GET" && path == "/local/v1/avatar")
+            || local_token_ok(header("x-db-local-token"));
         if external_only
             || sec_fetch_cross
+            || !token_ok
             || !local_request_allowed(peer_is_loopback, header("host"), origin)
         {
             return local_http_response(
@@ -27682,6 +27923,22 @@ fn serve_connection(
         _ => None,
     };
     let route_path = api_path.unwrap_or(path);
+    // Pausado = invisível: só o health mínimo responde pra fora.
+    // Antes catálogo/chat/manifest/métricas vazavam mesmo pausado.
+    if route_path != "/health" && control.paused.load(Ordering::Relaxed) && !peer_is_loopback {
+        return http_response(
+            &mut stream,
+            "503 Service Unavailable",
+            "text/plain",
+            b"compartilhamento pausado neste computador",
+            node_id,
+            request_id,
+            raw_path,
+            secret,
+            public_key,
+            max_upload_bytes_per_sec,
+        );
+    }
     let requested_hash = query_value(query, "content_hash");
     let mut cover_content_type: Option<String> = None;
     let body = if route_path == "/health" {
@@ -27718,6 +27975,10 @@ fn serve_connection(
                 item.downloaded_here = false;
                 item.can_delete = false;
                 item.can_edit_meta = false;
+                item.downloads_served = 0;
+                item.original_mode = false;
+                item.original_available = false;
+                item.original_saved_bytes = 0;
                 item
             })
             .collect();
@@ -33201,7 +33462,7 @@ fn open_app(autostart: bool) -> Result<()> {
         None,
         MAX_CONNECTIONS,
         None,
-        None,
+        Some(8 * 1024 * 1024),
         None,
         true,
         Some(listener),
@@ -36904,6 +37165,16 @@ mod tests {
             Some("127.0.0.1:7000"),
             Some("https://evil.example")
         ));
+        assert!(!local_request_allowed(
+            true,
+            Some("127.0.0.1:7000@evil.example"),
+            None
+        ));
+        assert!(!local_request_allowed(true, Some("localhost:abc"), None));
+        // Token do controle local: só o exato passa.
+        assert!(local_token_ok(Some(local_token())));
+        assert!(!local_token_ok(None));
+        assert!(!local_token_ok(Some("errado")));
     }
 
     #[test]
@@ -38485,6 +38756,23 @@ mod tests {
         let message = payload["message"].as_str().unwrap();
         assert!(!message.contains("rafael"), "{message}");
         assert!(!message.contains("Users"), "{message}");
+        // Sanitização: caminho com espaço, outro drive, UNC, e-mail, IPs.
+        for dirty in [
+            "falhou em C:\\Users\\Joao Silva\\Downloads\\x.zip",
+            "falhou em D:\\Documentos\\segredo.txt; tente de novo",
+            "falhou em \\\\servidor\\pasta\\x",
+            "contato joao@exemplo.com ip 192.168.0.9 e [2804:1234::1]",
+            "falhou em /Users/joao/x e ~/segredo",
+        ] {
+            let clean = sanitize_error_message(dirty);
+            for leaked in [
+                "Joao", "Silva", "segredo", "servidor", "joao@", "192.168", "2804",
+            ] {
+                assert!(!clean.contains(leaked), "{dirty} -> {clean}");
+            }
+        }
+        // Anti-spam: segundo relatório seguido não sai.
+        assert!(!control.report_error_with("anuncio", "outro erro", |_| true));
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -41165,6 +41453,7 @@ mod tests {
             new_program[..4].copy_from_slice(b"\x7fELF");
         }
         fs::write(&pending, &new_program).unwrap();
+        fs::write(pending_proof_path(&pending), hex_hash(hash(&new_program))).unwrap();
         let applied = apply_pending_update_with(
             &target,
             &[0],
@@ -41183,6 +41472,35 @@ mod tests {
         assert_eq!(applied, PendingUpdate::KeptOld);
         assert_eq!(fs::read(&target).unwrap(), b"programa-antigo");
         assert_eq!(fs::read(&pending).unwrap(), new_program);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn planted_pending_without_proof_is_never_applied() {
+        let base =
+            std::env::temp_dir().join(format!("db-planted-pending-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let target = base.join("DB Universal.exe");
+        fs::write(&target, b"programa-antigo").unwrap();
+        let pending = update_sidecar_path(&base, "pendente");
+        let mut planted = vec![b'x'; 100_001];
+        if cfg!(windows) {
+            planted[..2].copy_from_slice(b"MZ");
+        } else {
+            planted[..4].copy_from_slice(b"\x7fELF");
+        }
+        fs::write(&pending, &planted).unwrap();
+        let applied = apply_pending_update_with(
+            &target,
+            &[0],
+            &mut |from, to| fs::rename(from, to),
+            &|_| {},
+            &|_| panic!("pendente plantado nao pode abrir"),
+        );
+        assert_eq!(applied, PendingUpdate::KeptOld);
+        assert_eq!(fs::read(&target).unwrap(), b"programa-antigo");
+        assert!(!pending.exists());
         fs::remove_dir_all(base).unwrap();
     }
 
