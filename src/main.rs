@@ -792,6 +792,9 @@ struct LocalSettings {
     // (pedido do Rafael); desligar na tela Meu PC grava Some(false).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     autostart: Option<bool>,
+    // Painel de erros: None = nunca perguntou; sem Some(true) nada sai.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    error_report_consent: Option<bool>,
 }
 
 /// Lista de servidores de encontro vigente fora da tela (CLI/download):
@@ -1014,6 +1017,43 @@ struct LocalStatus {
     // de ajudantes alcançáveis pros PCs atrás de NAT simétrico.
     #[serde(default)]
     helper_invite: bool,
+    // Painel de erros: None = nunca perguntou (tela pergunta na
+    // primeira entrada); Some(true/false) = escolha da pessoa.
+    #[serde(default)]
+    error_report_consent: Option<bool>,
+}
+
+fn sanitize_error_message(message: &str) -> String {
+    // Tira caminhos pessoais (C:\Users\nome, /home/nome) e limita.
+    let mut out = String::new();
+    for word in message.split_whitespace() {
+        let lower = word.to_lowercase();
+        if lower.contains(":\\users\\") || lower.starts_with("/home/") || lower.contains("/users/")
+        {
+            out.push_str("[caminho] ");
+        } else {
+            out.push_str(word);
+            out.push(' ');
+        }
+    }
+    out.trim().chars().take(500).collect()
+}
+
+fn error_report_payload(
+    kind: &str,
+    message: &str,
+    ram_bytes: Option<u64>,
+    disk_free: Option<u64>,
+) -> serde_json::Value {
+    serde_json::json!({
+        "version": APP_VERSION,
+        "os": std::env::consts::OS,
+        "ram_bytes": ram_bytes.unwrap_or(0),
+        "disk_free_bytes": disk_free.unwrap_or(0),
+        "kind": kind.chars().take(64).collect::<String>(),
+        "message": sanitize_error_message(message),
+        "created_at": now_secs(),
+    })
 }
 
 fn default_true() -> bool {
@@ -4780,6 +4820,7 @@ struct LocalControl {
     follows: Mutex<FollowStore>,
     account_backup_done: AtomicBool,
     autostart: AtomicBool,
+    error_report_consent: Mutex<Option<bool>>,
     // Presença anunciada no quadro de encontro (nunca silenciosa:
     // sucesso e falha viram estado visível na tela).
     presence_visible: AtomicBool,
@@ -4803,6 +4844,10 @@ struct LocalControl {
     import_job: Mutex<Option<ImportJobState>>,
     import_preview_job: Mutex<Option<ImportPreviewState>>,
     confirmed_founder_adoption: Mutex<Option<String>>,
+    // Fundador de outra rede visto na sincronização, esperando o dono
+    // deste PC aceitar na tela (cada PC nasce fundador de si mesmo;
+    // sem aceitar, lápide de ADM da rede não vale aqui e a loja diverge).
+    pending_founder: Mutex<Option<String>>,
 }
 
 /// Meta de cópias na rede: item raro mira 3 computadores guardando;
@@ -4878,6 +4923,9 @@ impl LocalControl {
             .as_ref()
             .and_then(|settings| settings.autostart)
             .unwrap_or(true);
+        let error_report_consent = saved_settings
+            .as_ref()
+            .and_then(|settings| settings.error_report_consent);
         let mut rendezvous_servers = saved_settings
             .and_then(|settings| settings.rendezvous_servers)
             .filter(|servers| !servers.is_empty())
@@ -5157,6 +5205,7 @@ impl LocalControl {
             follows: Mutex::new(follows),
             account_backup_done: AtomicBool::new(account_backup_done),
             autostart: AtomicBool::new(autostart),
+            error_report_consent: Mutex::new(error_report_consent),
             presence_visible: AtomicBool::new(false),
             presence_attempted: AtomicBool::new(false),
             presence_last_ok: AtomicU64::new(0),
@@ -5172,6 +5221,7 @@ impl LocalControl {
             ),
             network_hint: Mutex::new(String::new()),
             confirmed_founder_adoption: Mutex::new(None),
+            pending_founder: Mutex::new(None),
             import_job: Mutex::new(None),
             import_preview_job: Mutex::new(None),
         })
@@ -5204,6 +5254,7 @@ impl LocalControl {
                 replica_limit_bytes: self.replica_limit(),
                 account_backup_done: Some(self.account_backup_done()),
                 autostart: Some(self.autostart_enabled()),
+                error_report_consent: self.error_report_consent(),
             },
             &self.settings_path,
         )?;
@@ -5253,6 +5304,7 @@ impl LocalControl {
                 replica_limit_bytes: self.replica_limit(),
                 account_backup_done: Some(self.account_backup_done()),
                 autostart: Some(self.autostart_enabled()),
+                error_report_consent: self.error_report_consent(),
             },
             &self.settings_path,
         )?;
@@ -5345,6 +5397,7 @@ impl LocalControl {
                 replica_limit_bytes: self.replica_limit(),
                 account_backup_done: Some(self.account_backup_done()),
                 autostart: Some(self.autostart_enabled()),
+                error_report_consent: self.error_report_consent(),
             },
             &self.settings_path,
         )?;
@@ -5410,6 +5463,7 @@ impl LocalControl {
                 replica_limit_bytes: limit,
                 account_backup_done: Some(self.account_backup_done()),
                 autostart: Some(self.autostart_enabled()),
+                error_report_consent: self.error_report_consent(),
             },
             &self.settings_path,
         )?;
@@ -6005,6 +6059,7 @@ impl LocalControl {
             replica_limit_bytes: self.replica_limit(),
             account_backup_done: Some(self.account_backup_done()),
             autostart: Some(self.autostart_enabled()),
+            error_report_consent: self.error_report_consent(),
         }
     }
 
@@ -6014,6 +6069,50 @@ impl LocalControl {
 
     fn autostart_enabled(&self) -> bool {
         self.autostart.load(Ordering::Relaxed)
+    }
+
+    fn error_report_consent(&self) -> Option<bool> {
+        self.error_report_consent.lock().ok().and_then(|v| *v)
+    }
+
+    fn set_error_report_consent(&self, accept: bool) -> Result<()> {
+        if let Ok(mut slot) = self.error_report_consent.lock() {
+            *slot = Some(accept);
+        }
+        if let Some(parent) = self.settings_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        write_json_atomic(&self.current_settings(), &self.settings_path)
+    }
+
+    /// Painel de erros (Rafael aprovou): SÓ com consentimento explícito
+    /// envia pro Firebase /erros versão, SO, RAM/disco livres, tipo e
+    /// mensagem limpa. Sem nome de usuário, IP ou caminho pessoal.
+    fn report_error(&self, kind: &str, message: &str) -> bool {
+        self.report_error_with(kind, message, |payload| {
+            let url = "https://db-universal-encontro-default-rtdb.firebaseio.com/erros.json";
+            ureq::post(url)
+                .timeout(std::time::Duration::from_secs(10))
+                .send_json(payload)
+                .is_ok()
+        })
+    }
+
+    fn report_error_with<F: FnOnce(serde_json::Value) -> bool>(
+        &self,
+        kind: &str,
+        message: &str,
+        send: F,
+    ) -> bool {
+        if self.error_report_consent() != Some(true) {
+            return false;
+        }
+        send(error_report_payload(
+            kind,
+            message,
+            process_ram_bytes(),
+            disk_free_bytes(&self.data_directory),
+        ))
     }
 
     /// Liga/desliga "abrir quando o PC liga": grava o ajuste e aplica
@@ -6202,6 +6301,7 @@ impl LocalControl {
                     .lock()
                     .map(|state| *state == "internet")
                     .unwrap_or(false),
+            error_report_consent: self.error_report_consent(),
         }
     }
 
@@ -6387,11 +6487,7 @@ impl LocalControl {
                 .get(&item.content_hash)
                 .map(|(_, publishers)| publishers.as_slice())
                 .unwrap_or(empty);
-            item.can_delete = i_am_admin
-                || originals.contains(&self.public_key)
-                || (originals.is_empty()
-                    && !item.remote
-                    && item.publisher_public_key == self.public_key);
+            item.can_delete = i_am_admin;
             if !originals.is_empty() {
                 let meta_mine_or_none = metas
                     .get(&item.content_hash)
@@ -7852,6 +7948,9 @@ impl LocalControl {
     /// Custo de baixar: 1 crédito por pedaço. Sem saldo suficiente, a
     /// fila é lenta (prioridade menor), nunca bloqueio.
     fn download_plan(&self, content_hash: &str) -> Option<(u64, u64, bool)> {
+        if self.quarantined_hashes().contains(content_hash) {
+            return None;
+        }
         let (cost, balance, priority, _) = self.download_priority(content_hash)?;
         Some((cost, balance, priority != "slow"))
     }
@@ -7993,6 +8092,9 @@ impl LocalControl {
             bail!("não achei esse arquivo ou pasta: {}", absolute.display());
         };
         validate_manifest(&manifest)?;
+        if self.quarantined_hashes().contains(&manifest.content_hash) {
+            bail!("este conteúdo está em quarentena na rede (item malicioso): ele nunca mais pode subir, mesmo com outro título");
+        }
         let already_existed = self
             .packages
             .lock()
@@ -8537,6 +8639,16 @@ impl LocalControl {
         reason: &str,
         secret: &str,
     ) -> Result<serde_json::Value> {
+        self.delete_item_quarantine(content_hash, reason, false, secret)
+    }
+
+    fn delete_item_quarantine(
+        &self,
+        content_hash: &str,
+        reason: &str,
+        quarantine: bool,
+        secret: &str,
+    ) -> Result<serde_json::Value> {
         decode_hash(content_hash, "content_hash")?;
         self.ensure_admin(secret)?;
         self.ensure_local_catalog_records(secret);
@@ -8561,12 +8673,15 @@ impl LocalControl {
                     .map(|state| admin_eligible(&state.governance, &self.public_key))
             })
             .unwrap_or(false);
-        if !i_am_owner && !i_am_admin {
-            bail!("só quem publicou este item ou um ADM pode apagar ele da rede");
+        // Regra do Rafael: quem postou NÃO exclui o próprio item
+        // depois que entrou na rede. Remoção só por ADM ou votação.
+        if !i_am_admin {
+            bail!("quem postou não pode excluir o próprio item depois que ele entrou na rede. Peça a remoção em Administração: os ADMs votam.");
         }
+        let _ = i_am_owner;
         let reason = if reason.trim().is_empty() {
-            if i_am_owner {
-                "apagado por quem publicou"
+            if quarantine {
+                "item malicioso em quarentena por um ADM"
             } else {
                 "apagado por um ADM"
             }
@@ -8608,6 +8723,9 @@ impl LocalControl {
                 targets.push(hash);
             }
         }
+        if quarantine {
+            targets.truncate(1);
+        }
         let deleted_count = targets.len();
         {
             let mut admin = self
@@ -8626,7 +8744,11 @@ impl LocalControl {
                 let mut record = Tombstone {
                     version: "db-tombstone/1".into(),
                     tombstone_id: String::new(),
-                    policy_id: "db-admin".into(),
+                    policy_id: if quarantine {
+                        "db-quarantine".into()
+                    } else {
+                        "db-admin".into()
+                    },
                     content_hash: target.clone(),
                     reason: reason.to_string(),
                     created_at: now_secs(),
@@ -8646,7 +8768,8 @@ impl LocalControl {
             "content_hash": content_hash,
             "deleted": true,
             "deleted_count": deleted_count,
-            "note": "Item apagado da rede: some do catálogo pra todo mundo e as cópias param de ser servidas. O arquivo original neste PC não foi apagado.",
+            "quarantine": quarantine,
+            "note": if quarantine { "Item em quarentena: o hash entrou na lista assinada que sincroniza pra rede toda e esse conteúdo nunca mais sobe, é servido ou baixado em nenhum PC." } else { "Item apagado da rede: some do catálogo pra todo mundo e as cópias param de ser servidas. O arquivo original neste PC não foi apagado." },
         }))
     }
 
@@ -8695,18 +8818,12 @@ impl LocalControl {
                 }
             }
         }
+        // Lápide válida só de ADM (governança adotada neste PC) ou de
+        // proposta aprovada — que também é assinada por um ADM ao
+        // aplicar. Lápide de dono comum não apaga mais (regra Rafael).
         let authorized: Vec<&Tombstone> = tombstones
             .iter()
-            .filter(|tombstone| {
-                admin_eligible(&governance, &tombstone.signer)
-                    || originals
-                        .get(&tombstone.content_hash)
-                        .is_some_and(|(_, publishers)| publishers.contains(&tombstone.signer))
-                    // Eu apaguei o meu item: vale aqui mesmo sem registro
-                    // de catálogo (pacote local sem registro ainda).
-                    || (tombstone.signer == self.public_key
-                        && self.package_for_hash(Some(&tombstone.content_hash)).is_some())
-            })
+            .filter(|tombstone| admin_eligible(&governance, &tombstone.signer))
             .collect();
         let mut hidden: std::collections::HashSet<String> = authorized
             .iter()
@@ -8752,6 +8869,25 @@ impl LocalControl {
             }
         }
         hidden
+    }
+
+    /// Hashes em quarentena (lápide de ADM com policy db-quarantine):
+    /// nunca mais sobem, são servidos ou baixados neste PC.
+    fn quarantined_hashes(&self) -> std::collections::HashSet<String> {
+        let Some((governance, tombstones)) = self.admin.lock().ok().and_then(|admin| {
+            admin
+                .as_ref()
+                .map(|state| (state.governance.clone(), state.tombstones.clone()))
+        }) else {
+            return std::collections::HashSet::new();
+        };
+        tombstones
+            .iter()
+            .filter(|item| {
+                item.policy_id == "db-quarantine" && admin_eligible(&governance, &item.signer)
+            })
+            .map(|item| item.content_hash.clone())
+            .collect()
     }
 
     fn add_package(&self, package: SharedPackage) -> bool {
@@ -16140,6 +16276,10 @@ struct AdminProposal {
     category_label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     category_short: Option<String>,
+    // Remoção com quarentena (kind = tombstone): hash entra na lista
+    // assinada de quarentena e nunca mais sobe/serve/baixa.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    quarantine: Option<bool>,
     created_at: u64,
     expires_at: u64,
     proposer: String,
@@ -16363,7 +16503,10 @@ fn validate_admin_proposal(proposal: &AdminProposal, governance: &NetworkGoverna
     }
     // Categoria nova qualquer pessoa pode propor; quem aprova são os
     // ADMs votando. As outras propostas continuam só de ADM.
-    if proposal.kind != "add_category" && !admin_eligible(governance, &proposal.proposer) {
+    if proposal.kind != "add_category"
+        && proposal.kind != "tombstone"
+        && !admin_eligible(governance, &proposal.proposer)
+    {
         bail!("quem propôs não é ADM");
     }
     verify_signed(
@@ -16573,6 +16716,7 @@ impl LocalControl {
                     "details": proposal.details,
                     "member_id": proposal.member_id,
                     "content_hash": proposal.content_hash,
+                    "quarantine": proposal.quarantine == Some(true),
                     "reason": proposal.reason,
                     "new_threshold": proposal.new_threshold,
                     "new_rules": proposal.new_rules,
@@ -16597,6 +16741,11 @@ impl LocalControl {
             "master_nick": self.community_nick(&governance.master_public_key),
             "master_code": nick_code(&governance.master_public_key),
             "master_is_me": governance.master_public_key == self.public_key,
+            "pending_founder": self.pending_founder.lock().ok().and_then(|slot| slot.clone()).filter(|key| key != &governance.master_public_key).map(|key| serde_json::json!({
+                "public_key": key,
+                "nick": self.community_nick(&key),
+                "code": nick_code(&key),
+            })),
             "my_role": my_role,
             "can_vote": can_vote,
             "can_propose": can_vote,
@@ -16640,6 +16789,7 @@ impl LocalControl {
                 "content_hash": item.content_hash,
                 "reason": item.reason,
                 "created_at": item.created_at,
+                "quarantine": item.policy_id == "db-quarantine",
             })).collect::<Vec<_>>(),
             "how": "O ADM master criou a rede e monta o conselho de ADMs. Depois que o conselho é ativado, decisão importante (adicionar ou remover ADM, despublicar item, mudar regra) só vale com votação dos ADMs atingindo o quórum — ninguém decide sozinho, nem derruba outro ADM sozinho. Quem não é ADM vê tudo (transparência), mas não vota.",
             "scope_note": "Propostas, votos e decisões se espalham sozinhos entre os computadores da rede quando eles se encontram.",
@@ -16680,6 +16830,7 @@ impl LocalControl {
             None,
             None,
             Some((id, label.to_string(), short.to_string())),
+            false,
             14,
             proposer,
             secret,
@@ -16713,6 +16864,7 @@ impl LocalControl {
             new_threshold,
             new_rules,
             None,
+            false,
             days,
             proposer,
             secret,
@@ -16732,6 +16884,7 @@ impl LocalControl {
         new_threshold: Option<u32>,
         new_rules: Option<String>,
         category: Option<(String, String, String)>,
+        quarantine: bool,
         days: u64,
         proposer: &str,
         secret: &str,
@@ -16743,7 +16896,7 @@ impl LocalControl {
             .map_err(|_| anyhow::anyhow!("administração bloqueada"))?;
         let state = admin.as_mut().context("administração indisponível")?;
         let proposer_is_admin = admin_eligible(&state.governance, proposer);
-        if kind != "add_category" && !proposer_is_admin {
+        if kind != "add_category" && kind != "tombstone" && !proposer_is_admin {
             bail!("só ADM pode criar proposta. Você pode acompanhar tudo por aqui, mas a votação é dos ADMs.");
         }
         if kind == "add_category" {
@@ -16821,6 +16974,7 @@ impl LocalControl {
             category_id: category.as_ref().map(|(id, _, _)| id.clone()),
             category_label: category.as_ref().map(|(_, label, _)| label.clone()),
             category_short: category.as_ref().map(|(_, _, short)| short.clone()),
+            quarantine: if quarantine { Some(true) } else { None },
             created_at: now,
             expires_at: now + days.clamp(1, 30) * 86_400,
             proposer: proposer.into(),
@@ -17054,7 +17208,11 @@ impl LocalControl {
                 let mut record = Tombstone {
                     version: "db-tombstone/1".into(),
                     tombstone_id: String::new(),
-                    policy_id: "db-admin".into(),
+                    policy_id: if proposal.quarantine == Some(true) {
+                        "db-quarantine".into()
+                    } else {
+                        "db-admin".into()
+                    },
                     content_hash,
                     reason: proposal.reason.clone().unwrap_or_default(),
                     created_at: now,
@@ -17740,6 +17898,7 @@ impl LocalControl {
                 replica_limit_bytes: self.replica_limit(),
                 account_backup_done: Some(self.account_backup_done()),
                 autostart: Some(self.autostart_enabled()),
+                error_report_consent: self.error_report_consent(),
             },
             &self.settings_path,
         )?;
@@ -19802,7 +19961,19 @@ impl LocalControl {
                 .filter(|item| item.record.publisher == self.public_key)
                 .map(|item| item.record.content_hash.clone())
                 .collect();
+            // Item que veio de outro publicador é réplica aqui: criar
+            // registro próprio com a data do manifesto roubava a
+            // "publicação original" do dono (capa e lápide do dono
+            // passavam a ser recusadas neste PC).
+            let foreign: std::collections::HashSet<String> = records
+                .iter()
+                .filter(|item| item.record.publisher != self.public_key)
+                .map(|item| item.record.content_hash.clone())
+                .collect();
             for package in packages.iter().filter(|p| p.manifest.kind != "cover") {
+                if foreign.contains(&package.manifest.content_hash) {
+                    continue;
+                }
                 if !mine.insert(package.manifest.content_hash.clone()) {
                     continue;
                 }
@@ -20373,20 +20544,23 @@ impl LocalControl {
                             ok
                         })
                         .unwrap_or(false);
-                    if (self.admin_is_pristine(state) || confirmed)
-                        && (allow_adopt_pristine
-                            || pinned_master.as_deref()
-                                == Some(governance.master_public_key.as_str()))
+                    if ((self.admin_is_pristine(state) && allow_adopt_pristine) || confirmed)
                         && pin_ok
                     {
                         state.governance = governance.clone();
+                        if let Ok(mut slot) = self.pending_founder.lock() {
+                            *slot = None;
+                        }
                         if let Some(rules) = &remote.rules {
                             state.rules = rules.clone();
                         }
                         report.governance += 1;
                     } else {
-                        if allow_adopt_pristine && pin_ok {
+                        if pin_ok {
                             report.pending_founder_adoption = governance.master_public_key.clone();
+                            if let Ok(mut slot) = self.pending_founder.lock() {
+                                *slot = Some(governance.master_public_key.clone());
+                            }
                         }
                         report.invalid += 1;
                         return;
@@ -20442,6 +20616,7 @@ impl LocalControl {
                 // encerrada pode ser de quem já saiu (histórico).
                 if proposal.status == "open"
                     && proposal.kind != "add_category"
+                    && proposal.kind != "tombstone"
                     && !admin_eligible(&governance, &proposal.proposer)
                 {
                     report.invalid += 1;
@@ -20789,7 +20964,11 @@ impl LocalControl {
                     )
                 })
                 .collect();
+            let quarantined = self.quarantined_hashes();
             for record in bundle.catalog.into_iter().take(SYNC_MAX_CATALOG) {
+                if quarantined.contains(&record.content_hash) {
+                    continue;
+                }
                 let key = (record.content_hash.clone(), record.publisher.clone());
                 match index.get(&key).copied() {
                     None => {
@@ -25315,6 +25494,12 @@ fn handle_upload_finish(
                 }
                 Err(error) => return Err(error),
             };
+            if control
+                .quarantined_hashes()
+                .contains(&manifest.content_hash)
+            {
+                bail!("este conteúdo está em quarentena na rede (item malicioso): ele nunca mais pode subir, mesmo com outro título");
+            }
             let library = control.data_directory.join("library");
             fs::create_dir_all(&library)?;
             let final_package = library.join(&manifest.content_hash);
@@ -25353,6 +25538,12 @@ fn handle_upload_finish(
             merkle_root: hex_hash(merkle_root(session.chunk_hashes.clone())),
         };
         validate_manifest(&manifest)?;
+        if control
+            .quarantined_hashes()
+            .contains(&manifest.content_hash)
+        {
+            bail!("este conteúdo está em quarentena na rede (item malicioso): ele nunca mais pode subir, mesmo com outro título");
+        }
         write_json(&manifest, &session.directory.join("manifest.json"))?;
         write_json(
             &availability_from_manifest(&manifest),
@@ -25759,6 +25950,59 @@ fn serve_connection(
                         )
                     }
                 }
+            }
+            ("POST", "/local/v1/error-report-consent") => {
+                let length = content_length.unwrap_or(0) as usize;
+                let body = read_exact_body(&mut stream, &initial_body, length, 16 * 1024)?;
+                let request: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                let accept = request
+                    .get("accept")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                match control.set_error_report_consent(accept) {
+                    Ok(()) => {
+                        let body = serde_json::to_vec(&control.status())?;
+                        local_http_response(
+                            &mut stream,
+                            "200 OK",
+                            "application/json",
+                            &body,
+                            origin,
+                        )
+                    }
+                    Err(error) => {
+                        let body = serde_json::json!({"error": error.to_string()});
+                        local_http_response(
+                            &mut stream,
+                            "400 Bad Request",
+                            "application/json",
+                            &serde_json::to_vec(&body)?,
+                            origin,
+                        )
+                    }
+                }
+            }
+            ("POST", "/local/v1/error-report") => {
+                let length = content_length.unwrap_or(0) as usize;
+                let body = read_exact_body(&mut stream, &initial_body, length, 16 * 1024)?;
+                let request: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                let kind = request
+                    .get("kind")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("erro");
+                let message = request
+                    .get("message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let sent = control.report_error(kind, message);
+                let body = serde_json::json!({"ok": true, "sent": sent});
+                local_http_response(
+                    &mut stream,
+                    "200 OK",
+                    "application/json",
+                    &serde_json::to_vec(&body)?,
+                    origin,
+                )
             }
             ("POST", "/local/v1/autostart") => {
                 let length = content_length.unwrap_or(0) as usize;
@@ -26422,10 +26666,17 @@ fn serve_connection(
                     content_hash: String,
                     #[serde(default)]
                     reason: String,
+                    #[serde(default)]
+                    quarantine: bool,
                 }
                 match serde_json::from_slice::<DeleteRequest>(&body) {
                     Ok(request) => {
-                        match control.delete_item(&request.content_hash, &request.reason, secret) {
+                        match control.delete_item_quarantine(
+                            &request.content_hash,
+                            &request.reason,
+                            request.quarantine,
+                            secret,
+                        ) {
                             Ok(value) => local_json(&mut stream, value, origin),
                             Err(error) => local_error(
                                 &mut stream,
@@ -26531,10 +26782,12 @@ fn serve_connection(
                     reason: Option<String>,
                     new_threshold: Option<u32>,
                     new_rules: Option<String>,
+                    #[serde(default)]
+                    quarantine: bool,
                     days: Option<u64>,
                 }
                 match serde_json::from_slice::<ProposeRequest>(&body) {
-                    Ok(request) => match control.admin_propose_as(
+                    Ok(request) => match control.admin_propose_inner(
                         &request.kind,
                         &request.title,
                         &request.details,
@@ -26544,6 +26797,8 @@ fn serve_connection(
                         request.reason,
                         request.new_threshold,
                         request.new_rules,
+                        None,
+                        request.quarantine,
                         request.days.unwrap_or(7),
                         public_key,
                         secret,
@@ -26807,6 +27062,9 @@ fn serve_connection(
                         *slot = Some(fingerprint.clone());
                     }
                 }
+                // Confirmar o fundador na tela vale também na rodada
+                // automática (sem precisar digitar endereço de peer).
+                let confirming = request.confirm_founder_adoption.is_some();
                 // Sincronizar manualmente com um endereço é o primeiro
                 // contato: pode adotar a governança daquela rede.
                 let result = match request
@@ -26815,6 +27073,13 @@ fn serve_connection(
                     .filter(|peer| !peer.trim().is_empty())
                 {
                     Some(peer) => control.sync_from_peer(peer.trim(), secret, true),
+                    None if confirming => {
+                        let mut report = control.sync_known_peers(secret);
+                        // Segunda passada: governança adotada na primeira
+                        // destrava lápides/propostas que vieram junto.
+                        report.add(&control.sync_known_peers(secret));
+                        Ok(report)
+                    }
                     None => Ok(control.sync_known_peers(secret)),
                 };
                 match result {
@@ -36713,6 +36978,7 @@ mod tests {
                 replica_limit_bytes: None,
                 account_backup_done: None,
                 autostart: Some(false),
+                error_report_consent: None,
             },
             &root.join("data").join(LOCAL_SETTINGS_FILE),
         )
@@ -37747,7 +38013,7 @@ mod tests {
     }
 
     #[test]
-    fn delete_item_owner_and_admin_only_and_syncs() {
+    fn delete_item_admin_or_vote_only_owner_cannot() {
         let root = std::env::temp_dir().join(format!(
             "db-delete-test-{}-{}",
             std::process::id(),
@@ -37799,30 +38065,62 @@ mod tests {
                 .unwrap()
                 .can_delete
         );
-        // Dono apaga: some aqui e, sincronizando, some no comum.
+        // Regra Rafael: dono NÃO exclui o próprio item nem vê botão.
         assert!(
-            control_owner
+            !control_owner
                 .catalog_items()
                 .iter()
                 .find(|item| item.content_hash == manifest.content_hash)
                 .unwrap()
                 .can_delete
         );
-        control_owner
+        assert!(control_owner
             .delete_item(&manifest.content_hash, "", &owner.secret)
+            .is_err());
+        // Dono pede remoção (proposta); ADM vota a favor e aplica.
+        let proposal = control_owner
+            .admin_propose_as(
+                "tombstone",
+                "Remover jogo.zip",
+                "Pedido de remoção do dono.",
+                None,
+                None,
+                Some(manifest.content_hash.clone()),
+                Some("pedido de remoção".into()),
+                None,
+                None,
+                7,
+                &owner.public_key,
+                &owner.secret,
+            )
             .unwrap();
-        assert!(!control_owner
+        let bundle = sync_test_bundle(&control_owner, &owner, &control_master);
+        control_master
+            .sync_merge_bundle(bundle, "", &master.secret, false)
+            .unwrap();
+        control_master
+            .admin_vote_as(
+                &proposal.proposal_id,
+                true,
+                &master.public_key,
+                &master.secret,
+            )
+            .unwrap();
+        assert!(!control_master
             .catalog_items()
             .iter()
             .any(|item| item.content_hash == manifest.content_hash));
-        let bundle = sync_test_bundle(&control_owner, &owner, &control_common);
-        control_common
-            .sync_merge_bundle(bundle, "", &common.secret, false)
-            .unwrap();
-        assert!(!control_common
-            .catalog_items()
-            .iter()
-            .any(|item| item.content_hash == manifest.content_hash));
+        // Votação aprovada propaga: some no comum e no dono.
+        for (control, identity) in [(&control_common, &common), (&control_owner, &owner)] {
+            let bundle = sync_test_bundle(&control_master, &master, control);
+            control
+                .sync_merge_bundle(bundle, "", &identity.secret, false)
+                .unwrap();
+            assert!(!control
+                .catalog_items()
+                .iter()
+                .any(|item| item.content_hash == manifest.content_hash));
+        }
         // ADM apaga item de outro: master apaga o filme do comum... o
         // filme é o pacote base do master/comum; publica um novo do dono.
         let manifest2 = manifest_from_bytes("outro-jogo.zip".into(), b"segundo jogo");
@@ -37984,6 +38282,10 @@ mod tests {
                                             // ADM apaga o item (só conhece um dos gêmeos).
         a.delete_item(&dead.content_hash, "", &owner.secret)
             .unwrap();
+        // B e C aceitam o fundador da rede na tela (confirmação).
+        for control in [&b, &c] {
+            *control.confirmed_founder_adoption.lock().unwrap() = Some(owner.public_key.clone());
+        }
         // Rodadas de sincronização entre os três, nos dois sentidos.
         for _ in 0..2 {
             for (from, identity, to, secret) in [
@@ -38002,6 +38304,187 @@ mod tests {
         assert_eq!(hashes(&a), vec![keep.content_hash.clone()]);
         assert_eq!(hashes(&a), hashes(&b));
         assert_eq!(hashes(&b), hashes(&c));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn adm_delete_third_party_and_twin_converge_after_founder_adoption() {
+        // Caso real Rafael 22:09: ADM 4 itens, outros PCs 6. Extras:
+        // gêmeo antigo do GTA (197 GB) e item publicado por outra
+        // conta, apagados pelo ADM. Cada PC nasceu fundador de si
+        // mesmo e já tinha baixado coisas (não é virgem), então a
+        // governança do ADM nunca era adotada e a lápide de ADM era
+        // inerte nos outros. Correção: pendência aparece, dono aceita
+        // na tela, governança adota e a loja converge.
+        let root = std::env::temp_dir().join(format!(
+            "db-adopt-test-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let keep = manifest_from_bytes("mario.sfc".into(), b"mario");
+        let twin_old = manifest_from_bytes("GTA VI v1.0.2".into(), b"197gb");
+        let third = manifest_from_bytes("teste.txt".into(), b"de outra conta");
+        let adm = rendezvous_test_identity(0xe1);
+        let other = rendezvous_test_identity(0xe2);
+        let node_b = rendezvous_test_identity(0xe3);
+        let a = chat_test_control(&root, "adm", &adm, &keep);
+        a.ensure_admin(&adm.secret).unwrap();
+        let b = chat_test_control(&root, "b", &node_b, &keep);
+        b.ensure_admin(&node_b.secret).unwrap(); // fundador próprio
+                                                 // B conhece os extras; registro de réplica de B pro gêmeo é o
+                                                 // "mais antigo" (veneno antigo), dono é o ADM.
+        b.catalog_records.lock().unwrap().extend([
+            replica_test_record(&adm, &keep, "192.168.0.10:7001"),
+            replica_test_record(&node_b, &twin_old, "192.168.0.30:7001"),
+            replica_test_record(&adm, &twin_old, "192.168.0.10:7001"),
+            replica_test_record(&other, &third, "192.168.0.40:7001"),
+        ]);
+        a.catalog_records.lock().unwrap().extend([
+            replica_test_record(&adm, &keep, "192.168.0.10:7001"),
+            replica_test_record(&adm, &twin_old, "192.168.0.10:7001"),
+            replica_test_record(&other, &third, "192.168.0.40:7001"),
+        ]);
+        // ADM apaga o gêmeo (dono) e o item de terceiro (como ADM).
+        a.delete_item(&twin_old.content_hash, "", &adm.secret)
+            .unwrap();
+        a.delete_item(&third.content_hash, "", &adm.secret).unwrap();
+        let hashes = |control: &LocalControl| {
+            let mut list: Vec<String> = control
+                .catalog_items()
+                .iter()
+                .map(|item| item.content_hash.clone())
+                .collect();
+            list.sort();
+            list
+        };
+        assert_eq!(hashes(&a), vec![keep.content_hash.clone()]);
+        // Sincroniza sem aceitar: gêmeo do dono some, item de terceiro
+        // fica (lápide de ADM ainda inerte) e a pendência aparece.
+        let bundle = sync_test_bundle(&a, &adm, &b);
+        b.sync_merge_bundle(bundle, "", &node_b.secret, false)
+            .unwrap();
+        // Sem adotar a governança, lápide de ADM ainda não vale aqui.
+        assert!(hashes(&b).contains(&third.content_hash));
+        assert!(hashes(&b).contains(&twin_old.content_hash));
+        assert_eq!(
+            b.pending_founder.lock().unwrap().as_deref(),
+            Some(adm.public_key.as_str())
+        );
+        // Dono do PC aceita o fundador na tela e sincroniza de novo.
+        *b.confirmed_founder_adoption.lock().unwrap() = Some(adm.public_key.clone());
+        let bundle = sync_test_bundle(&a, &adm, &b);
+        b.sync_merge_bundle(bundle, "", &node_b.secret, false)
+            .unwrap();
+        assert_eq!(hashes(&a), hashes(&b));
+        assert!(b.pending_founder.lock().unwrap().is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn quarantine_blocks_republish_download_and_serve_everywhere() {
+        // Item malicioso: ADM exclui e quarentena; hash sincroniza e
+        // nunca mais sobe (outro título), baixa ou é servido.
+        let root = std::env::temp_dir().join(format!(
+            "db-quarantine-test-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let bad = manifest_from_bytes("virus.zip".into(), b"malicioso");
+        let keep = manifest_from_bytes("mario.sfc".into(), b"mario");
+        let adm = rendezvous_test_identity(0xf1);
+        let node_b = rendezvous_test_identity(0xf2);
+        let a = chat_test_control(&root, "adm", &adm, &bad);
+        a.ensure_admin(&adm.secret).unwrap();
+        let governance = a.admin.lock().unwrap().as_ref().unwrap().governance.clone();
+        let b = chat_test_control(&root, "b", &node_b, &bad);
+        chat_test_install_governance(&b, &governance);
+        b.catalog_records.lock().unwrap().push(replica_test_record(
+            &adm,
+            &bad,
+            "192.168.0.10:7001",
+        ));
+        assert!(b
+            .catalog_items()
+            .iter()
+            .any(|i| i.content_hash == bad.content_hash));
+        // ADM quarentena direto.
+        a.delete_item_quarantine(&bad.content_hash, "malicioso", true, &adm.secret)
+            .unwrap();
+        assert!(a.quarantined_hashes().contains(&bad.content_hash));
+        // Nó que recebe a lista depois: some da loja, não serve, não baixa.
+        let bundle = sync_test_bundle(&a, &adm, &b);
+        b.sync_merge_bundle(bundle, "", &node_b.secret, false)
+            .unwrap();
+        assert!(b.quarantined_hashes().contains(&bad.content_hash));
+        assert!(!b
+            .catalog_items()
+            .iter()
+            .any(|i| i.content_hash == bad.content_hash));
+        assert!(b.package_for_hash(Some(&bad.content_hash)).is_none());
+        assert!(b.download_plan(&bad.content_hash).is_none());
+        assert!(b.known_catalog_item(&bad.content_hash).is_none());
+        // Republicar mesmo conteúdo com outro título: recusado.
+        let evil = root.join("outro-nome.zip");
+        fs::write(&evil, b"malicioso").unwrap();
+        assert!(b.add_original(&evil).is_err());
+        let _ = keep;
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn error_report_only_with_consent_and_only_allowed_fields() {
+        let root = std::env::temp_dir().join(format!(
+            "db-error-report-test-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let manifest = manifest_from_bytes("jogo.zip".into(), b"jogo");
+        let identity = rendezvous_test_identity(0xf3);
+        let control = chat_test_control(&root, "pc", &identity, &manifest);
+        // Sem consentimento: nada sai.
+        let sent = std::cell::Cell::new(false);
+        assert!(!control.report_error_with("teste", "falhou", |_| {
+            sent.set(true);
+            true
+        }));
+        assert!(!sent.get());
+        control.set_error_report_consent(false).unwrap();
+        assert!(!control.report_error_with("teste", "falhou", |_| {
+            sent.set(true);
+            true
+        }));
+        assert!(!sent.get());
+        // Com consentimento: só campos permitidos, caminho limpo.
+        control.set_error_report_consent(true).unwrap();
+        let payload = std::cell::RefCell::new(serde_json::Value::Null);
+        assert!(control.report_error_with(
+            "anuncio",
+            "erro em C:\\Users\\rafael\\Downloads\\arquivo.zip e /home/rafael/x",
+            |value| {
+                *payload.borrow_mut() = value;
+                true
+            },
+        ));
+        let payload = payload.into_inner();
+        let keys: Vec<&String> = payload.as_object().unwrap().keys().collect();
+        assert_eq!(keys.len(), 7);
+        for key in [
+            "version",
+            "os",
+            "ram_bytes",
+            "disk_free_bytes",
+            "kind",
+            "message",
+            "created_at",
+        ] {
+            assert!(payload.get(key).is_some(), "{key}");
+        }
+        let message = payload["message"].as_str().unwrap();
+        assert!(!message.contains("rafael"), "{message}");
+        assert!(!message.contains("Users"), "{message}");
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -40984,6 +41467,7 @@ mod tests {
             category_id: Some("categoria-x".into()),
             category_label: Some("Categoria X".into()),
             category_short: Some("X".into()),
+            quarantine: None,
             created_at: now_secs(),
             expires_at: now_secs() + 365 * 86_400,
             proposer: author.public_key.clone(),
@@ -41139,6 +41623,7 @@ mod tests {
                     category_id: Some(format!("spam-{index}")),
                     category_label: Some(format!("Spam {index}")),
                     category_short: Some(format!("S{index}")),
+                    quarantine: None,
                     created_at: now_secs(),
                     expires_at: now_secs() + 14 * 86_400,
                     proposer: spammer.public_key.clone(),

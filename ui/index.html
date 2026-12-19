@@ -884,6 +884,12 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0d1015;border:1px so
       <input id="autostartToggle" type="checkbox" checked>
       <span id="autostartState">ligado</span>
     </div>
+    <div class="limit" style="flex-wrap:wrap">
+      <label for="errorReportToggle">Enviar relatórios de erro pra ajudar a corrigir</label>
+      <input id="errorReportToggle" type="checkbox">
+      <span id="errorReportState">não perguntado ainda</span>
+    </div>
+    <p style="margin:6px 0 0">Só com sua permissão: quando der erro, envia só versão do programa, sistema, memória/disco livres, tipo do erro e mensagem. Sem nome de usuário, sem IP, sem caminho de arquivo pessoal. Desligue aqui quando quiser.</p>
     <p style="margin:6px 0 0">Ele abre quietinho na bandeja, perto do relógio, sem janela preta e sem pedir senha na hora. A senha só é pedida quando você abrir a loja — e a rede só vê você depois de entrar. Desligue aqui se não quiser.</p>
     <p id="storageHint" style="margin:6px 0 0">A mudança copia e confere tudo antes de trocar; se algo falhar, continua no lugar antigo. Sua conta vai junto.</p>
   </div></div></div></section>
@@ -1075,6 +1081,8 @@ function bindActions(){
  document.querySelectorAll("[data-pause-download]").forEach(b=>b.onclick=e=>{e.stopPropagation();const d=downloads.get(b.dataset.pauseDownload);if(d){d.paused=true;draw()}});
  document.querySelectorAll("[data-resume]").forEach(b=>b.onclick=e=>{e.stopPropagation();const d=downloads.get(b.dataset.resume);if(d){d.paused=false;runDownload(b.dataset.resume)}});
  document.querySelectorAll("[data-edit-meta]").forEach(b=>b.onclick=e=>{e.stopPropagation();openEditMeta(b.dataset.editMeta)});
+ document.querySelectorAll("[data-quarantine-item]").forEach(b=>b.onclick=async e=>{e.stopPropagation();const hash=b.dataset.quarantineItem;const item=items.find(x=>x.content_hash===hash);const ok=await showConfirm("Excluir e quarentena?","“"+(item?prettyName(item.title):"Este item")+"” é malicioso: o hash entra na lista de quarentena assinada da rede toda e esse conteúdo nunca mais sobe, é servido ou baixado em nenhum PC, mesmo com outro título.","Excluir e quarentena");if(!ok)return;try{await localPost("/local/v1/item/delete",{content_hash:hash,quarantine:true});toast("Item em quarentena ✓ Hash bloqueado na rede toda.");refresh()}catch(err){toast("Não consegui quarentenar: "+err.message)}});
+ document.querySelectorAll("[data-request-removal]").forEach(b=>b.onclick=async e=>{e.stopPropagation();const hash=b.dataset.requestRemoval;const item=items.find(x=>x.content_hash===hash);const ok=await showConfirm("Pedir remoção?","Quem postou não exclui o próprio item depois que ele entrou na rede. Seu pedido vira proposta e os ADMs votam.","Pedir remoção");if(!ok)return;try{await localPost("/local/v1/admin/propose",{kind:"tombstone",title:"Remover "+(item?prettyName(item.title):"item"),details:"Pedido de remoção feito por usuário comum.",content_hash:hash,reason:"pedido de remoção",days:7});toast("Pedido enviado ✓ Os ADMs vão votar.");refresh()}catch(err){toast("Não consegui pedir: "+err.message)}});
  document.querySelectorAll("[data-delete-item]").forEach(b=>b.onclick=async e=>{e.stopPropagation();const hash=b.dataset.deleteItem;const item=items.find(x=>x.content_hash===hash);const ok=await showConfirm("Apagar da rede?","“"+(item?prettyName(item.title):"Este item")+"” some do catálogo pra todo mundo e as cópias param de ser servidas. O arquivo original neste PC NÃO é apagado.","Apagar da rede");if(!ok)return;try{await localPost("/local/v1/item/delete",{content_hash:hash});toast("Item apagado da rede ✓ O arquivo original continua neste PC.");refresh()}catch(err){toast("Não consegui apagar: "+err.message)}});
  document.querySelectorAll("[data-open-item]").forEach(c=>{
   c.onclick=()=>openDetail(c.dataset.openItem);
@@ -1131,7 +1139,7 @@ function drawDetail(){
     ${progressHtml(item)}
    </div>
    <div>
-    <div class="detail-actions">${downloadAction(item)}${item.can_edit_meta?`<button data-edit-meta="${item.content_hash}" type="button">Editar capa, descrição e categoria</button>`:""}${item.can_delete?`<button class="danger" data-delete-item="${item.content_hash}" type="button">Apagar da rede</button>`:""}</div>
+    <div class="detail-actions">${downloadAction(item)}${item.can_edit_meta?`<button data-edit-meta="${item.content_hash}" type="button">Editar capa, descrição e categoria</button>`:""}${item.can_delete?`<button class="danger" data-delete-item="${item.content_hash}" type="button">Apagar da rede</button><button class="danger" data-quarantine-item="${item.content_hash}" type="button">Excluir e quarentena</button>`:`<button data-request-removal="${item.content_hash}" type="button">Pedir remoção</button>`}</div>
     <div class="panel"><h3>Detalhes</h3><dl class="kv">
      <dt>Arquivo</dt><dd>${esc(item.title)}</dd>
      <dt>Tamanho</dt><dd>${bytes(item.size)}${item.download_size&&item.download_size>item.size?" · download de "+bytes(item.download_size):""}</dd>
@@ -1196,7 +1204,7 @@ function drawLibrary(){
    ${rateHtml(item)}
    <p class="meta">${item.downloads||0} download(s) neste computador · ${item.copies_on_network||0} cópia(s) na rede (meta ${item.replica_target||3})${item.auto_replica?" · cópia automática neste PC":""}</p>
    ${progressHtml(item)}
-   <div class="card-actions" style="max-width:420px">${downloadAction(item)}${item.can_edit_meta?`<button data-edit-meta="${item.content_hash}" type="button">Editar capa, descrição e categoria</button>`:""}${item.can_delete?`<button class="danger" data-delete-item="${item.content_hash}" type="button">Apagar da rede</button>`:""}</div>
+   <div class="card-actions" style="max-width:420px">${downloadAction(item)}${item.can_edit_meta?`<button data-edit-meta="${item.content_hash}" type="button">Editar capa, descrição e categoria</button>`:""}${item.can_delete?`<button class="danger" data-delete-item="${item.content_hash}" type="button">Apagar da rede</button><button class="danger" data-quarantine-item="${item.content_hash}" type="button">Excluir e quarentena</button>`:`<button data-request-removal="${item.content_hash}" type="button">Pedir remoção</button>`}</div>
   </div></div>`;
 }
 // Atualização automática (a cada 4s) NUNCA pode jogar a pessoa de
@@ -1491,6 +1499,8 @@ function drawStatus(){
  const now=Date.now(),elapsed=(now-lastUpload.at)/1000;
  if(elapsed>=1){$("#uploadValue").textContent=rate(Math.max(0,s.uploaded_bytes-lastUpload.bytes)/elapsed);lastUpload={bytes:s.uploaded_bytes,at:now}}
  $("#saveLimit").disabled=false;$("#clearLimit").disabled=false;
+ const et=$("#errorReportToggle");if(et&&document.activeElement!==et){et.checked=s.error_report_consent===true;$("#errorReportState").textContent=s.error_report_consent==null?"não perguntado ainda":et.checked?"ligado":"desligado"}
+ if(s.error_report_consent==null&&!window.__askedErrorReport){window.__askedErrorReport=true;showConfirm("Ajudar a corrigir erros?","Quando der erro, o programa pode enviar um relatório com só: versão, sistema, memória/disco livres, tipo do erro e mensagem. Sem nome de usuário, sem IP, sem caminho de arquivo pessoal. Você desliga em Meu PC quando quiser.","Pode enviar","Não enviar").then(async ok=>{try{localStatus=await localPost("/local/v1/error-report-consent",{accept:!!ok});drawStatus()}catch(e){}})}
  const at=$("#autostartToggle");if(at&&document.activeElement!==at){at.checked=s.autostart!==false;$("#autostartState").textContent=at.checked?"ligado":"desligado"}
  if(s.disk_limit_bytes&&document.activeElement!==$("#diskLimit")){
    const gb=Math.max(1,Math.min(100,Math.round(s.disk_limit_bytes/(1024**3))));
@@ -1537,6 +1547,7 @@ function drawAdmin(){
    <button class="primary" type="submit">Enviar proposta para votação</button>
    <p>Seu voto a favor já entra junto. A proposta só é aplicada se atingir o quórum.</p>
   </form></div>`:`<div class="admin-box"><h3>Você pode acompanhar tudo</h3><p>Só ADM cria proposta e vota. Isso evita que qualquer pessoa derrube um ADM ou tire um item da loja sozinha — mas nada é escondido: propostas, placar e histórico ficam visíveis aqui.</p></div>`;
+ const pending=a.pending_founder?`<div class="admin-box"><h3>Esta rede tem um ADM fundador 👑</h3><p>O computador de <b>${esc(a.pending_founder.nick||"outra pessoa")}</b>${nickCodeHtml(a.pending_founder.code)} é o fundador desta rede. Este PC nasceu como fundador dele mesmo, então as decisões do ADM da rede (como tirar item da loja) ainda não valem aqui — por isso a loja pode mostrar itens diferentes dos outros PCs.</p><p>Aceitar não apaga seus arquivos nem sua conta: só passa a valer a administração da rede neste PC.</p><button class="primary" id="adminAdoptFounder" type="button">Aceitar o ADM fundador da rede</button></div>`:"";
  const activate=a.mode==="founder"&&a.master_is_me?`<div class="admin-box"><h3>Ativar o conselho</h3><p>Hoje você decide como fundador. Quando tiver pelo menos 2 ADMs além de você, ative o conselho: a partir daí, decisão importante só vale com votação atingindo o quórum.</p><button class="primary" id="adminActivate" type="button">Ativar conselho de ADMs</button></div>`:"";
  area.innerHTML=`
   <div class="admin-box"><h3>${a.mode==="council"?"Conselho de ADMs ativo 🗳️":"Modo fundador 👑"}</h3>
@@ -1545,6 +1556,7 @@ function drawAdmin(){
    <p>Regra atual: ${esc(a.rules)}</p>
    <h3 style="margin-top:16px">ADMs do conselho</h3><div class="adm-list">${council}</div>
    <p>${esc(a.scope_note)}</p></div>
+  ${pending}
   ${activate}
   <div class="admin-box"><h3>Propostas e votações</h3>${proposals}</div>
   ${form}
@@ -1555,6 +1567,11 @@ function drawAdmin(){
    refresh(true);
   }catch(e){notice("Não consegui registrar o voto: "+e.message,"bad")}
  });
+ const adoptButton=$("#adminAdoptFounder");
+ if(adoptButton)adoptButton.onclick=async()=>{
+  try{await localPost("/local/v1/sync",{confirm_founder_adoption:a.pending_founder.public_key});toast("ADM fundador aceito ✓ A loja vai igualar com os outros PCs.");refresh(true)}
+  catch(e){notice("Não consegui aceitar agora: "+e.message,"bad")}
+ };
  const activateButton=$("#adminActivate");
  if(activateButton)activateButton.onclick=async()=>{
   try{adminData=await localPost("/local/v1/admin/activate",{});drawAdmin();toast("Conselho ativado 🗳️ Agora decisão importante é por votação.")}
@@ -1781,6 +1798,13 @@ $("#firewallButton").onclick=async()=>{
  catch(err){if(out)out.textContent="Não consegui pedir a permissão do firewall: "+err.message;toast("Não consegui pedir a permissão do firewall: "+err.message)}
  btn.disabled=false;btn.textContent="Permitir no firewall do Windows";
 };
+$("#errorReportToggle").onchange=async e=>{
+ const accept=e.target.checked;e.target.disabled=true;
+ try{localStatus=await localPost("/local/v1/error-report-consent",{accept});drawStatus();toast(accept?"Pronto: relatórios de erro ligados.":"Pronto: nenhum relatório sai deste PC.")}
+ catch(err){e.target.checked=!accept;notice("Não consegui mudar: "+err.message,"bad")}
+ e.target.disabled=false;
+};
+window.addEventListener("error",e=>{try{localPost("/local/v1/error-report",{kind:"tela",message:String(e.message||"erro na tela")})}catch(_){}});
 $("#autostartToggle").onchange=async e=>{
  const enabled=e.target.checked;e.target.disabled=true;
  try{localStatus=await localPost("/local/v1/autostart",{enabled});drawStatus();toast(enabled?"Pronto: o DB Universal abre sozinho quando ligar o PC.":"Pronto: não abre mais sozinho ao ligar o PC.")}

@@ -89,6 +89,36 @@
         },
         ".read": true
       }
+    },
+    "erros": {
+      "$id": {
+        "$other": {
+          ".validate": false
+        },
+        ".validate": "newData.hasChildren(['version','os','ram_bytes','disk_free_bytes','kind','message','created_at'])",
+        ".write": "!data.exists() && newData.exists()",
+        "version": {
+          ".validate": "newData.isString() && newData.val().length <= 32"
+        },
+        "os": {
+          ".validate": "newData.isString() && newData.val().length <= 32"
+        },
+        "ram_bytes": {
+          ".validate": "newData.isNumber() && newData.val() >= 0"
+        },
+        "disk_free_bytes": {
+          ".validate": "newData.isNumber() && newData.val() >= 0"
+        },
+        "kind": {
+          ".validate": "newData.isString() && newData.val().length <= 64"
+        },
+        "message": {
+          ".validate": "newData.isString() && newData.val().length <= 500"
+        },
+        "created_at": {
+          ".validate": "newData.isNumber() && newData.val() * 1000 < now + 60000 && newData.val() * 1000 > now - 86400000"
+        }
+      }
     }
   }
 }
