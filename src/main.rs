@@ -6274,17 +6274,13 @@ impl LocalControl {
         // em memória já foram validados na entrada (disco/sincronização),
         // então aqui não se reverifica assinatura.
         let now = now_secs();
-        let mut originals: std::collections::HashMap<String, (u64, Vec<String>)> =
+        let mut originals: std::collections::HashMap<String, ((u64, u64), Vec<String>)> =
             std::collections::HashMap::new();
         let mut copies: std::collections::HashMap<String, std::collections::HashSet<String>> =
             std::collections::HashMap::new();
         for known in &records {
             let record = &known.record;
-            let seen_at = if known.first_seen_ms > 0 {
-                known.first_seen_ms
-            } else {
-                record.updated_at.saturating_mul(1000)
-            };
+            let seen_at = Self::original_key(record, known.first_seen_ms);
             match originals.get_mut(&record.content_hash) {
                 None => {
                     originals.insert(
@@ -8674,15 +8670,11 @@ impl LocalControl {
             return std::collections::HashSet::new();
         }
         // Publicador original por hash, numa passada só.
-        let mut originals: std::collections::HashMap<String, (u64, Vec<String>)> =
+        let mut originals: std::collections::HashMap<String, ((u64, u64), Vec<String>)> =
             std::collections::HashMap::new();
         if let Ok(records) = self.catalog_records.lock() {
             for item in records.iter() {
-                let seen_at = if item.first_seen_ms > 0 {
-                    item.first_seen_ms
-                } else {
-                    item.record.updated_at.saturating_mul(1000)
-                };
+                let seen_at = Self::original_key(&item.record, item.first_seen_ms);
                 match originals.get_mut(&item.record.content_hash) {
                     None => {
                         originals.insert(
@@ -8703,7 +8695,7 @@ impl LocalControl {
                 }
             }
         }
-        tombstones
+        let authorized: Vec<&Tombstone> = tombstones
             .iter()
             .filter(|tombstone| {
                 admin_eligible(&governance, &tombstone.signer)
@@ -8715,8 +8707,51 @@ impl LocalControl {
                     || (tombstone.signer == self.public_key
                         && self.package_for_hash(Some(&tombstone.content_hash)).is_some())
             })
+            .collect();
+        let mut hidden: std::collections::HashSet<String> = authorized
+            .iter()
             .map(|item| item.content_hash.clone())
-            .collect()
+            .collect();
+        // Gêmeo que chegou DEPOIS da exclusão (mesmo título, mesmo
+        // publicador original, publicado antes da lápide) some igual
+        // em todos os nós — apagar só resolve os gêmeos conhecidos
+        // naquele PC naquele momento, e a contagem divergia entre
+        // PCs. Republicação nova (depois da lápide) volta a aparecer.
+        if let Ok(records) = self.catalog_records.lock() {
+            for tombstone in &authorized {
+                let titles: Vec<String> = records
+                    .iter()
+                    .filter(|item| item.record.content_hash == tombstone.content_hash)
+                    .map(|item| item.record.title.trim().to_lowercase())
+                    .collect();
+                if titles.is_empty() {
+                    continue;
+                }
+                let dead_originals: Vec<String> = originals
+                    .get(&tombstone.content_hash)
+                    .map(|(_, publishers)| publishers.clone())
+                    .unwrap_or_else(|| vec![tombstone.signer.clone()]);
+                for item in records.iter() {
+                    if hidden.contains(&item.record.content_hash)
+                        || !titles.contains(&item.record.title.trim().to_lowercase())
+                        || item.record.updated_at > tombstone.created_at
+                    {
+                        continue;
+                    }
+                    let twin_originals = originals
+                        .get(&item.record.content_hash)
+                        .map(|(_, publishers)| publishers.clone())
+                        .unwrap_or_default();
+                    if twin_originals
+                        .iter()
+                        .any(|key| dead_originals.contains(key))
+                    {
+                        hidden.insert(item.record.content_hash.clone());
+                    }
+                }
+            }
+        }
+        hidden
     }
 
     fn add_package(&self, package: SharedPackage) -> bool {
@@ -8792,6 +8827,23 @@ impl LocalControl {
         Ok(cover_hash)
     }
 
+    /// Chave de "quem publicou primeiro": data de publicação assinada
+    /// primeiro, chegada aqui como desempate. Usar só a chegada
+    /// quebrava a capa (caso Mario do Rafael): o PC que baixou o item
+    /// cria registro próprio e o vê "primeiro"; o registro do dono,
+    /// publicado antes mas sincronizado depois, perdia — e a capa
+    /// assinada pelo dono era recusada pra sempre naquele PC.
+    fn original_key(record: &CatalogRecord, first_seen_ms: u64) -> (u64, u64) {
+        (
+            record.updated_at,
+            if first_seen_ms > 0 {
+                first_seen_ms
+            } else {
+                record.updated_at.saturating_mul(1000)
+            },
+        )
+    }
+
     /// Publicador(es) original(is) do item: quem assinou o registro de
     /// catálogo mais antigo conhecido deste item. Quem só guarda cópia
     /// tem registro mais novo. Empate no mesmo segundo: os empatados.
@@ -8803,17 +8855,13 @@ impl LocalControl {
         let Ok(records) = self.catalog_records.lock() else {
             return Vec::new();
         };
-        let mut earliest: Option<u64> = None;
+        let mut earliest: Option<(u64, u64)> = None;
         let mut publishers: Vec<String> = Vec::new();
         for item in records.iter().filter(|item| {
             item.record.content_hash == content_hash
                 && validate_catalog_record(&item.record).is_ok()
         }) {
-            let seen_at = if item.first_seen_ms > 0 {
-                item.first_seen_ms
-            } else {
-                item.record.updated_at.saturating_mul(1000)
-            };
+            let seen_at = Self::original_key(&item.record, item.first_seen_ms);
             match earliest {
                 None => {
                     earliest = Some(seen_at);
@@ -19610,6 +19658,7 @@ struct SyncReport {
     fulfillments: usize,
     collections: usize,
     comments: usize,
+    tombstones: usize,
     invalid: usize,
     // Outro fundador querendo ser adotado por nó que já tem atividade:
     // nada muda até o dono confirmar esta impressão digital.
@@ -19636,6 +19685,7 @@ impl SyncReport {
         self.fulfillments += other.fulfillments;
         self.collections += other.collections;
         self.comments += other.comments;
+        self.tombstones += other.tombstones;
         self.invalid += other.invalid;
         if self.pending_founder_adoption.is_empty() {
             self.pending_founder_adoption = other.pending_founder_adoption.clone();
@@ -20276,6 +20326,28 @@ impl LocalControl {
                 return;
             };
             let backup = state.clone();
+            // Lápides primeiro, antes de qualquer retorno por
+            // governança divergente: são assinadas uma a uma e a
+            // autorização é conferida na hora de usar. Antes, nó com
+            // fundador diferente (cada PC cria o seu ao nascer)
+            // recusava o pacote inteiro da administração — o catálogo
+            // convergia, mas a exclusão não, e a loja ficava com
+            // contagem diferente em cada PC (4 no ADM, 6 nos outros).
+            for tombstone in remote.tombstones.iter().take(SYNC_MAX_PROPOSALS) {
+                if verify_tombstone(tombstone).is_err() {
+                    report.invalid += 1;
+                    continue;
+                }
+                if state.tombstones.len() < 5000
+                    && !state
+                        .tombstones
+                        .iter()
+                        .any(|item| item.tombstone_id == tombstone.tombstone_id)
+                {
+                    state.tombstones.push(tombstone.clone());
+                    report.tombstones += 1;
+                }
+            }
             if let Some(governance) = &remote.governance {
                 if validate_network_governance(governance).is_err() {
                     report.invalid += 1;
@@ -20498,6 +20570,7 @@ impl LocalControl {
                         .any(|item| item.tombstone_id == tombstone.tombstone_id)
                 {
                     state.tombstones.push(tombstone);
+                    report.tombstones += 1;
                 }
             }
             // Categorias aprovadas: só entra a que tem proposta aplicada
@@ -20603,7 +20676,18 @@ impl LocalControl {
                 }
             }
             if validate_admin_state(state).is_err() {
+                let kept_tombstones = state.tombstones.clone();
                 *state = backup;
+                for tombstone in kept_tombstones {
+                    if !state
+                        .tombstones
+                        .iter()
+                        .any(|item| item.tombstone_id == tombstone.tombstone_id)
+                    {
+                        state.tombstones.push(tombstone);
+                    }
+                }
+                self.persist_admin(state);
                 report.invalid += 1;
                 return;
             }
@@ -20632,7 +20716,7 @@ impl LocalControl {
     /// Grava de uma vez o que a rodada de sincronização adiou (só o
     /// que mudou, pra não moer o disco a cada minuto).
     fn flush_deferred_state(&self, report: &SyncReport) {
-        if report.governance + report.proposals + report.votes > 0 {
+        if report.governance + report.proposals + report.votes + report.tombstones > 0 {
             if let Ok(guard) = self.admin.lock() {
                 if let Some(state) = guard.as_ref() {
                     self.persist_admin(state);
@@ -37398,6 +37482,58 @@ mod tests {
     }
 
     #[test]
+    fn cover_arrives_on_node_that_downloaded_before_owner_record() {
+        // Caso Mario do Rafael: o Positivo baixou o jogo (registro
+        // próprio, visto primeiro aqui) e o registro do dono só
+        // sincronizou depois. A capa assinada pelo dono era recusada
+        // pra sempre; nos outros PCs ela aparecia.
+        let root = std::env::temp_dir().join(format!(
+            "db-cover-late-test-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let manifest = manifest_from_bytes("mario.sfc".into(), b"jogo do mario");
+        let owner = rendezvous_test_identity(0xc1);
+        let downloader = rendezvous_test_identity(0xc2);
+        let control_owner = chat_test_control(&root, "owner", &owner, &manifest);
+        let png = test_png();
+        let meta = control_owner
+            .set_item_meta(
+                &manifest.content_hash,
+                "Mario",
+                Some(Some(png.clone())),
+                &owner.secret,
+            )
+            .unwrap();
+        let control_b = chat_test_control(&root, "b", &downloader, &manifest);
+        let now = now_secs();
+        let mut own = replica_test_record(&downloader, &manifest, "192.168.0.20:7001");
+        own.first_seen_ms = (now - 60) * 1000; // baixou e viu o próprio antes
+        let mut owner_record = replica_test_record(&owner, &manifest, "192.168.0.10:7001");
+        owner_record.record.updated_at = now - 3600; // publicado bem antes
+        owner_record.record.signature =
+            sign_with(&owner.secret, &catalog_record_payload(&owner_record.record)).unwrap();
+        owner_record.first_seen_ms = now * 1000; // mas chegou aqui depois
+        control_b
+            .catalog_records
+            .lock()
+            .unwrap()
+            .extend([own, owner_record]);
+        assert_eq!(
+            control_b.original_publishers(&manifest.content_hash),
+            vec![owner.public_key.clone()]
+        );
+        control_b.import_item_meta(meta, Some(png.clone())).unwrap();
+        let items = control_b.catalog_items();
+        assert!(items[0].cover_url.is_some());
+        assert_eq!(
+            control_b.cover_bytes(&manifest.content_hash).unwrap().0,
+            png
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn item_meta_only_original_publisher_holder_cannot_change_cover() {
         // A publicou, B guarda cópia (registro mais novo), C conhece os
         // dois registros. B não troca a capa que os outros veem.
@@ -37794,6 +37930,78 @@ mod tests {
             .catalog_items()
             .iter()
             .any(|item| item.content_hash == other.content_hash));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn three_nodes_diverge_then_converge_same_catalog() {
+        // Caso Rafael: 4 itens no PC ADM, 6 nos outros. Cada PC nasce
+        // com fundador próprio; a exclusão do ADM não entrava nos
+        // outros (governança divergente barrava o pacote) e o gêmeo
+        // do item apagado escapava onde chegava depois.
+        let root = std::env::temp_dir().join(format!(
+            "db-converge-test-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let dead = manifest_from_bytes("GTA VI v1.0.2".into(), b"versao um");
+        let twin = manifest_from_bytes("GTA VI v1.0.2".into(), b"versao dois maior");
+        let keep = manifest_from_bytes("mario.sfc".into(), b"mario");
+        let owner = rendezvous_test_identity(0xd1);
+        let node_b = rendezvous_test_identity(0xd2);
+        let node_c = rendezvous_test_identity(0xd3);
+        let a = chat_test_control(&root, "a", &owner, &dead);
+        a.ensure_admin(&owner.secret).unwrap();
+        let b = chat_test_control(&root, "b", &node_b, &keep);
+        b.ensure_admin(&node_b.secret).unwrap(); // fundador próprio
+        let c = chat_test_control(&root, "c", &node_c, &keep);
+        c.ensure_admin(&node_c.secret).unwrap(); // fundador próprio
+                                                 // Catálogo inicial divergente: B e C conhecem o gêmeo, A não.
+        for control in [&a, &b, &c] {
+            control.catalog_records.lock().unwrap().extend([
+                replica_test_record(&owner, &dead, "192.168.0.10:7001"),
+                replica_test_record(&node_c, &keep, "192.168.0.30:7001"),
+            ]);
+        }
+        for control in [&b, &c] {
+            control
+                .catalog_records
+                .lock()
+                .unwrap()
+                .push(replica_test_record(&owner, &twin, "192.168.0.10:7001"));
+        }
+        let hashes = |control: &LocalControl| {
+            let mut list: Vec<String> = control
+                .catalog_items()
+                .iter()
+                .map(|item| item.content_hash.clone())
+                .collect();
+            list.sort();
+            list
+        };
+        assert_ne!(hashes(&a), hashes(&b)); // divergiram: 2 x 3
+                                            // ADM apaga o item (só conhece um dos gêmeos).
+        a.delete_item(&dead.content_hash, "", &owner.secret)
+            .unwrap();
+        // Rodadas de sincronização entre os três, nos dois sentidos.
+        for _ in 0..2 {
+            for (from, identity, to, secret) in [
+                (&a, &owner, &b, &node_b.secret),
+                (&a, &owner, &c, &node_c.secret),
+                (&b, &node_b, &a, &owner.secret),
+                (&c, &node_c, &a, &owner.secret),
+                (&b, &node_b, &c, &node_c.secret),
+                (&c, &node_c, &b, &node_b.secret),
+            ] {
+                let bundle = sync_test_bundle(from, identity, to);
+                to.sync_merge_bundle(bundle, "", secret, false).unwrap();
+            }
+        }
+        // Mesmo catálogo nos três: apagado e gêmeo fora, o resto fica.
+        assert_eq!(hashes(&a), vec![keep.content_hash.clone()]);
+        assert_eq!(hashes(&a), hashes(&b));
+        assert_eq!(hashes(&b), hashes(&c));
         fs::remove_dir_all(root).unwrap();
     }
 

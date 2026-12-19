@@ -1,5 +1,34 @@
 # DB Universal — Status de Continuidade
 
+## 2026-12-18 — v0.5.25 (não publicada) — loja utilizável, capa em todos, catálogo converge
+- Fileiras da loja: atualização de 4s redesenhava e resetava a
+  rolagem (último jogo impossível de ver). Agora captureScroll/
+  restoreScroll preservam rolagem da tela, das fileiras e da
+  biblioteca entre redesenhos (draw e refresh). Fileira mostra só
+  os cards que cabem na largura; título e "Ver tudo ›" abrem a
+  página da fileira com a lista completa (Em alta, Melhor
+  avaliados, Recentes; Coleções abre a tela de coleções). Barra de
+  rolagem horizontal visível.
+- Capa do Mario ausente no Positivo: publicador original era
+  decidido pela ordem de CHEGADA dos registros; quem baixou cria
+  registro próprio e o vê primeiro, o registro do dono chegava
+  depois e a capa assinada por ele era recusada pra sempre.
+  Agora original_key = (data de publicação assinada, chegada),
+  nos três pontos (loja, lápides, original_publishers).
+- Catálogo 4 no ADM x 6 nos outros: (1) governança divergente
+  (cada PC nasce fundador) fazia sync_merge_admin retornar antes
+  das lápides — catálogo convergia, exclusão não. Lápides agora
+  entram primeiro, assinadas uma a uma, autorização na hora de
+  usar; report.tombstones + flush persiste. (2) Gêmeo que chega
+  depois da exclusão escapava: tombstoned_hashes agora esconde
+  gêmeo de mesmo título/publicador publicado antes da lápide, em
+  todos os nós; republicação posterior volta a aparecer.
+- Testes: cargo 142/142 (novos cover_arrives_on_node_that_
+  downloaded_before_owner_record e three_nodes_diverge_then_
+  converge_same_catalog: três nós com fundadores próprios
+  divergem e convergem pra mesma lista), JS node --check limpo,
+  cargo fmt limpo. Visual real só nos PCs do Rafael.
+
 ## 2026-12-18 — v0.5.24 (não publicada) — relógio errado não barra mais o anúncio
 - Samsung Win7 v0.5.22 seguia com HTTP 401 mesmo após regras novas
   coladas. Prova AO VIVO no quadro real: anúncio sem contents

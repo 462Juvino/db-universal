@@ -126,7 +126,13 @@ h1,h2,h3,h4{font-weight:650;letter-spacing:-.01em}
 .row-head h3{font-size:16px;margin:0}
 .row-head span{color:var(--faint);font-size:12.5px}
 .row-scroll{display:grid;grid-auto-flow:column;grid-auto-columns:264px;gap:14px;
- overflow-x:auto;padding-bottom:8px;scrollbar-width:thin}
+ overflow-x:auto;padding-bottom:10px;scrollbar-width:auto;scrollbar-color:#3d4c63 #141a24}
+.row-scroll::-webkit-scrollbar{height:12px}
+.row-scroll::-webkit-scrollbar-track{background:#141a24;border-radius:99px}
+.row-scroll::-webkit-scrollbar-thumb{background:#3d4c63;border-radius:99px;border:2px solid #141a24}
+.row-title{background:none;border:0;padding:0;color:inherit;font:inherit;font-size:16px;font-weight:650;cursor:pointer;text-align:left}
+.row-title:hover{color:var(--accent-hi);text-decoration:underline}
+.row-head .see-all{margin-left:auto;padding:5px 14px;font-size:13px}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(248px,1fr));gap:16px}
 
 .card{background:var(--panel);border:1px solid var(--line);border-radius:8px;overflow:hidden;
@@ -567,6 +573,12 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0d1015;border:1px so
   <section class="screen" data-screen="detalhe"><div class="screen-inner">
    <button type="button" class="back-link" id="detailBack">← Voltar para a loja</button>
    <div id="detailArea"></div>
+  </div></section>
+
+  <section class="screen" data-screen="fileira"><div class="screen-inner">
+   <button type="button" class="back-link" id="rowBack">← Voltar para a loja</button>
+   <div class="row-head"><h3 id="rowPageTitle" style="font-size:22px"></h3><span id="rowPageCount"></span></div>
+   <div class="grid" id="rowPageGrid"></div>
   </div></section>
 
   <section class="screen" id="biblioteca" data-screen="biblioteca"><div class="screen-inner"><div class="screen-head"><div><h2>Minha biblioteca</h2><p>Arquivos guardados neste computador e downloads desta tela.</p><p id="roleBadge" class="meta"></p></div></div>
@@ -1068,6 +1080,8 @@ function bindActions(){
   c.onclick=()=>openDetail(c.dataset.openItem);
   c.onkeydown=e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();openDetail(c.dataset.openItem)}};
  });
+ document.querySelectorAll("[data-open-row]").forEach(b=>b.onclick=()=>openRow(b.dataset.openRow));
+ document.querySelectorAll("[data-open-collections]").forEach(b=>b.onclick=()=>showScreen("colecoes"));
  document.querySelectorAll("[data-lib-item]").forEach(b=>b.onclick=()=>{selectedLibrary=b.dataset.libItem;draw()});
  document.querySelectorAll("[data-original-repoint]").forEach(b=>b.onclick=async e=>{e.stopPropagation();
   const hash=b.dataset.originalRepoint;
@@ -1185,6 +1199,48 @@ function drawLibrary(){
    <div class="card-actions" style="max-width:420px">${downloadAction(item)}${item.can_edit_meta?`<button data-edit-meta="${item.content_hash}" type="button">Editar capa, descrição e categoria</button>`:""}${item.can_delete?`<button class="danger" data-delete-item="${item.content_hash}" type="button">Apagar da rede</button>`:""}</div>
   </div></div>`;
 }
+// Atualização automática (a cada 4s) NUNCA pode jogar a pessoa de
+// volta pro início: guarda a rolagem da tela e de cada fileira antes
+// de redesenhar e devolve depois (caso Rafael: último jogo da
+// fileira era impossível de ver).
+function captureScroll(){
+ const saved={screens:{},rows:{}};
+ document.querySelectorAll(".screen").forEach(el=>{saved.screens[el.dataset.screen]=el.scrollTop});
+ document.querySelectorAll("[data-row-scroll]").forEach(el=>{saved.rows[el.dataset.rowScroll]=el.scrollLeft});
+ const lib=document.querySelector(".lib-list");if(lib)saved.libList=lib.scrollTop;
+ return saved;
+}
+function restoreScroll(saved){
+ if(!saved)return;
+ document.querySelectorAll(".screen").forEach(el=>{const v=saved.screens[el.dataset.screen];if(v!=null&&el.scrollTop!==v)el.scrollTop=v});
+ document.querySelectorAll("[data-row-scroll]").forEach(el=>{const v=saved.rows[el.dataset.rowScroll];if(v!=null&&el.scrollLeft!==v)el.scrollLeft=v});
+ const lib=document.querySelector(".lib-list");if(lib&&saved.libList!=null)lib.scrollTop=saved.libList;
+}
+function storeRowDefs(){
+ const byDownloads=[...items].sort((a,b)=>(b.downloads||0)-(a.downloads||0));
+ return [
+  {key:"em-alta",title:"Em alta",list:byDownloads},
+  {key:"melhor-avaliados",title:"Melhor avaliados",list:[...items].sort((a,b)=>((b.rating_average||0)-(a.rating_average||0))||((b.rating_count||0)-(a.rating_count||0)))},
+  {key:"recentes",title:"Recentes na rede",list:[...items].reverse()},
+ ];
+}
+// Quantos cards cabem na largura da tela (card de 264px + 14 de vão).
+function rowFitCount(){
+ const box=$("#storeRows");
+ const width=box&&box.clientWidth?box.clientWidth:Math.max(320,window.innerWidth-300);
+ return Math.max(2,Math.floor((width+14)/278));
+}
+let openRowKey=null;
+function openRow(key){openRowKey=key;drawRowPage();bindActions();showScreen("fileira")}
+function drawRowPage(){
+ if(!openRowKey)return;
+ const def=storeRowDefs().find(d=>d.key===openRowKey);
+ const title=$("#rowPageTitle"),count=$("#rowPageCount"),grid=$("#rowPageGrid");
+ if(!def||!grid)return;
+ title.textContent=def.title;
+ count.textContent=def.list.length+" item(ns)";
+ grid.innerHTML=def.list.length?def.list.map(x=>cardHtml(x)).join(""):`<div class="empty"><strong>Nada por aqui ainda</strong>Quando houver itens, eles aparecem nesta lista.</div>`;
+}
 function drawStoreExtras(list,searching){
  const featured=$("#featured"),rows=$("#storeRows"),allHead=$("#allHead");
  if(searching||!items.length){featured.innerHTML="";rows.innerHTML=searching?"":collectionsRowHtml();allHead.innerHTML=`<h3>${searching?"Resultados da busca":"Todos os itens"}</h3>`;return}
@@ -1200,18 +1256,15 @@ function drawStoreExtras(list,searching){
     <div class="meta">${k.label} · ${bytes(top.size)} · ${top.downloads||0} download(s)${top.rating_count?" · nota "+top.rating_average.toFixed(1).replace(".",","):""}</div>
     <div class="featured-actions">${downloadAction(top)}<button type="button" data-open-item="${top.content_hash}">Ver detalhes</button></div>
    </div></div>`;
- const rowDefs=[
-  ["Em alta",byDownloads],
-  ["Melhor avaliados",[...items].sort((a,b)=>((b.rating_average||0)-(a.rating_average||0))||((b.rating_count||0)-(a.rating_count||0)))],
-  ["Recentes na rede",[...items].reverse()],
- ];
- rows.innerHTML=rowDefs.filter(([,l])=>l.length>1).map(([title,l])=>`
-  <div class="row-block"><div class="row-head"><h3>${title}</h3><span>${l.length} item(ns)</span></div>
-  <div class="row-scroll">${l.slice(0,12).map(x=>cardHtml(x)).join("")}</div></div>`).join("")+collectionsRowHtml();
+ const fit=rowFitCount();
+ rows.innerHTML=storeRowDefs().filter(d=>d.list.length>1).map(d=>`
+  <div class="row-block"><div class="row-head"><button type="button" class="row-title" data-open-row="${d.key}" title="Ver a lista completa">${d.title}</button><span>${d.list.length} item(ns)</span>${d.list.length>fit?`<button type="button" class="see-all" data-open-row="${d.key}">Ver tudo ›</button>`:""}</div>
+  <div class="row-scroll" data-row-scroll="${d.key}">${d.list.slice(0,fit).map(x=>cardHtml(x)).join("")}</div></div>`).join("")+collectionsRowHtml();
  allHead.innerHTML=`<h3>Todos os itens</h3><span>${list.length} item(ns)</span>`;
 }
 let catalogShown=120;
 function draw(){
+ const savedScroll=captureScroll();
  const q=$("#search").value.trim().toLowerCase(),cat=$("#categoryFilter")?$("#categoryFilter").value:"";
  let list=items.filter(x=>(!cat||x.category===cat)&&(x.title.toLowerCase().includes(q)||(x.description||"").toLowerCase().includes(q)||(x.category_label||"").toLowerCase().includes(q)));
  const sort=$("#sort").value;list.sort((a,b)=>sort==="size"?b.size-a.size:sort==="ready"?b.availability_percent-a.availability_percent:sort==="rating"?((b.rating_average||0)-(a.rating_average||0)||(b.rating_count||0)-(a.rating_count||0)):sort==="downloads"?(b.downloads||0)-(a.downloads||0):a.title.localeCompare(b.title,"pt-BR"));
@@ -1219,11 +1272,13 @@ function draw(){
  $("#catalog").innerHTML=list.length?shown.map(x=>cardHtml(x)).join("")+(list.length>shown.length?`<div class="empty"><strong>Mostrando ${shown.length} de ${list.length} itens</strong>Use a busca pra achar mais rápido, ou<button type="button" id="catalogMore" style="margin-left:8px">Mostrar mais</button></div>`:""):`<div class="empty"><strong>${items.length?"Nada com esse nome":"Nenhum arquivo ainda"}</strong>${items.length?"Tente outra busca.":"Adicione o primeiro arquivo na área Adicionar — leva menos de um minuto."}</div>`;
  const more=$("#catalogMore");if(more)more.onclick=()=>{catalogShown+=240;draw()};
  drawStoreExtras(list,!!q||!!cat);
+ drawRowPage();
  drawLibrary();
  if(detailHash&&document.querySelector('[data-screen="detalhe"]').classList.contains("active"))drawDetail();
  $("#catalogSummary").textContent=items.length===1?"1 arquivo disponível.":items.length+" arquivos disponíveis.";
  bindActions();
  updateStatusBar();
+ restoreScroll(savedScroll);
 }
 async function sha256Hex(buffer){
  if(!crypto?.subtle)return null;
@@ -1669,6 +1724,7 @@ $("#proLeave").onclick=async()=>{
 };
 
 async function refresh(showError=false){
+ const savedScroll=captureScroll();
  try{
   const [catalog,status,credits,admin,chat,community]=await Promise.all([getJson("/local/v1/catalog"),getJson("/local/v1/status"),getJson("/local/v1/credits").catch(()=>null),getJson("/local/v1/admin").catch(()=>null),getJson("/local/v1/chat").catch(()=>null),getJson("/local/v1/community").catch(()=>null)]);
   if(chat){chatData=chat;drawChat()}
@@ -1686,6 +1742,7 @@ async function refresh(showError=false){
   $("#advancedSummary").textContent="Programa ligado há "+Math.floor(status.uptime_secs/60)+" min · "+status.shared_files+" arquivo(s) compartilhado(s) · total enviado nesta sessão: "+bytes(status.uploaded_bytes)+".";
   if(document.querySelector('[data-screen="meupc"]')?.classList.contains("active"))
    $("#advancedData").textContent=JSON.stringify({catalogo:items,status_local:status},null,2);
+  restoreScroll(savedScroll);
  }catch(e){
   $("#statusDot").className="dot off";$("#statusText").textContent="Programa não encontrado";
   $("#pauseButton").disabled=true;
@@ -2895,8 +2952,9 @@ function collectionCount(c){return c.item_count!=null?c.item_count:(c.items||[])
 function collectionsRowHtml(){
  const list=communityData?(communityData.collections||[]):[];
  if(!list.length)return"";
- return `<div class="row-block"><div class="row-head"><h3>Coleções da comunidade</h3><span>${list.length} coleção(ões)</span></div>
-  <div class="row-scroll">${list.slice(0,12).map(c=>`<article class="card" data-open-collection="${esc(c.id)}" tabindex="0" role="button" aria-label="Abrir a coleção ${esc(c.title)}">
+ const fit=rowFitCount();
+ return `<div class="row-block"><div class="row-head"><button type="button" class="row-title" data-open-collections title="Ver todas as coleções">Coleções da comunidade</button><span>${list.length} coleção(ões)</span>${list.length>fit?`<button type="button" class="see-all" data-open-collections>Ver tudo ›</button>`:""}</div>
+  <div class="row-scroll" data-row-scroll="colecoes">${list.slice(0,fit).map(c=>`<article class="card" data-open-collection="${esc(c.id)}" tabindex="0" role="button" aria-label="Abrir a coleção ${esc(c.title)}">
    <div class="cover"><div class="ph" style="background:#22332e"><svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 3 8l9 5 9-5-9-5Z"/><path d="m3 13 9 5 9-5"/></svg><span class="ph-title">${esc(c.title)}</span></div><span class="kind">${c.automatic?"Coleção automática":"Coleção"}</span></div>
    <div class="card-body"><h3>${esc(c.title)}</h3>
    ${c.description?`<div class="desc">${esc(c.description)}</div>`:""}
@@ -3157,6 +3215,7 @@ document.querySelectorAll("[data-nav]").forEach(b=>b.onclick=()=>{
 });
 $("#topNickWrap").onclick=()=>loadMyProfile().then(p=>{if(p)openProfile(p.public_key)});
  $("#detailBack").onclick=()=>showScreen("loja");
+ $("#rowBack").onclick=()=>showScreen("loja");
  $("#sbPause").onclick=()=>$("#pauseButton").click();
 document.addEventListener("keydown",e=>{
  const tag=(e.target.tagName||"").toLowerCase();
