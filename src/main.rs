@@ -1224,6 +1224,49 @@ const ITEM_CATEGORIES: &[(&str, &str, &str)] = &[
     ("xbox-one", "Jogo de Xbox One", "Xbox One"),
     ("xbox-series", "Jogo de Xbox Series", "Xbox Series"),
     ("arcade", "Jogo de fliperama (arcade)", "Fliperama"),
+    ("3ds", "Jogo de Nintendo 3DS", "3DS"),
+    ("nds", "Jogo de Nintendo DS", "Nintendo DS"),
+    ("wiiu", "Jogo de Wii U", "Wii U"),
+    ("virtual-boy", "Jogo de Virtual Boy", "Virtual Boy"),
+    ("gameboy-color", "Jogo de Game Boy Color", "Game Boy Color"),
+    ("master-system", "Jogo de Master System", "Master System"),
+    ("game-gear", "Jogo de Game Gear", "Game Gear"),
+    ("sega-32x", "Jogo de Sega 32X", "Sega 32X"),
+    ("sega-cd", "Jogo de Sega CD", "Sega CD"),
+    ("atari-2600", "Jogo de Atari 2600", "Atari 2600"),
+    ("atari-5200", "Jogo de Atari 5200", "Atari 5200"),
+    ("atari-7800", "Jogo de Atari 7800", "Atari 7800"),
+    ("atari-lynx", "Jogo de Atari Lynx", "Atari Lynx"),
+    ("atari-jaguar", "Jogo de Atari Jaguar", "Atari Jaguar"),
+    ("neo-geo", "Jogo de Neo Geo", "Neo Geo"),
+    ("neo-geo-pocket", "Jogo de Neo Geo Pocket", "Neo Geo Pocket"),
+    (
+        "pc-engine",
+        "Jogo de PC Engine / TurboGrafx-16",
+        "PC Engine",
+    ),
+    ("pc-engine-cd", "Jogo de PC Engine CD", "PC Engine CD"),
+    ("wonderswan", "Jogo de WonderSwan", "WonderSwan"),
+    ("ngage", "Jogo de N-Gage", "N-Gage"),
+    ("colecovision", "Jogo de ColecoVision", "ColecoVision"),
+    ("intellivision", "Jogo de Intellivision", "Intellivision"),
+    ("vectrex", "Jogo de Vectrex", "Vectrex"),
+    ("odyssey2", "Jogo de Odyssey 2", "Odyssey 2"),
+    ("channel-f", "Jogo de Fairchild Channel F", "Channel F"),
+    ("msx", "Jogo de MSX", "MSX"),
+    ("amiga", "Jogo de Amiga", "Amiga"),
+    ("commodore-64", "Jogo de Commodore 64", "Commodore 64"),
+    ("zx-spectrum", "Jogo de ZX Spectrum", "ZX Spectrum"),
+    ("amstrad-cpc", "Jogo de Amstrad CPC", "Amstrad CPC"),
+    ("3do", "Jogo de 3DO", "3DO"),
+    ("cd-i", "Jogo de Philips CD-i", "CD-i"),
+    ("pc-fx", "Jogo de PC-FX", "PC-FX"),
+    ("supergrafx", "Jogo de SuperGrafx", "SuperGrafx"),
+    ("sg-1000", "Jogo de SG-1000", "SG-1000"),
+    ("pokemon-mini", "Jogo de Pokémon Mini", "Pokémon Mini"),
+    ("game-and-watch", "Jogo de Game & Watch", "Game & Watch"),
+    ("dos", "Jogo de DOS", "DOS"),
+    ("ios", "Jogo ou app de iPhone/iPad", "iOS"),
     ("pc-game", "Jogo de PC", "Jogos de PC"),
     ("android", "Jogo ou app de Android", "Android"),
     ("program", "Programa de computador", "Programas"),
@@ -1300,11 +1343,41 @@ fn suggest_category(name: &str) -> Option<&'static str> {
     let by_ext = match ext {
         "nes" => Some("nes"),
         "sfc" | "smc" => Some("snes"),
-        "gb" | "gbc" => Some("gameboy"),
+        "gb" => Some("gameboy"),
         "gba" => Some("gba"),
         "gen" | "smd" => Some("mega-drive"),
         "z64" | "n64" | "v64" => Some("n64"),
         "wbfs" => Some("wii"),
+        "3ds" | "cia" | "cci" => Some("3ds"),
+        "nds" => Some("nds"),
+        "wud" | "wux" | "rpx" => Some("wiiu"),
+        "vb" => Some("virtual-boy"),
+        "gbc" => Some("gameboy-color"),
+        "sms" => Some("master-system"),
+        "gg" => Some("game-gear"),
+        "32x" => Some("sega-32x"),
+        "a26" => Some("atari-2600"),
+        "a52" => Some("atari-5200"),
+        "a78" => Some("atari-7800"),
+        "lnx" => Some("atari-lynx"),
+        "j64" | "jag" => Some("atari-jaguar"),
+        "ngp" | "ngc" => Some("neo-geo-pocket"),
+        "pce" => Some("pc-engine"),
+        "ws" | "wsc" => Some("wonderswan"),
+        "col" => Some("colecovision"),
+        "int" => Some("intellivision"),
+        "vec" => Some("vectrex"),
+        "o2" => Some("odyssey2"),
+        "chf" => Some("channel-f"),
+        "msx" | "dsk" => Some("msx"),
+        "adf" => Some("amiga"),
+        "d64" | "t64" | "prg" => Some("commodore-64"),
+        "tzx" | "tap" | "z80" => Some("zx-spectrum"),
+        "min" => Some("pokemon-mini"),
+        "vpk" => Some("psvita"),
+        "pbp" => Some("psp"),
+        "gcm" | "gcz" | "rvz" => Some("gamecube"),
+        "chd" => None,
         "nsp" | "xci" => Some("switch"),
         "pkg" => Some("ps4"),
         "apk" => Some("android"),
@@ -1318,6 +1391,66 @@ fn suggest_category(name: &str) -> Option<&'static str> {
         return by_ext;
     }
     for (needle, id) in [
+        ("3ds", "3ds"),
+        ("nintendo ds", "nds"),
+        ("nds", "nds"),
+        ("wii u", "wiiu"),
+        ("wiiu", "wiiu"),
+        ("virtual boy", "virtual-boy"),
+        ("game boy color", "gameboy-color"),
+        ("master system", "master-system"),
+        ("mastersystem", "master-system"),
+        ("game gear", "game-gear"),
+        ("gamegear", "game-gear"),
+        ("32x", "sega-32x"),
+        ("sega cd", "sega-cd"),
+        ("segacd", "sega-cd"),
+        ("mega cd", "sega-cd"),
+        ("atari 2600", "atari-2600"),
+        ("atari2600", "atari-2600"),
+        ("atari 5200", "atari-5200"),
+        ("atari 7800", "atari-7800"),
+        ("lynx", "atari-lynx"),
+        ("jaguar", "atari-jaguar"),
+        ("neo geo pocket", "neo-geo-pocket"),
+        ("neogeopocket", "neo-geo-pocket"),
+        ("neo geo", "neo-geo"),
+        ("neogeo", "neo-geo"),
+        ("pc engine cd", "pc-engine-cd"),
+        ("pcenginecd", "pc-engine-cd"),
+        ("pc engine", "pc-engine"),
+        ("pcengine", "pc-engine"),
+        ("turbografx", "pc-engine"),
+        ("wonderswan", "wonderswan"),
+        ("n-gage", "ngage"),
+        ("ngage", "ngage"),
+        ("colecovision", "colecovision"),
+        ("intellivision", "intellivision"),
+        ("vectrex", "vectrex"),
+        ("odyssey", "odyssey2"),
+        ("channel f", "channel-f"),
+        ("channelf", "channel-f"),
+        ("msx", "msx"),
+        ("amiga", "amiga"),
+        ("commodore", "commodore-64"),
+        ("c64", "commodore-64"),
+        ("zx spectrum", "zx-spectrum"),
+        ("zxspectrum", "zx-spectrum"),
+        ("amstrad", "amstrad-cpc"),
+        ("3do", "3do"),
+        ("cd-i", "cd-i"),
+        ("cdi", "cd-i"),
+        ("pc-fx", "pc-fx"),
+        ("pcfx", "pc-fx"),
+        ("supergrafx", "supergrafx"),
+        ("sg-1000", "sg-1000"),
+        ("sg1000", "sg-1000"),
+        ("pokemon mini", "pokemon-mini"),
+        ("game & watch", "game-and-watch"),
+        ("gameandwatch", "game-and-watch"),
+        ("fliperama", "arcade"),
+        ("arcade", "arcade"),
+        ("mame", "arcade"),
         ("super nintendo", "snes"),
         ("snes", "snes"),
         ("mega drive", "mega-drive"),
@@ -3550,7 +3683,56 @@ struct ImportScan {
     skipped_symlinks: usize,
     skipped_empty: usize,
     skipped_names: usize,
+    skipped_kind: usize,
+    kind_filter: String,
     total_bytes: u64,
+}
+
+/// Tipo escolhido antes de importar (Rafael): pasta mista só entra
+/// o tipo pedido; o resto é ignorado e contado na prévia.
+fn import_kind_of(name: &str) -> &'static str {
+    let lower = name.to_ascii_lowercase();
+    let ext = lower.rsplit('.').next().unwrap_or("");
+    const GAME: &[&str] = &[
+        "sfc", "smc", "nes", "gb", "gbc", "gba", "n64", "z64", "v64", "nds", "3ds", "cia", "nsp",
+        "xci", "gen", "md", "smd", "sms", "gg", "32x", "iso", "bin", "cue", "chd", "wbfs", "wad",
+        "pkg", "vpk", "pbp", "cso", "rvz", "gcm", "gcz", "nkit", "xiso", "rom", "a26", "a52",
+        "a78", "lnx", "pce", "ws", "wsc", "ngp", "ngc", "vb", "min", "dsk", "adf", "st", "msx",
+        "col", "int", "vec", "o2", "chf", "exe", "msi", "apk", "ipa", "7z", "zip", "rar",
+    ];
+    const VIDEO: &[&str] = &[
+        "mp4", "mkv", "avi", "mov", "wmv", "webm", "m4v", "mpg", "mpeg", "ts", "flv", "3gp",
+    ];
+    const IMAGE: &[&str] = &[
+        "jpg", "jpeg", "png", "webp", "gif", "bmp", "tiff", "svg", "heic",
+    ];
+    const MUSIC: &[&str] = &[
+        "mp3", "flac", "ogg", "wav", "m4a", "aac", "wma", "opus", "mid", "midi",
+    ];
+    const DOC: &[&str] = &[
+        "pdf", "txt", "md", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "epub", "mobi",
+        "cbz", "cbr", "csv", "rtf",
+    ];
+    if GAME.contains(&ext) {
+        "game"
+    } else if VIDEO.contains(&ext) {
+        "video"
+    } else if IMAGE.contains(&ext) {
+        "image"
+    } else if MUSIC.contains(&ext) {
+        "music"
+    } else if DOC.contains(&ext) {
+        "document"
+    } else {
+        "other"
+    }
+}
+
+fn import_kind_valid(kind: &str) -> bool {
+    matches!(
+        kind,
+        "" | "all" | "game" | "video" | "image" | "music" | "document" | "other"
+    )
 }
 
 fn is_cover_image_name(name: &str) -> bool {
@@ -3603,6 +3785,14 @@ fn scan_import_folder(root: &Path) -> Result<ImportScan> {
     scan_import_folder_progress(root, &mut |_, _| {})
 }
 
+fn scan_import_folder_kind(
+    root: &Path,
+    kind: &str,
+    progress: &mut dyn FnMut(usize, usize),
+) -> Result<ImportScan> {
+    scan_import_folder_progress_kind(root, kind, progress)
+}
+
 /// Varredura com progresso (arquivos vistos, itens achados): pasta
 /// com centenas de milhares de arquivos demora, e a tela precisa
 /// mostrar que está andando, não travado.
@@ -3610,6 +3800,17 @@ fn scan_import_folder_progress(
     root: &Path,
     progress: &mut dyn FnMut(usize, usize),
 ) -> Result<ImportScan> {
+    scan_import_folder_progress_kind(root, "all", progress)
+}
+
+fn scan_import_folder_progress_kind(
+    root: &Path,
+    kind_filter: &str,
+    progress: &mut dyn FnMut(usize, usize),
+) -> Result<ImportScan> {
+    if !import_kind_valid(kind_filter) {
+        bail!("tipo de importação inválido");
+    }
     let absolute = if root.is_absolute() {
         root.to_path_buf()
     } else {
@@ -3624,6 +3825,7 @@ fn scan_import_folder_progress(
         .with_context(|| format!("não consegui abrir a pasta {}", absolute.display()))?;
     let mut scan = ImportScan {
         root: absolute.clone(),
+        kind_filter: kind_filter.to_string(),
         ..Default::default()
     };
     // Capas candidatas: chave -> (prioridade, caminho). Prioridade
@@ -3690,7 +3892,7 @@ fn scan_import_folder_progress(
                 .strip_prefix(&absolute)
                 .map(|rel| rel.to_string_lossy().replace('\\', "/"))
                 .unwrap_or_else(|_| name.clone());
-            if is_cover_image_name(&name) {
+            if is_cover_image_name(&name) && kind_filter != "image" {
                 // Capa só vira capa se for imagem de verdade e caber no
                 // teto; disfarçada (script/executável renomeado) é
                 // descartada aqui e nunca publicada como capa.
@@ -3720,6 +3922,13 @@ fn scan_import_folder_progress(
             }
             if metadata.len() == 0 {
                 scan.skipped_empty += 1;
+                continue;
+            }
+            if kind_filter != "all"
+                && !kind_filter.is_empty()
+                && import_kind_of(&name) != kind_filter
+            {
+                scan.skipped_kind += 1;
                 continue;
             }
             // Nome que o Windows interpretaria como outro caminho
@@ -3810,6 +4019,8 @@ fn import_preview_json(scan: &ImportScan) -> serde_json::Value {
         "skipped_symlinks": scan.skipped_symlinks,
         "skipped_empty": scan.skipped_empty,
         "skipped_names": scan.skipped_names,
+        "skipped_kind": scan.skipped_kind,
+        "kind_filter": scan.kind_filter,
         "sample": scan.items.iter().take(200).map(|item| serde_json::json!({
             "name": item.name,
             "relative": item.relative,
@@ -3832,6 +4043,11 @@ struct ImportJobState {
     duplicates: usize,
     covers_applied: usize,
     current: String,
+    total_bytes: u64,
+    bytes_done: u64,
+    current_size: u64,
+    current_bytes: u64,
+    started_at: u64,
     errors: Vec<String>,
 }
 
@@ -3861,6 +4077,15 @@ fn import_preview_state_json(state: &ImportPreviewState) -> serde_json::Value {
     })
 }
 
+fn state_done_flush(control: &LocalControl) -> bool {
+    control
+        .import_job
+        .lock()
+        .ok()
+        .and_then(|job| job.as_ref().map(|s| s.done % 500 == 0 && s.done > 0))
+        .unwrap_or(false)
+}
+
 fn import_job_json(job: &ImportJobState) -> serde_json::Value {
     serde_json::json!({
         "ok": true,
@@ -3874,6 +4099,11 @@ fn import_job_json(job: &ImportJobState) -> serde_json::Value {
         "duplicates": job.duplicates,
         "covers_applied": job.covers_applied,
         "current": job.current,
+        "total_bytes": job.total_bytes,
+        "bytes_done": job.bytes_done,
+        "current_size": job.current_size,
+        "current_bytes": job.current_bytes,
+        "started_at": job.started_at,
         "errors": job.errors,
     })
 }
@@ -6369,6 +6599,18 @@ impl LocalControl {
     /// Publica o resumo da vitrine quando o catálogo muda (ou a cada
     /// 30 min, pra validade nunca vencer com o PC aberto). Chamado
     /// pelo ciclo de presença; pausado ou desligado não publica.
+    /// Publica boletim+vitrine AGORA (importou/publicou/apagou):
+    /// convergência não espera o ciclo de presença nem 30 min.
+    fn publish_board_now(&self, secret: &str) {
+        let identity = NodeIdentity {
+            node_id: self.node_id.clone(),
+            secret: secret.to_string(),
+            public_key: self.public_key.clone(),
+        };
+        self.maybe_publish_bulletin(&identity, secret);
+        self.maybe_publish_vitrine(&identity);
+    }
+
     fn maybe_publish_vitrine(&self, identity: &NodeIdentity) {
         if !self.vitrine_enabled() || self.paused.load(Ordering::Relaxed) {
             return;
@@ -6466,14 +6708,31 @@ impl LocalControl {
     /// Capas/descrições assinadas pro boletim, com os bytes da capa
     /// conferidos. Meta cuja capa sumiu do disco não viaja (quem
     /// recebe recusaria por faltarem os bytes).
-    fn bulletin_metas(&self) -> Vec<SyncMeta> {
+    fn bulletin_metas(&self, secret: &str) -> Vec<SyncMeta> {
         let all: Vec<ItemMeta> = self
             .metas
             .lock()
             .map(|metas| metas.values().cloned().collect())
             .unwrap_or_default();
         let mut out = Vec::new();
-        for meta in all {
+        for mut meta in all {
+            // Fundador adota capa que ele já exibe mas foi assinada
+            // por outro PC: reassina como fundador pra rede aceitar.
+            if self.public_key == self.official_founder_key()
+                && meta.publisher != self.public_key
+                && meta.cover_hash.is_some()
+            {
+                meta.publisher = self.public_key.clone();
+                meta.node_id = self.node_id.clone();
+                meta.revision = meta.revision.saturating_add(1);
+                meta.updated_at = now_secs();
+                if sign_item_meta(&mut meta, secret).is_ok() {
+                    if let Ok(mut metas) = self.metas.lock() {
+                        metas.insert(meta.content_hash.clone(), meta.clone());
+                    }
+                    self.persist_metas();
+                }
+            }
             if self.tombstoned_hashes().contains(&meta.content_hash) {
                 continue;
             }
@@ -6518,16 +6777,28 @@ impl LocalControl {
             })
             .unwrap_or((None, Vec::new()));
         let now = now_secs();
-        let metas = self.bulletin_metas();
+        let metas = self.bulletin_metas(secret);
         let Ok(bulletin) =
             make_catalog_bulletin(identity, governance, records, tombstones, metas, now)
         else {
             return;
         };
-        let fingerprint = hex_hash(hash(&bulletin_payload(&bulletin)));
+        // Fingerprint só do conteúdo (sem issued_at/assinatura):
+        // antes mudava a cada rodada, republicava sempre e quem
+        // recebia refundia tudo; e a conferência lia a variável da
+        // vitrine, não a do boletim.
+        let mut content = bulletin.clone();
+        content.issued_at = 0;
+        content.expires_at = 0;
+        content.signature.clear();
+        let fingerprint = hex_hash(hash(
+            serde_json::to_string(&content)
+                .unwrap_or_default()
+                .as_bytes(),
+        ));
         let key = format!("boletim:{fingerprint}");
         let unchanged = self
-            .vitrine_last_hash
+            .bulletin_last_hash
             .lock()
             .map(|hash| *hash == key)
             .unwrap_or(false);
@@ -8581,6 +8852,14 @@ impl LocalControl {
     /// "Usar o arquivo onde ele está": registra caminho + manifesto,
     /// sem copiar nenhum pedaço pro DB.
     fn add_original(&self, path: &Path) -> Result<serde_json::Value> {
+        self.add_original_progress(path, &mut |_| {})
+    }
+
+    fn add_original_progress(
+        &self,
+        path: &Path,
+        on_read: &mut dyn FnMut(u64),
+    ) -> Result<serde_json::Value> {
         let absolute = if path.is_absolute() {
             path.to_path_buf()
         } else {
@@ -8593,7 +8872,7 @@ impl LocalControl {
             .to_string();
         let (manifest, source) = if absolute.is_dir() {
             let (index, reader, _total) = folder_archive_reader(&absolute, &name)?;
-            let manifest = manifest_from_reader(name.clone(), "folder", reader)?;
+            let manifest = manifest_from_reader_progress(name.clone(), "folder", reader, on_read)?;
             let source = OriginalSource {
                 version: "db-original/1".into(),
                 path: absolute.display().to_string(),
@@ -8604,7 +8883,8 @@ impl LocalControl {
             };
             (manifest, source)
         } else if absolute.is_file() {
-            let manifest = manifest_from_reader(name.clone(), "", File::open(&absolute)?)?;
+            let manifest =
+                manifest_from_reader_progress(name.clone(), "", File::open(&absolute)?, on_read)?;
             if manifest.size == 0 {
                 bail!("arquivo vazio");
             }
@@ -8844,7 +9124,11 @@ impl LocalControl {
     /// Começa a prévia em segundo plano e devolve na hora; a tela
     /// acompanha por `import_preview_status`. Erro da varredura fica
     /// guardado no estado (a tela mostra dentro da caixa, sem sumir).
-    fn start_import_preview(self: &Arc<Self>, root: &Path) -> Result<serde_json::Value> {
+    fn start_import_preview(
+        self: &Arc<Self>,
+        root: &Path,
+        kind: &str,
+    ) -> Result<serde_json::Value> {
         {
             let mut job = self
                 .import_preview_job
@@ -8860,9 +9144,10 @@ impl LocalControl {
         }
         let control = Arc::clone(self);
         let root = root.to_path_buf();
+        let kind = kind.to_string();
         thread::spawn(move || {
             let progress_control = Arc::clone(&control);
-            let outcome = scan_import_folder_progress(&root, &mut |scanned, found| {
+            let outcome = scan_import_folder_kind(&root, &kind, &mut |scanned, found| {
                 if let Ok(mut job) = progress_control.import_preview_job.lock() {
                     if let Some(state) = job.as_mut() {
                         state.scanned = scanned;
@@ -8910,6 +9195,7 @@ impl LocalControl {
         self: &Arc<Self>,
         root: &Path,
         duplicate: bool,
+        kind: &str,
         secret: &str,
     ) -> Result<serde_json::Value> {
         {
@@ -8923,17 +9209,23 @@ impl LocalControl {
             *job = Some(ImportJobState {
                 running: true,
                 phase: "scanning".into(),
+                started_at: now_secs(),
                 ..Default::default()
             });
         }
         let control = Arc::clone(self);
         let root = root.to_path_buf();
+        let kind = kind.to_string();
         let secret = secret.to_string();
         thread::spawn(move || {
+            // Sem adiar, cada item categorizado regravava o arquivo
+            // inteiro de metas: 54 mil itens = O(n²) moendo o disco e
+            // segurando travas da loja. Adia e grava em lotes.
+            DEFER_PERSIST.with(|flag| flag.set(true));
             // Varredura também em segundo plano: coleção massiva não
             // pode segurar o pedido da tela nem parecer travada.
             let progress_control = Arc::clone(&control);
-            let scan = match scan_import_folder_progress(&root, &mut |scanned, _| {
+            let scan = match scan_import_folder_kind(&root, &kind, &mut |scanned, _| {
                 if let Ok(mut job) = progress_control.import_job.lock() {
                     if let Some(state) = job.as_mut() {
                         state.scanned = scanned;
@@ -8969,19 +9261,35 @@ impl LocalControl {
                 if let Some(state) = job.as_mut() {
                     state.phase = "importing".into();
                     state.total = scan.items.len();
+                    state.total_bytes = scan.items.iter().map(|i| i.size).sum();
                 }
             }
             for item in &scan.items {
                 if let Ok(mut job) = control.import_job.lock() {
                     if let Some(state) = job.as_mut() {
                         state.current = item.name.clone();
+                        state.current_size = item.size;
+                        state.current_bytes = 0;
                     }
                 }
                 let outcome = (|| -> Result<(bool, bool)> {
                     // Já existia? O hash decide: add_original devolve o
                     // content_hash; se o pacote já estava aqui, é
                     // duplicado (não republica, só completa capa).
-                    let added = control.add_original(&item.path)?;
+                    let progress_control = Arc::clone(&control);
+                    let mut last_reported = 0_u64;
+                    let added = control.add_original_progress(&item.path, &mut |read| {
+                        // Item gigante (35 GB) leva minutos só no hash:
+                        // sem isto a tela fica no zero parecendo travada.
+                        if read.saturating_sub(last_reported) >= 64 * 1024 * 1024 {
+                            last_reported = read;
+                            if let Ok(mut job) = progress_control.import_job.lock() {
+                                if let Some(state) = job.as_mut() {
+                                    state.current_bytes = read;
+                                }
+                            }
+                        }
+                    })?;
                     let content_hash = added["content_hash"]
                         .as_str()
                         .context("importação sem hash do item")?
@@ -9044,6 +9352,8 @@ impl LocalControl {
                 if let Ok(mut job) = control.import_job.lock() {
                     if let Some(state) = job.as_mut() {
                         state.done += 1;
+                        state.bytes_done = state.bytes_done.saturating_add(item.size);
+                        state.current_bytes = item.size;
                         match outcome {
                             Ok((already, cover_applied)) => {
                                 if already {
@@ -9063,8 +9373,22 @@ impl LocalControl {
                         }
                     }
                 }
+                if state_done_flush(&control) {
+                    DEFER_PERSIST.with(|flag| flag.set(false));
+                    control.persist_metas();
+                    control.ensure_local_catalog_records(&secret);
+                    {
+                        let c = Arc::clone(&control);
+                        let sec = secret.clone();
+                        thread::spawn(move || c.publish_board_now(&sec));
+                    }
+                    DEFER_PERSIST.with(|flag| flag.set(true));
+                }
             }
+            DEFER_PERSIST.with(|flag| flag.set(false));
+            control.persist_metas();
             control.ensure_local_catalog_records(&secret);
+            control.publish_board_now(&secret);
             if let Ok(mut job) = control.import_job.lock() {
                 if let Some(state) = job.as_mut() {
                     state.running = false;
@@ -9344,6 +9668,7 @@ impl LocalControl {
             self.persist_admin(state);
         }
         self.cleanup_tombstoned_auto_replicas();
+        self.publish_board_now(secret);
         Ok(serde_json::json!({
             "ok": true,
             "content_hash": content_hash,
@@ -9351,6 +9676,90 @@ impl LocalControl {
             "deleted_count": deleted_count,
             "quarantine": quarantine,
             "note": if quarantine { "Item em quarentena: o hash entrou na lista assinada que sincroniza pra rede toda e esse conteúdo nunca mais sobe, é servido ou baixado em nenhum PC." } else { "Item apagado da rede: some do catálogo pra todo mundo e as cópias param de ser servidas. O arquivo original neste PC não foi apagado." },
+        }))
+    }
+
+    /// Exclusão em massa do ADM (Rafael: vídeos indesejados da
+    /// importação sem apagar um a um). Uma confirmação, lápides
+    /// assinadas pra rede toda, arquivo original intacto.
+    fn delete_items_bulk(
+        &self,
+        hashes: &[String],
+        quarantine: bool,
+        secret: &str,
+    ) -> Result<serde_json::Value> {
+        if hashes.is_empty() {
+            bail!("nenhum item selecionado");
+        }
+        if hashes.len() > 100_000 {
+            bail!("seleção grande demais de uma vez");
+        }
+        self.ensure_admin(secret)?;
+        let i_am_admin = self
+            .admin
+            .lock()
+            .ok()
+            .and_then(|admin| {
+                admin
+                    .as_ref()
+                    .map(|state| admin_eligible(&state.governance, &self.public_key))
+            })
+            .unwrap_or(false);
+        if !i_am_admin {
+            bail!("só ADM exclui em massa; usuário comum pede remoção e os ADMs votam");
+        }
+        let hidden = self.tombstoned_hashes();
+        let mut targets: Vec<String> = Vec::new();
+        for hash in hashes {
+            decode_hash(hash, "content_hash")?;
+            if !hidden.contains(hash) && !targets.contains(hash) {
+                targets.push(hash.clone());
+            }
+        }
+        let deleted_count = targets.len();
+        {
+            let mut admin = self
+                .admin
+                .lock()
+                .map_err(|_| anyhow::anyhow!("administração bloqueada"))?;
+            let state = admin.as_mut().context("administração indisponível")?;
+            for target in &targets {
+                if state.tombstones.iter().any(|t| &t.content_hash == target) {
+                    continue;
+                }
+                let mut record = Tombstone {
+                    version: "db-tombstone/1".into(),
+                    tombstone_id: String::new(),
+                    policy_id: if quarantine {
+                        "db-quarantine".into()
+                    } else {
+                        "db-admin".into()
+                    },
+                    content_hash: target.clone(),
+                    reason: if quarantine {
+                        "quarentena em massa por um ADM".into()
+                    } else {
+                        "apagado em massa por um ADM".into()
+                    },
+                    created_at: now_secs(),
+                    signer: self.public_key.clone(),
+                    signature: String::new(),
+                };
+                record.tombstone_id = tombstone_id(&record);
+                record.signature = sign_with(secret, &tombstone_payload(&record))?;
+                verify_tombstone(&record)?;
+                state.tombstones.push(record);
+            }
+            self.persist_admin(state);
+        }
+        self.cleanup_tombstoned_auto_replicas();
+        self.publish_board_now(secret);
+        Ok(serde_json::json!({
+            "ok": true,
+            "deleted": true,
+            "deleted_count": deleted_count,
+            "quarantine": quarantine,
+            "note": "Itens apagados da rede pra todo mundo. Os arquivos originais neste PC NÃO foram apagados.",
         }))
     }
 
@@ -9598,10 +10007,12 @@ impl LocalControl {
         };
         let mut earliest: Option<(u64, u64)> = None;
         let mut publishers: Vec<String> = Vec::new();
-        for item in records.iter().filter(|item| {
-            item.record.content_hash == content_hash
-                && validate_catalog_record(&item.record).is_ok()
-        }) {
+        // Registros já validados na entrada; reverificar assinatura
+        // de todos a cada item tornava importar 54 mil O(n²) cripto.
+        for item in records
+            .iter()
+            .filter(|item| item.record.content_hash == content_hash)
+        {
             let seen_at = Self::original_key(&item.record, item.first_seen_ms);
             match earliest {
                 None => {
@@ -9717,6 +10128,9 @@ impl LocalControl {
             metas.insert(content_hash.to_string(), record.clone());
         }
         self.persist_metas();
+        if !persist_deferred() {
+            self.publish_board_now(secret);
+        }
         Ok(record)
     }
 
@@ -9739,7 +10153,12 @@ impl LocalControl {
         // (registro de catálogo mais antigo). Quem guarda cópia e tenta
         // trocar a capa que os outros veem é recusado aqui.
         let originals = self.original_publishers(&record.content_hash);
-        if !originals.is_empty() && !originals.contains(&record.publisher) {
+        // Fundador oficial também assina capa válida (ele adota a capa
+        // que já mostra na loja dele; sem isto a capa do 3 Ninjas,
+        // assinada fora do publicador original, era recusada nos
+        // outros PCs e nunca chegava).
+        let founder_signed = record.publisher == self.official_founder_key();
+        if !founder_signed && !originals.is_empty() && !originals.contains(&record.publisher) {
             bail!("capa/descrição/categoria recusada: quem assinou não é o publicador original deste item");
         }
         if let Some(existing) = self
@@ -9748,9 +10167,10 @@ impl LocalControl {
             .ok()
             .and_then(|metas| metas.get(&record.content_hash).cloned())
         {
-            let existing_is_original =
-                originals.is_empty() || originals.contains(&existing.publisher);
-            if existing.publisher != record.publisher && existing_is_original {
+            let existing_is_original = originals.is_empty()
+                || originals.contains(&existing.publisher)
+                || existing.publisher == self.official_founder_key();
+            if existing.publisher != record.publisher && existing_is_original && !founder_signed {
                 bail!("já existe capa/descrição de outro publicador para este item");
             }
             if existing.publisher == record.publisher
@@ -14742,7 +15162,7 @@ fn firebase_ping(base: &str) -> Result<RendezvousResponse> {
 // aponta pra PC nenhum. Interruptor em Meu PC desliga e apaga.
 
 const VITRINE_MAX_ITEMS: usize = 500;
-const VITRINE_COVER_MAX_BYTES: usize = 48 * 1024;
+const VITRINE_COVER_MAX_BYTES: usize = 512 * 1024;
 const VITRINE_COVER_BUDGET_BYTES: usize = 1536 * 1024;
 const VITRINE_TTL_SECS: u64 = 7 * 86_400;
 const VITRINE_REPUBLISH_SECS: u64 = 1800;
@@ -14977,6 +15397,10 @@ fn make_catalog_bulletin(
             .then_with(|| a.publisher.cmp(&b.publisher))
     });
     records.dedup_by(|a, b| a.content_hash == b.content_hash && a.publisher == b.publisher);
+    // Teto do boletim: os mais novos primeiro, senão item recém
+    // importado numa coleção de 54 mil nunca chegava aos outros PCs
+    // pelo quadro (corte era por ordem de hash, arbitrário).
+    records.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
     records.truncate(BULLETIN_MAX_RECORDS);
     tombstones.sort_by(|a, b| a.tombstone_id.cmp(&b.tombstone_id));
     tombstones.dedup_by(|a, b| a.tombstone_id == b.tombstone_id);
@@ -24132,7 +24556,21 @@ fn hash_stream<R: Read>(
 
 /// Manifesto de um fluxo sem gravar pedaço nenhum (modo original).
 fn manifest_from_reader<R: Read>(name: String, kind: &str, file: R) -> Result<Manifest> {
-    let (size, content_hash, chunk_hashes) = hash_stream(file, |_, _| Ok(()))?;
+    manifest_from_reader_progress(name, kind, file, &mut |_| {})
+}
+
+fn manifest_from_reader_progress<R: Read>(
+    name: String,
+    kind: &str,
+    file: R,
+    on_read: &mut dyn FnMut(u64),
+) -> Result<Manifest> {
+    let mut read_total = 0_u64;
+    let (size, content_hash, chunk_hashes) = hash_stream(file, |_, chunk| {
+        read_total += chunk.len() as u64;
+        on_read(read_total);
+        Ok(())
+    })?;
     Ok(Manifest {
         kind: kind.to_string(),
         name,
@@ -28668,6 +29106,33 @@ fn serve_connection(
                     ),
                 }
             }
+            ("POST", "/local/v1/item/delete-bulk") => {
+                let length = content_length.unwrap_or(0) as usize;
+                let body = read_exact_body(&mut stream, &initial_body, length, 8 * 1024 * 1024)?;
+                #[derive(Deserialize)]
+                struct DeleteBulkRequest {
+                    hashes: Vec<String>,
+                    #[serde(default)]
+                    quarantine: bool,
+                }
+                match serde_json::from_slice::<DeleteBulkRequest>(&body) {
+                    Ok(request) => {
+                        match control.delete_items_bulk(&request.hashes, request.quarantine, secret)
+                        {
+                            Ok(value) => local_json(&mut stream, value, origin),
+                            Err(error) => local_error(
+                                &mut stream,
+                                "400 Bad Request",
+                                &error.to_string(),
+                                origin,
+                            ),
+                        }
+                    }
+                    Err(_) => {
+                        local_error(&mut stream, "400 Bad Request", "pedido inválido", origin)
+                    }
+                }
+            }
             ("POST", "/local/v1/import/preview") => {
                 // Importar em lote: prévia só varre e conta (itens,
                 // capas casadas, duplicados prováveis), sem publicar.
@@ -28677,6 +29142,8 @@ fn serve_connection(
                 struct ImportPreview {
                     #[serde(default)]
                     path: String,
+                    #[serde(default)]
+                    kind: String,
                 }
                 let outcome = serde_json::from_slice::<ImportPreview>(&body)
                     .map_err(|_| anyhow::anyhow!("pedido inválido"))
@@ -28686,7 +29153,7 @@ fn serve_connection(
                         } else {
                             normalize_manual_path(&request.path)
                         };
-                        control.start_import_preview(&path)
+                        control.start_import_preview(&path, &request.kind)
                     });
                 match outcome {
                     Ok(value) => local_json(&mut stream, value, origin),
@@ -28707,6 +29174,8 @@ fn serve_connection(
                     path: String,
                     #[serde(default)]
                     mode: String,
+                    #[serde(default)]
+                    kind: String,
                 }
                 let outcome = serde_json::from_slice::<ImportRun>(&body)
                     .map_err(|_| anyhow::anyhow!("pedido inválido"))
@@ -28715,7 +29184,12 @@ fn serve_connection(
                             bail!("escolha a pasta primeiro na prévia");
                         }
                         let path = normalize_manual_path(&request.path);
-                        control.start_import(&path, request.mode == "duplicate", secret)
+                        control.start_import(
+                            &path,
+                            request.mode == "duplicate",
+                            &request.kind,
+                            secret,
+                        )
                     });
                 match outcome {
                     Ok(value) => local_json(&mut stream, value, origin),
@@ -39986,6 +40460,16 @@ mod tests {
         assert_eq!(suggest_category("Pack Super Nintendo.zip"), Some("snes"));
         assert_eq!(suggest_category("filme.mkv"), Some("movie"));
         assert_eq!(suggest_category("arquivo.xyz"), None);
+        assert_eq!(suggest_category("3ds"), Some("3ds"));
+        assert_eq!(suggest_category("jogo.3ds"), Some("3ds"));
+        assert_eq!(suggest_category("nds"), Some("nds"));
+        assert_eq!(suggest_category("wiiu"), Some("wiiu"));
+        assert_eq!(suggest_category("atari2600"), Some("atari-2600"));
+        assert_eq!(suggest_category("neogeo"), Some("neo-geo"));
+        assert_eq!(suggest_category("pcengine"), Some("pc-engine"));
+        assert_eq!(suggest_category("wonderswan"), Some("wonderswan"));
+        assert_eq!(suggest_category("ngage"), Some("ngage"));
+        assert!(category_label("3ds").is_some());
 
         let root = std::env::temp_dir().join(format!(
             "db-category-test-{}-{}",
@@ -40664,6 +41148,7 @@ mod tests {
         assert!(validate_catalog_record(&gta).is_ok());
 
         let a = chat_test_control(&root, "adm", &adm, &ninjas);
+        *a.official_founder.lock().unwrap() = adm.public_key.clone();
         a.ensure_admin(&adm.secret).unwrap();
         let b = chat_test_control(&root, "teste", &pc_teste, &mario);
         *b.official_founder.lock().unwrap() = adm.public_key.clone();
@@ -40736,7 +41221,7 @@ mod tests {
                 governance,
                 records,
                 tombstones,
-                control.bulletin_metas(),
+                control.bulletin_metas(&identity.secret),
                 now_secs(),
             )
             .unwrap()
@@ -40827,6 +41312,25 @@ mod tests {
         let mut tampered = bulletin_of(&a, &adm);
         tampered.records.clear();
         assert!(validate_catalog_bulletin(&tampered, now_secs()).is_err());
+        // Exclusão em massa do ADM propaga pelo boletim; comum não exclui.
+        assert!(b
+            .delete_items_bulk(&[mario.content_hash.clone()], false, &pc_teste.secret)
+            .is_err());
+        let res = a
+            .delete_items_bulk(
+                &[mario.content_hash.clone(), bemvindo.content_hash.clone()],
+                false,
+                &adm.secret,
+            )
+            .unwrap();
+        assert_eq!(res["deleted_count"], 2);
+        b.merge_bulletins(
+            vec![bulletin_of(&a, &adm)],
+            &adm.public_key,
+            &pc_teste.secret,
+        );
+        assert_eq!(hashes(&a), hashes(&b), "exclusão em massa convergiu");
+        assert_eq!(hashes(&a).len(), 2);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -43570,7 +44074,7 @@ mod tests {
         assert_eq!(preview["covers_matched"], 1);
         // Prévia em segundo plano (a da tela): resultado e erro ficam
         // guardados no estado — erro não some mais da caixa.
-        control.start_import_preview(&roms).unwrap();
+        control.start_import_preview(&roms, "all").unwrap();
         for _ in 0..200 {
             let status = control.import_preview_status();
             if status["finished"].as_bool().unwrap_or(false) {
@@ -43584,7 +44088,7 @@ mod tests {
             .as_bool()
             .unwrap());
         control
-            .start_import_preview(&root.join("nao-existe"))
+            .start_import_preview(&root.join("nao-existe"), "all")
             .unwrap();
         for _ in 0..200 {
             let status = control.import_preview_status();
@@ -43605,7 +44109,7 @@ mod tests {
             .as_bool()
             .unwrap());
         control
-            .start_import(&roms, false, &identity.secret)
+            .start_import(&roms, false, "all", &identity.secret)
             .unwrap();
         for _ in 0..200 {
             let status = control.import_status();
@@ -43620,7 +44124,7 @@ mod tests {
         assert!(control.import_status()["finished"].as_bool().unwrap());
         // Reimportar: tudo duplicado, nada republica.
         control
-            .start_import(&roms, false, &identity.secret)
+            .start_import(&roms, false, "all", &identity.secret)
             .unwrap();
         for _ in 0..200 {
             let status = control.import_status();

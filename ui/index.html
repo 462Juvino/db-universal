@@ -666,6 +666,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0d1015;border:1px so
       <p class="meta" style="margin:0 0 10px">Tem uma coleção organizada (ex.: pastas de ROMs e pastas de fotos de capa)? Aponte a pasta principal: o DB varre tudo, casa cada capa de mesmo nome com o arquivo, cataloga pela pasta/extensão e mostra a prévia antes de publicar qualquer coisa. Atalhos não são seguidos.</p>
       <div style="display:flex;gap:8px;flex-wrap:wrap">
         <input id="importPath" type="text" placeholder="Ex.: D:\ROMs" style="flex:1;min-width:240px" aria-label="Pasta pra importar">
+        <select id="importKind" aria-label="Tipo de arquivo pra importar"><option value="all">Tudo</option><option value="game">Só jogos (ROMs/ISOs)</option><option value="video">Só filme/vídeo</option><option value="image">Só imagem</option><option value="music">Só música</option><option value="document">Só documento</option><option value="other">Só outro</option></select>
         <button id="importPick" type="button">Escolher pasta…</button>
         <button id="importPreviewBtn" type="button">Ver prévia</button>
       </div>
@@ -1165,7 +1166,12 @@ function bindActions(){
  });
  document.querySelectorAll("[data-open-row]").forEach(b=>b.onclick=()=>openRow(b.dataset.openRow));
  document.querySelectorAll("[data-open-collections]").forEach(b=>b.onclick=()=>showScreen("colecoes"));
- document.querySelectorAll("[data-lib-item]").forEach(b=>b.onclick=()=>{selectedLibrary=b.dataset.libItem;draw()});
+ document.querySelectorAll("[data-lib-item]").forEach((b,idx,all)=>b.onclick=e=>{
+  const hash=b.dataset.libItem;
+  if(e.shiftKey&&libAnchor!=null){const a=[...all].findIndex(x=>x.dataset.libItem===libAnchor);const [lo,hi]=a<idx?[a,idx]:[idx,a];if(!e.ctrlKey&&!e.metaKey)libSelected.clear();for(let i=lo;i<=hi;i++)libSelected.add(all[i].dataset.libItem)}
+  else if(e.ctrlKey||e.metaKey){libSelected.has(hash)?libSelected.delete(hash):libSelected.add(hash);libAnchor=hash}
+  else{libSelected.clear();libAnchor=hash}
+  selectedLibrary=hash;draw()});
  document.querySelectorAll("[data-original-repoint]").forEach(b=>b.onclick=async e=>{e.stopPropagation();
   const hash=b.dataset.originalRepoint;
   const send=async path=>{notice("Conferindo o arquivo/pasta escolhido… pasta grande pode demorar vários minutos nesta conferência. Não feche o programa.","");await localPost("/local/v1/original/repoint",path?{content_hash:hash,path}:{content_hash:hash});notice("","");toast("Apontado de novo ✓ item de volta no ar");refresh()};
@@ -1189,6 +1195,8 @@ function bindActions(){
  });
 }
 let selectedLibrary=null,detailHash=null;
+let libSelected=new Set(),libAnchor=null,libFilter={q:'',kind:''};
+function extKindOf(title){const e=(title||'').toLowerCase().split('.').pop();if(['mp4','mkv','avi','mov','wmv','webm','m4v','mpg','mpeg','ts','flv'].includes(e))return'video';if(['jpg','jpeg','png','webp','gif','bmp'].includes(e))return'image';if(['mp3','flac','ogg','wav','m4a','aac'].includes(e))return'music';if(['pdf','txt','md','doc','docx','epub'].includes(e))return'document';if(['sfc','smc','nes','gb','gbc','gba','n64','nds','3ds','gen','md','iso','bin','chd','wbfs','pkg','7z','zip','rar','exe'].includes(e))return'game';return'other'}
 function openDetail(hash){
  detailHash=hash;drawDetail();showScreen("detalhe");loadComments(hash);
 }
@@ -1319,14 +1327,22 @@ function drawDetail(){
  };
 }
 function drawLibrary(){
- const libItems=items.filter(x=>!x.remote||x.downloaded_here);
+ const allLib=items.filter(x=>!x.remote||x.downloaded_here);
+ const libItems=allLib.filter(x=>(!libFilter.kind||extKindOf(x.title)===libFilter.kind)&&(!libFilter.q||x.title.toLowerCase().includes(libFilter.q)));
  const box=$("#library");
- if(!libItems.length){box.innerHTML=`<div class="empty"><strong>Nada por aqui ainda</strong>Quando um arquivo estiver guardado neste PC, ele aparece aqui. Adicione um na área “Adicionar” ou baixe da Loja.</div>`;return}
+ const canBulk=allLib.some(x=>x.can_delete);
+ const toolbar=canBulk?`<div class="panel" style="margin-bottom:12px"><b>Excluir em massa (ADM)</b> <span class="meta">Clique segurando <b>Ctrl</b> pra selecionar um a um, <b>Shift</b> pra selecionar o intervalo. Ou filtre por tipo/busca e selecione todos os filtrados.</span>
+  <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px"><input id="libSearch" type="text" placeholder="Buscar na biblioteca…" value="${esc(libFilter.q)}" style="flex:1;min-width:180px">
+  <select id="libKind"><option value="">Todos os tipos</option><option value="game">Jogos</option><option value="video">Filme/vídeo</option><option value="image">Imagem</option><option value="music">Música</option><option value="document">Documento</option><option value="other">Outro</option></select>
+  <button type="button" id="libSelectFiltered">Selecionar filtrados (${libItems.length})</button>
+  <button type="button" id="libClearSel">Limpar seleção</button>
+  ${libSelected.size?`<button class="danger" type="button" id="libDeleteSel">Apagar selecionados (${libSelected.size})</button><button class="danger" type="button" id="libQuarantineSel">Quarentena selecionados (${libSelected.size})</button>`:""}</div></div>`:"";
+ if(!libItems.length){box.innerHTML=toolbar+`<div class="empty"><strong>Nada por aqui</strong>${allLib.length?"Nenhum item nesse filtro.":"Quando um arquivo estiver guardado neste PC, ele aparece aqui."}</div>`;bindLibToolbar(libItems);return}
  if(!libItems.some(x=>x.content_hash===selectedLibrary))selectedLibrary=libItems[0].content_hash;
  const item=libItems.find(x=>x.content_hash===selectedLibrary);
  const k=itemKind(item);
- box.innerHTML=`<div class="lib-layout">
-  <div class="lib-list">${libItems.slice(0,200).map(x=>`<button type="button" class="lib-item ${x.content_hash===selectedLibrary?"active":""}" data-lib-item="${x.content_hash}">
+ box.innerHTML=toolbar+`<div class="lib-layout">
+  <div class="lib-list">${libItems.slice(0,200).map(x=>`<button type="button" class="lib-item ${x.content_hash===selectedLibrary?"active":""} ${libSelected.has(x.content_hash)?"selected":""}" style="${libSelected.has(x.content_hash)?"outline:2px solid var(--accent,#2dd4bf);outline-offset:-2px":""}" data-lib-item="${x.content_hash}">
     <span class="lib-thumb">${x.cover_url?`<img src="${esc(endpoint+x.cover_url)}" alt="" loading="lazy" onerror="this.remove()">`:kindIcon(itemKind(x).icon,20)}</span>
     <span><span class="t">${esc(prettyName(x.title))}</span><br><span class="s">${bytes(x.size)} · ${itemKind(x).label}</span></span>
    </button>`).join("")}</div>
@@ -1342,6 +1358,26 @@ function drawLibrary(){
    ${progressHtml(item)}
    <div class="card-actions" style="max-width:420px">${downloadAction(item)}${item.can_edit_meta?`<button data-edit-meta="${item.content_hash}" type="button">Editar capa, descrição e categoria</button>`:""}${item.can_delete?`<button class="danger" data-delete-item="${item.content_hash}" type="button">Apagar da rede</button><button class="danger" data-quarantine-item="${item.content_hash}" type="button">Excluir e quarentena</button>`:`<button data-request-removal="${item.content_hash}" type="button">Pedir remoção</button>`}</div>
   </div></div>`;
+ bindLibToolbar(libItems);
+}
+function bindLibToolbar(libItems){
+ const q=$("#libSearch"),k=$("#libKind");
+ if(k)k.value=libFilter.kind;
+ if(q)q.oninput=()=>{libFilter.q=q.value.trim().toLowerCase();const pos=q.selectionStart;drawLibrary();bindActions();const nq=$("#libSearch");if(nq){nq.focus();nq.setSelectionRange(pos,pos)}};
+ if(k)k.onchange=()=>{libFilter.kind=k.value;drawLibrary();bindActions()};
+ const sf=$("#libSelectFiltered");if(sf)sf.onclick=()=>{libItems.forEach(x=>libSelected.add(x.content_hash));draw()};
+ const cs=$("#libClearSel");if(cs)cs.onclick=()=>{libSelected.clear();draw()};
+ const bulk=async quarantine=>{
+  const hashes=[...libSelected];if(!hashes.length)return;
+  const ok=await showConfirm(quarantine?"Quarentena em massa?":"Apagar selecionados da rede?",
+   hashes.length+" item(ns) "+(quarantine?"entram em quarentena: nunca mais sobem nem são servidos em nenhum PC.":"somem do catálogo pra todo mundo e as cópias param de ser servidas.")+" Os arquivos originais neste PC NÃO são apagados.",
+   quarantine?"Excluir e quarentena":"Apagar selecionados");
+  if(!ok)return;
+  try{const r=await localPost("/local/v1/item/delete-bulk",{hashes,quarantine});
+   libSelected.clear();toast(r.deleted_count+" item(ns) apagado(s) da rede ✓ Originais intactos neste PC.");refresh()}
+  catch(err){toast("Não consegui apagar: "+err.message)}};
+ const del=$("#libDeleteSel");if(del)del.onclick=()=>bulk(false);
+ const quar=$("#libQuarantineSel");if(quar)quar.onclick=()=>bulk(true);
 }
 // Atualização automática (a cada 4s) NUNCA pode jogar a pessoa de
 // volta pro início: guarda a rolagem da tela e de cada fileira antes
@@ -2072,7 +2108,7 @@ function drawImport(){
   const r=st.data;
   const sample=r.sample.slice(0,12).map(i=>`<li>${esc(i.relative)} · ${bytes(i.size)}${i.category?" · "+esc(categoryLabel(i.category)||i.category):""}${i.has_cover?" · 🖼 capa":""}</li>`).join("");
   box.innerHTML=`<div class="panel" style="margin:0"><b>${r.items} item(ns)</b> · ${bytes(r.total_bytes)} no total<br>
-   <span class="meta">🖼 ${r.covers_matched} com capa casada (de ${r.covers_found} capas achadas${r.covers_invalid?", "+r.covers_invalid+" imagem(ns) recusada(s) por não ser imagem de verdade":""}) · ${r.categorized} catalogado(s) pela pasta/extensão${r.possible_duplicates?" · "+r.possible_duplicates+" possível(is) duplicado(s)":""}${r.skipped_symlinks?" · "+r.skipped_symlinks+" atalho(s) ignorado(s)":""}${r.skipped_empty?" · "+r.skipped_empty+" vazio(s)":""}${r.skipped_names?" · "+r.skipped_names+" nome(s) recusado(s)":""}</span>
+   <span class="meta">🖼 ${r.covers_matched} com capa casada (de ${r.covers_found} capas achadas${r.covers_invalid?", "+r.covers_invalid+" imagem(ns) recusada(s) por não ser imagem de verdade":""}) · ${r.categorized} catalogado(s) pela pasta/extensão${r.possible_duplicates?" · "+r.possible_duplicates+" possível(is) duplicado(s)":""}${r.skipped_symlinks?" · "+r.skipped_symlinks+" atalho(s) ignorado(s)":""}${r.skipped_empty?" · "+r.skipped_empty+" vazio(s)":""}${r.skipped_names?" · "+r.skipped_names+" nome(s) recusado(s)":""}${r.skipped_kind?", "+r.skipped_kind+" ignorado(s) pelo filtro de tipo":""}</span>
    <ul class="meta" style="margin:10px 0 0;padding-left:18px">${sample}${r.items>12?"<li>… e mais "+(r.items-12)+"</li>":""}</ul></div>`;
  }else{
   box.innerHTML="";
@@ -2107,7 +2143,7 @@ async function importPreview(path){
  importState={phase:"scanning",data:null,error:"",startedAt:Date.now(),report:"",runError:""};
  drawImport();
  try{
-  await localPost("/local/v1/import/preview",{path:path||""});
+  await localPost("/local/v1/import/preview",{path:path||"",kind:($("#importKind")||{}).value||"all"});
   importPreviewPoll();
  }catch(e){
   importState.phase="error";importState.error=e.message;drawImport();
@@ -2118,9 +2154,11 @@ async function importPoll(){
  try{
   while(true){
    const s=await getJson("/local/v1/import/status");
-   const pct=s.total?Math.round(s.done*100/s.total):0;
+   const pct=s.total_bytes?Math.min(100,Math.round(((s.bytes_done||0)+(s.current_bytes||0))*100/s.total_bytes)):(s.total?Math.round(s.done*100/s.total):0);
    $("#importProgress").hidden=false;$("#importFill").style.width=pct+"%";
-   $("#importProgressLabel").textContent=!s.running?"Importação terminada":s.phase==="scanning"?`Varrendo a pasta… ${s.scanned||0} arquivo(s) vistos`:`Importando ${s.done} de ${s.total} — ${s.current||""}`;
+   const elapsed=s.started_at?Math.max(0,Math.round(Date.now()/1000-s.started_at)):0;
+   const gb=n=>(n/1073741824).toFixed(1).replace(".",",")+" GB";
+   $("#importProgressLabel").textContent=!s.running?"Importação terminada":s.phase==="scanning"?`Varrendo a pasta de novo pra importar… ${s.scanned||0} arquivo(s) vistos · ${elapsed}s — pode mudar de aba, só não feche o programa`:`Importando ${s.done} de ${s.total} (${pct}%) · ${gb((s.bytes_done||0)+(s.current_bytes||0))} de ${gb(s.total_bytes||0)} lidos · ${elapsed}s${s.current?` · agora: ${s.current}${s.current_size?" ("+gb(s.current_bytes||0)+" de "+gb(s.current_size)+")":""}`:""} — pode mudar de aba, só não feche o programa`;
    $("#importStatus").textContent=`${s.published} publicado(s) · ${s.duplicates} já existia(m) · ${s.covers_applied} capa(s) aplicada(s)`;
    if(!s.running){
     importState.report=`<div class="panel" style="margin:0"><b>Pronto ✓</b> ${s.published} item(ns) novo(s) na rede, ${s.duplicates} já existia(m), ${s.covers_applied} capa(s) aplicada(s).${s.errors&&s.errors.length?`<br><span class="meta">Não entraram (${s.errors.length}):<br>${s.errors.slice(0,20).map(esc).join("<br>")}</span>`:""}</div>`;
@@ -2140,7 +2178,8 @@ function bindImport(){
   if(importState.phase!=="preview"||!importState.data){toast("Veja a prévia primeiro.");return}
   const mode=document.querySelector('input[name="importMode"]:checked')?.value||"original";
   $("#importRunBtn").disabled=true;importState.report="";importState.runError="";drawImport();
-  try{await localPost("/local/v1/import/run",{path:importState.data.path,mode});importPoll()}
+  $("#importProgress").hidden=false;$("#importFill").style.width="0%";$("#importProgressLabel").textContent="Começando a importação… varrendo a pasta de novo, já mostro o andamento aqui.";$("#importStatus").textContent="";
+  try{await localPost("/local/v1/import/run",{path:importState.data.path,mode,kind:importState.data.kind_filter||($("#importKind")||{}).value||"all"});importPoll()}
   catch(e){importState.runError=e.message;$("#importRunBtn").disabled=false;drawImport()}
  };
  // Voltou pra tela com varredura/prévia/erro de antes: mostra de novo
@@ -2151,6 +2190,7 @@ function bindImport(){
   else if(s.finished&&s.error){importState.phase="error";importState.error=s.error;drawImport()}
   else if(s.finished&&s.result){importState.phase="preview";importState.data=s.result;const inp=$("#importPath");if(inp&&s.result.path)inp.value=s.result.path;drawImport()}
  }).catch(()=>{});
+ getJson("/local/v1/import/status").then(s=>{if(s.running){$("#importRunBtn").disabled=true;importPoll()}}).catch(()=>{});
  drawImport();
 }
 // Ver dentro da pasta e baixar só parte (igual torrent). O estado mora

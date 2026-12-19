@@ -152,7 +152,7 @@ function validItem(raw) {
   }
   let cover = null;
   if (raw.cover !== undefined && raw.cover !== null) {
-    if (typeof raw.cover !== "string" || raw.cover.length > 70000 || !COVER_OK.test(raw.cover)) return null;
+    if (typeof raw.cover !== "string" || raw.cover.length > 720000 || !COVER_OK.test(raw.cover)) return null;
     cover = raw.cover;
   }
   return {

@@ -95,13 +95,27 @@ assert not any("Ninjas" in t for t in titles), titles
 
 code, started = call("POST", "/local/v1/import/run",
                      json.dumps({"path": roms, "mode": "original"}).encode())
-assert code == 200 and started["total"] == 2, started
+assert code == 200 and started["running"], started
 for _ in range(200):
     code, status = call("GET", "/local/v1/import/status")
     if status["finished"]:
         break
     time.sleep(0.05)
 assert status["published"] == 2 and status["covers_applied"] == 1, status
+assert status["total"] == 2 and status["done"] == 2 and status["total_bytes"] > 0 and status["bytes_done"] == status["total_bytes"], status
+# Muitos arquivos: importa de verdade em segundo plano, progresso vivo
+many = os.path.join(tmp, "Many"); os.makedirs(many)
+for i in range(600):
+    open(os.path.join(many, f"jogo{i:04d}.sfc"), "wb").write(b"rom" + str(i).encode() * 50)
+code, started = call("POST", "/local/v1/import/run", json.dumps({"path": many, "mode": "original"}).encode())
+assert code == 200 and started["running"], started
+for _ in range(3000):
+    code, status = call("GET", "/local/v1/import/status")
+    if status["finished"]:
+        break
+    time.sleep(0.05)
+assert status["total"] == 600 and status["done"] == 600 and status["published"] == 600, status
+assert status["bytes_done"] == status["total_bytes"] and status["started_at"] > 0, status
 code, catalog = call("GET", "/local/v1/catalog")
 ninjas = [i for i in catalog["items"] if "Ninjas" in i["title"]]
 assert ninjas and ninjas[0]["cover_url"], catalog
@@ -125,5 +139,38 @@ from_ = start - index * view["chunk_size"]
 piece = chunk[from_:from_ + entry["size"]]
 assert piece == bytes([7]) * 3000
 assert hashlib.sha256(piece).hexdigest() == entry["sha256"]
+# Filtro por tipo: pasta mista, só jogos entram; vídeo ignorado contado
+mixed = os.path.join(tmp, "Mixed"); os.makedirs(os.path.join(mixed, "capas"))
+open(os.path.join(mixed, "Jogo.sfc"), "wb").write(b"romjogo")
+open(os.path.join(mixed, "Jogo-video.mp4"), "wb").write(b"video")
+open(os.path.join(mixed, "musica.mp3"), "wb").write(b"som")
+png = b"\x89PNG\r\n\x1a\n" + (13).to_bytes(4, "big") + b"IHDR" + (1).to_bytes(4, "big") * 2 + bytes([8,2,0,0,0,0,0,0,0]) + b"IEND\xaeB`\x82"
+open(os.path.join(mixed, "capas", "Jogo.png"), "wb").write(png)
+code, started = call("POST", "/local/v1/import/preview", json.dumps({"path": mixed, "kind": "game"}).encode())
+assert code == 200, started
+for _ in range(200):
+    code, status = call("GET", "/local/v1/import/preview/status")
+    if status["finished"]: break
+    time.sleep(0.05)
+prev = status["result"]
+assert prev["items"] == 1 and prev["skipped_kind"] == 2 and prev["covers_matched"] == 1, prev
+code, started = call("POST", "/local/v1/import/run", json.dumps({"path": mixed, "mode": "original", "kind": "game"}).encode())
+assert code == 200, started
+for _ in range(400):
+    code, status = call("GET", "/local/v1/import/status")
+    if status["finished"]: break
+    time.sleep(0.05)
+assert status["published"] == 1, status
+code, catalog = call("GET", "/local/v1/catalog")
+titles = [i["title"] for i in catalog["items"]]
+assert any("Jogo.sfc" in t for t in titles) and not any("video" in t or "musica" in t for t in titles), titles
+# Exclusão em massa do ADM: some da loja, original intacto
+hashes = [i["content_hash"] for i in catalog["items"] if "Jogo.sfc" in i["title"] or "Ninjas" in i["title"]]
+# Este nó de teste não é o fundador oficial: exclusão em massa é
+# recusada (só ADM). O caminho do ADM é provado no teste Rust de
+# convergência (delete_items_bulk + boletim).
+code, res = call("POST", "/local/v1/item/delete-bulk", json.dumps({"hashes": hashes}).encode())
+assert code == 400 and "só ADM" in res["error"], res
+assert os.path.exists(os.path.join(mixed, "Jogo.sfc"))
 print("IMPORT_PARTIAL_OK")
 PY
