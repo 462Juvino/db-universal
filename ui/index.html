@@ -604,7 +604,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0d1015;border:1px so
         <div style="display:flex;gap:8px"><input id="originalManualPath" type="text" placeholder="Ex.: D:\Jogos\3 Ninjas Kick Back.zip" style="flex:1" aria-label="Caminho do arquivo ou pasta"><button id="originalManualUse" type="button">Usar este caminho</button></div>
       </div>
       <div class="staged" id="stagedBox" hidden>
-        <div style="flex:1;min-width:220px"><b id="stagedName"></b><span class="meta" id="stagedMeta"></span></div>
+        <div style="flex:1;min-width:220px"><b id="stagedName"></b><span class="meta" id="stagedMeta"></span><p class="meta" id="stagedCredits" style="margin:6px 0 0"></p></div>
         <button id="stagedSwap" type="button">Trocar</button>
         <button id="stagedRemove" class="ghost" type="button">Remover</button>
       </div>
@@ -986,7 +986,7 @@ const defaultEndpoint=(location.protocol.startsWith("http")&&(location.hostname=
 let endpoint=(savedEndpoint||defaultEndpoint).replace(/\/$/,"");
 const DB_LOCAL_TOKEN="__DB_LOCAL_TOKEN__";
 $("#endpoint").value=endpoint;
-let items=[],localStatus=null,lastUpload={bytes:0,at:Date.now()},downloadRate=0;
+let items=[],localStatus=null,creditInfo=null,lastUpload={bytes:0,at:Date.now()},downloadRate=0;
 const downloads=new Map(); // hash -> {parts,next,total,paused,done,name,size,startedAt,bytes}
 const esc=v=>String(v??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 function bytes(n){if(n==null||!Number.isFinite(Number(n)))return"—";let v=Number(n),i=0;const u=["B","KB","MB","GB","TB"];while(v>=1024&&i<u.length-1){v/=1024;i++}return v.toFixed(v>=100||i===0?0:1).replace(".",",")+" "+u[i]}
@@ -1048,6 +1048,49 @@ function suggestCategoryFor(name){
  else if(hint)hint.textContent="";
 }
 
+
+// CREDIT-UI-BEGIN
+// Regra real de créditos (espelho do programa): baixar custa
+// 1 crédito por pedaço de 1 MiB; entregar pedaços rende 1 crédito
+// por pedaço entregue (Pro ativo: em dobro). Subir um arquivo não
+// paga na hora — o ganho vem quando outra pessoa baixa de você.
+// Sem saldo o download vai pela fila lenta, nunca é bloqueado, e
+// só gasta o saldo que houver (até o custo).
+const CREDIT_CHUNK_BYTES=1024*1024;
+function creditChunksForSize(size){const n=Number(size);if(!Number.isFinite(n)||n<=0)return 0;return Math.ceil(n/CREDIT_CHUNK_BYTES)}
+function creditFmt(n){return Number(n||0).toLocaleString("pt-BR")}
+function creditMultiplier(info){const m=info&&info.pro?Number(info.pro.credit_multiplier):1;return Number.isFinite(m)&&m>1?m:1}
+function creditMath(chunks,info){
+ const cost=Math.max(0,Math.floor(Number(chunks)||0));
+ const balance=info&&Number.isFinite(Number(info.balance))?Math.max(0,Math.floor(Number(info.balance))):null;
+ const multiplier=creditMultiplier(info);
+ const proActive=!!(info&&info.pro&&info.pro.active);
+ return {cost,balance,multiplier,proActive,
+  earnPerFullDownload:cost*multiplier,
+  missing:balance==null?null:Math.max(0,cost-balance),
+  spendsNow:balance==null?null:Math.min(cost,balance)};
+}
+function creditPanelHtml(item,info){
+ const m=creditMath(item&&item.chunks,info);
+ const saldo=m.balance==null?"—":creditFmt(m.balance);
+ let falta="";
+ if(m.proActive)falta=`<p class="meta">⭐ Você é Pro: baixa na frente da fila mesmo sem saldo, e ganha em dobro ajudando.</p>`;
+ else if(m.missing==null)falta=`<p class="meta">Seu saldo aparece aqui quando o programa responder.</p>`;
+ else if(m.missing>0)falta=`<p class="meta"><b>Faltam ${creditFmt(m.missing)} crédito(s)</b> pra baixar na fila normal — sem eles o download vai pela <b>fila lenta</b>, mas baixa do mesmo jeito, nunca é bloqueado. Pra ganhar: deixe o programa aberto compartilhando, suba arquivos que outras pessoas baixem de você, aceite guardar cópias em “Cópias na rede” ou atenda um pedido (+10 créditos).</p>`;
+ else falta=`<p class="meta">✅ Seu saldo cobre este download: vai pela fila normal e gasta ${creditFmt(m.spendsNow)} crédito(s) no fim.</p>`;
+ return `<div class="panel" style="margin-top:14px"><h3>Créditos deste arquivo</h3><dl class="kv">
+  <dt>Pra baixar</dt><dd><b>${creditFmt(m.cost)} crédito(s)</b> <span class="meta">(1 por pedaço de 1 MiB · gasta só o saldo que você tiver)</span></dd>
+  <dt>Seu saldo</dt><dd><b>${saldo} crédito(s)</b></dd>
+  <dt>Ajudando a servir</dt><dd>ganha <b>${creditFmt(m.earnPerFullDownload)} crédito(s)</b> cada vez que uma pessoa baixar este arquivo inteiro do seu computador${m.multiplier>1?" <span class=\"meta\">(Pro: em dobro)</span>":""} <span class=\"meta\">— 1 por pedaço entregue</span></dd>
+ </dl>${falta}</div>`;
+}
+function stagedCreditText(totalBytes,fileCount,info,approx){
+ const chunks=fileCount>1?null:creditChunksForSize(totalBytes);
+ const m=creditMath(chunks==null?creditChunksForSize(totalBytes):chunks,info);
+ const prefix=approx?"mais ou menos ":"";
+ return `💰 Créditos: subir não paga na hora. Cada pessoa que baixar ${fileCount>1?"estes arquivos":"este arquivo"} inteiro de você rende ${prefix}<b>${creditFmt(m.earnPerFullDownload)} crédito(s)</b> (1 por pedaço de 1 MiB entregue${m.multiplier>1?", Pro em dobro":""}). Pra baixar um arquivo desse tamanho, outra pessoa gasta ${prefix}${creditFmt(m.cost)} crédito(s). Seu saldo agora: <b>${m.balance==null?"—":creditFmt(m.balance)} crédito(s)</b>.`;
+}
+// CREDIT-UI-END
 function starsHtml(item){
  if(!item.rating_count)return `<span class="stars"><span class="off">☆☆☆☆☆</span></span>`;
  const full=Math.round(item.rating_average);
@@ -1157,6 +1200,7 @@ function drawDetail(){
      <dt>Quem publicou</dt><dd>${item.publisher_public_key?`<button type="button" class="nick-link" data-open-profile="${esc(item.publisher_public_key)}">${esc(item.publisher_nick||"ver perfil")}</button>${nickCodeHtml(item.publisher_code)} <span class="level-badge">Nv ${item.publisher_level||1}</span>${item.publisher_pro_level?` <span class="pro-badge">⭐ ${esc(item.publisher_pro_label)}</span>`:""}`:"—"}</dd>
      <dt>Disponibilidade</dt><dd>${Math.round(item.availability_percent)}%</dd>
     </dl></div>
+    ${creditPanelHtml(item,creditInfo)}
    </div>
   </div>
   ${folderPanelHtml(item)}
@@ -1555,16 +1599,14 @@ function drawAdmin(){
    <button class="primary" type="submit">Enviar proposta para votação</button>
    <p>Seu voto a favor já entra junto. A proposta só é aplicada se atingir o quórum.</p>
   </form></div>`:`<div class="admin-box"><h3>Você pode acompanhar tudo</h3><p>Só ADM cria proposta e vota. Isso evita que qualquer pessoa derrube um ADM ou tire um item da loja sozinha — mas nada é escondido: propostas, placar e histórico ficam visíveis aqui.</p></div>`;
- const pending=a.pending_founder?`<div class="admin-box"><h3>Esta rede tem um ADM fundador 👑</h3><p>O computador de <b>${esc(a.pending_founder.nick||"outra pessoa")}</b>${nickCodeHtml(a.pending_founder.code)} é o fundador desta rede. Este PC nasceu como fundador dele mesmo, então as decisões do ADM da rede (como tirar item da loja) ainda não valem aqui — por isso a loja pode mostrar itens diferentes dos outros PCs.</p><p>Aceitar não apaga seus arquivos nem sua conta: só passa a valer a administração da rede neste PC.</p><button class="primary" id="adminAdoptFounder" type="button">Aceitar o ADM fundador da rede</button></div>`:"";
  const activate=a.mode==="founder"&&a.master_is_me?`<div class="admin-box"><h3>Ativar o conselho</h3><p>Hoje você decide como fundador. Quando tiver pelo menos 2 ADMs além de você, ative o conselho: a partir daí, decisão importante só vale com votação atingindo o quórum.</p><button class="primary" id="adminActivate" type="button">Ativar conselho de ADMs</button></div>`:"";
  area.innerHTML=`
   <div class="admin-box"><h3>${a.mode==="council"?"Conselho de ADMs ativo 🗳️":"Modo fundador 👑"}</h3>
    <p>${esc(a.how)}</p><p><b>${esc(roleText)}</b></p>
-   <p>ADM master (fundador): <b>${esc(a.master_nick||a.master_short+"…")}</b>${nickCodeHtml(a.master_code)}${a.master_pro_level?` <span class="pro-badge">⭐ ${esc(a.master_pro_label)}</span>`:""}${a.master_is_me?" (você)":""} · Quórum atual: <b>${a.threshold} voto(s) a favor</b> de ${a.voter_total} votante(s).</p>
+   <p>ADM master (fundador${a.master_is_official?" oficial da rede 👑":""}): <b>${esc(a.master_nick||a.master_short+"…")}</b>${nickCodeHtml(a.master_code)}${a.master_pro_level?` <span class="pro-badge">⭐ ${esc(a.master_pro_label)}</span>`:""}${a.master_is_me?" (você)":""} · Quórum atual: <b>${a.threshold} voto(s) a favor</b> de ${a.voter_total} votante(s).</p>${a.master_is_official?"":'<p class="meta">Este PC ainda não sincronizou com a rede: quando sincronizar, ele passa a seguir o fundador oficial automaticamente e a loja fica igual em todos os PCs. Não precisa aceitar nada.</p>'}
    <p>Regra atual: ${esc(a.rules)}</p>
    <h3 style="margin-top:16px">ADMs do conselho</h3><div class="adm-list">${council}</div>
    <p>${esc(a.scope_note)}</p></div>
-  ${pending}
   ${activate}
   <div class="admin-box"><h3>Propostas e votações</h3>${proposals}</div>
   ${form}
@@ -1575,11 +1617,6 @@ function drawAdmin(){
    refresh(true);
   }catch(e){notice("Não consegui registrar o voto: "+e.message,"bad")}
  });
- const adoptButton=$("#adminAdoptFounder");
- if(adoptButton)adoptButton.onclick=async()=>{
-  try{await localPost("/local/v1/sync",{confirm_founder_adoption:a.pending_founder.public_key});toast("ADM fundador aceito ✓ A loja vai igualar com os outros PCs.");refresh(true)}
-  catch(e){notice("Não consegui aceitar agora: "+e.message,"bad")}
- };
  const activateButton=$("#adminActivate");
  if(activateButton)activateButton.onclick=async()=>{
   try{adminData=await localPost("/local/v1/admin/activate",{});drawAdmin();toast("Conselho ativado 🗳️ Agora decisão importante é por votação.")}
@@ -1755,11 +1792,12 @@ async function refresh(showError=false){
   if(chat){chatData=chat;drawChat()}
   adminData=admin;drawAdmin();loadReplication();loadPro();
   const rb=$("#roleBadge");if(rb)rb.textContent=admin?(admin.my_role==="master"?"👑 Você é o ADM fundador":admin.my_role==="adm"?"🗳️ Você é ADM do conselho":"Usuário comum"):"";
-  items=Array.isArray(catalog.items)?catalog.items:[];localStatus=status;
+  items=Array.isArray(catalog.items)?catalog.items:[];localStatus=status;if(credits)creditInfo=credits;
   if(community)communityData=community;
   draw();drawStatus();drawCommunity();drawBackupBanner();hideNotice();
   if(credits){
    $("#creditBalance").textContent=credits.balance;
+   drawAddState();
    if(credits.pro){proData=credits.pro;drawPro()}
    if(credits.how)$("#creditHow").textContent=credits.how;
    $("#creditEntries").innerHTML=credits.entries.length?credits.entries.map(e=>`<p style="margin:6px 0">${e.kind==="earn"?"＋":"−"} ${e.amount} crédito(s) — ${esc(e.reason)}${e.origin?" · recibo de "+esc(e.origin)+"…":""} <span class="meta">${new Date(e.created_at*1000).toLocaleString("pt-BR")}</span></p>`).join(""):"<p>Nenhum movimento ainda. Deixe o programa aberto compartilhando para começar a ganhar.</p>";
@@ -1942,7 +1980,7 @@ function drawImport(){
  if(btn){btn.disabled=scanning;btn.textContent=scanning?"Varrendo…":"Ver prévia"}
  if(scanning){
   const secs=Math.max(0,Math.round((Date.now()-st.startedAt)/1000));
-  box.innerHTML=`<p class="meta">Varrendo a pasta… <span id="importScanSecs">${secs}s</span> — pasta grande demora um pouco. Pode mudar de aba, a varredura continua no programa e o resultado aparece aqui.</p>`;
+  box.innerHTML=`<p class="meta">Varrendo a pasta… <span id="importScanSecs">${secs}s</span>${st.scanned?` — ${st.scanned} arquivo(s) vistos, ${st.found||0} item(ns) achado(s)`:""} — coleção grande demora um pouco. Pode mudar de aba, a varredura continua no programa e o resultado aparece aqui.</p>`;
  }else if(st.phase==="error"){
   box.innerHTML=`<div class="panel" style="margin:0;border-color:var(--bad,#e66)"><b>Não consegui varrer essa pasta.</b><br><span class="meta">${esc(st.error)}</span><br><span class="meta">Confere se o caminho está certo e clica em “Ver prévia” de novo.</span></div>`;
  }else if(st.phase==="preview"&&st.data){
@@ -1964,6 +2002,7 @@ async function importPreviewPoll(){
  try{
   while(importState.phase==="scanning"){
    const s=await getJson("/local/v1/import/preview/status");
+   if(s.running&&(s.scanned!==importState.scanned)){importState.scanned=s.scanned;importState.found=s.found;drawImport()}
    if(s.finished){
     if(s.error){importState.phase="error";importState.error=s.error;importState.data=null}
     else if(s.result){importState.phase="preview";importState.data=s.result;importState.error="";const inp=$("#importPath");if(inp&&s.result.path)inp.value=s.result.path}
@@ -1996,7 +2035,7 @@ async function importPoll(){
    const s=await getJson("/local/v1/import/status");
    const pct=s.total?Math.round(s.done*100/s.total):0;
    $("#importProgress").hidden=false;$("#importFill").style.width=pct+"%";
-   $("#importProgressLabel").textContent=s.running?`Importando ${s.done} de ${s.total} — ${s.current||""}`:"Importação terminada";
+   $("#importProgressLabel").textContent=!s.running?"Importação terminada":s.phase==="scanning"?`Varrendo a pasta… ${s.scanned||0} arquivo(s) vistos`:`Importando ${s.done} de ${s.total} — ${s.current||""}`;
    $("#importStatus").textContent=`${s.published} publicado(s) · ${s.duplicates} já existia(m) · ${s.covers_applied} capa(s) aplicada(s)`;
    if(!s.running){
     importState.report=`<div class="panel" style="margin:0"><b>Pronto ✓</b> ${s.published} item(ns) novo(s) na rede, ${s.duplicates} já existia(m), ${s.covers_applied} capa(s) aplicada(s).${s.errors&&s.errors.length?`<br><span class="meta">Não entraram (${s.errors.length}):<br>${s.errors.slice(0,20).map(esc).join("<br>")}</span>`:""}</div>`;
@@ -2144,18 +2183,18 @@ function stagedSummary(){
  if(staged.type==="files"){
   const total=staged.files.reduce((sum,f)=>sum+f.size,0);
   const name=staged.files.length===1?staged.files[0].name:staged.files.length+" arquivos";
-  return {name,meta:bytes(total)+" · "+modeLabel+" · ainda não subiu"};
+  return {name,meta:bytes(total)+" · "+modeLabel+" · ainda não subiu",totalBytes:staged.files.reduce((sum,f)=>sum+creditChunksForSize(f.size)*CREDIT_CHUNK_BYTES,0),fileCount:staged.files.length,approx:false};
  }
  if(staged.type==="folder"){
   const total=staged.entries.reduce((sum,e)=>sum+(e.file?e.file.size:0),0);
-  return {name:staged.name,meta:"pasta · "+bytes(total)+" · "+modeLabel+" · ainda não subiu"};
+  return {name:staged.name,meta:"pasta · "+bytes(total)+" · "+modeLabel+" · ainda não subiu",totalBytes:total,fileCount:1,approx:true};
  }
- return {name:staged.name,meta:(staged.kind==="folder"?"pasta · ":"")+bytes(staged.size)+(staged.files?" · "+staged.files+" arquivo(s) em "+(staged.dirs||0)+" pasta(s)":"")+" · "+modeLabel+" · ainda não subiu"};
+ return {name:staged.name,meta:(staged.kind==="folder"?"pasta · ":"")+bytes(staged.size)+(staged.files?" · "+staged.files+" arquivo(s) em "+(staged.dirs||0)+" pasta(s)":"")+" · "+modeLabel+" · ainda não subiu",totalBytes:staged.size,fileCount:1,approx:staged.kind==="folder"};
 }
 function drawAddState(){
  const box=$("#stagedBox"),summary=stagedSummary();
  box.hidden=!summary;
- if(summary){$("#stagedName").textContent=summary.name;$("#stagedMeta").textContent=summary.meta}
+ if(summary){$("#stagedName").textContent=summary.name;$("#stagedMeta").textContent=summary.meta;$("#stagedCredits").innerHTML=stagedCreditText(summary.totalBytes,summary.fileCount,creditInfo,summary.approx)}
  const btn=$("#submitAdd"),why=$("#submitWhy");
  btn.disabled=!staged||submitting;
  btn.textContent=submitting?"Subindo…":"Subir pra rede";

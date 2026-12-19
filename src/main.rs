@@ -110,6 +110,14 @@ impl Drop for ConnectionSlot {
     }
 }
 const PROTOCOL_VERSION: &str = "db-fase0/1";
+/// Fundador oficial da rede (Rafael, 2026-12-19: "todas as lojas
+/// devem ser iguais, quem manda é o fundador"): a chave pública do
+/// PC principal ADM FUNDADOR #bc24d4 vem embutida no programa e a
+/// governança dele é adotada automaticamente, sem botão de aceitar.
+/// Outro PC se declarando fundador de si mesmo nunca vira candidato.
+/// DB_MASTER_PUBLIC_KEY no ambiente troca o oficial (rede própria).
+const OFFICIAL_FOUNDER_PUBLIC_KEY: &str =
+    "2333605c11908a344ba1edbb25cb3881ace7a1238c9548605778bf591237b4b8";
 const MAX_CHUNK_RETRIES: usize = 3;
 const PEER_CATALOG: &str = "peers.json";
 const PEER_QUARANTINE: &str = "peer-quarantine.json";
@@ -3514,9 +3522,12 @@ fn normalize_manual_path(raw: &str) -> PathBuf {
 // cada arquivo continua dentro da pasta apontada e capa só entra se
 // for imagem de verdade (magic bytes), igual à capa manual.
 
-const IMPORT_MAX_ITEMS: usize = 20_000;
-const IMPORT_MAX_DEPTH: usize = 12;
-const IMPORT_MAX_SCANNED: usize = 200_000;
+// Importação em lote é pra coleção massiva (Rafael, 2026-12-19):
+// sem teto de itens. O único limite é uma trava de sanidade contra
+// varredura infinita (pasta do sistema inteiro apontada por engano),
+// alta o bastante pra centenas de milhares de ROMs com capas.
+const IMPORT_MAX_DEPTH: usize = 24;
+const IMPORT_MAX_SCANNED: usize = 2_000_000;
 
 #[derive(Debug, Clone)]
 struct ImportCandidate {
@@ -3588,6 +3599,16 @@ fn import_match_keys(name: &str) -> Vec<String> {
 }
 
 fn scan_import_folder(root: &Path) -> Result<ImportScan> {
+    scan_import_folder_progress(root, &mut |_, _| {})
+}
+
+/// Varredura com progresso (arquivos vistos, itens achados): pasta
+/// com centenas de milhares de arquivos demora, e a tela precisa
+/// mostrar que está andando, não travado.
+fn scan_import_folder_progress(
+    root: &Path,
+    progress: &mut dyn FnMut(usize, usize),
+) -> Result<ImportScan> {
     let absolute = if root.is_absolute() {
         root.to_path_buf()
     } else {
@@ -3607,7 +3628,10 @@ fn scan_import_folder(root: &Path) -> Result<ImportScan> {
     // Capas candidatas: chave -> (prioridade, caminho). Prioridade
     // menor vence: mesma pasta do item é resolvida depois; aqui pasta
     // de capas conhecida ganha de pasta qualquer.
-    let mut covers: std::collections::HashMap<String, Vec<(u8, PathBuf)>> =
+    // Capas guardadas uma vez só; o mapa aponta por índice (clonar o
+    // caminho pra cada chave de casamento pesava em coleção grande).
+    let mut cover_paths: Vec<PathBuf> = Vec::new();
+    let mut covers: std::collections::HashMap<String, Vec<(u8, u32)>> =
         std::collections::HashMap::new();
     let mut raw_items: Vec<(PathBuf, String, String, u64)> = Vec::new();
     let mut stack: Vec<(PathBuf, usize)> = vec![(absolute.clone(), 0)];
@@ -3620,8 +3644,11 @@ fn scan_import_folder(root: &Path) -> Result<ImportScan> {
         children.sort();
         for child in children {
             scanned += 1;
+            if scanned % 4096 == 0 {
+                progress(scanned, raw_items.len());
+            }
             if scanned > IMPORT_MAX_SCANNED {
-                bail!("pasta grande demais pra importar de uma vez (mais de {IMPORT_MAX_SCANNED} arquivos); importe por partes");
+                bail!("pasta grande demais pra importar de uma vez (mais de {IMPORT_MAX_SCANNED} arquivos); confira se apontou a pasta certa");
             }
             let Ok(metadata) = fs::symlink_metadata(&child) else {
                 continue;
@@ -3683,11 +3710,10 @@ fn scan_import_folder(root: &Path) -> Result<ImportScan> {
                     .map(is_cover_dir_name)
                     .unwrap_or(false);
                 let priority = if parent_is_cover_dir { 1 } else { 2 };
+                let cover_index = cover_paths.len() as u32;
+                cover_paths.push(child.clone());
                 for key in import_match_keys(&name) {
-                    covers
-                        .entry(key)
-                        .or_default()
-                        .push((priority, child.clone()));
+                    covers.entry(key).or_default().push((priority, cover_index));
                 }
                 continue;
             }
@@ -3703,9 +3729,6 @@ fn scan_import_folder(root: &Path) -> Result<ImportScan> {
                 continue;
             }
             raw_items.push((child, relative, name, metadata.len()));
-            if raw_items.len() > IMPORT_MAX_ITEMS {
-                bail!("itens demais pra importar de uma vez (mais de {IMPORT_MAX_ITEMS}); importe por partes");
-            }
         }
     }
     raw_items.sort_by(|a, b| a.1.cmp(&b.1));
@@ -3725,10 +3748,11 @@ fn scan_import_folder(root: &Path) -> Result<ImportScan> {
         // Capa: mesmo nome; prefere capa na mesma pasta do item, depois
         // pasta de capas, depois qualquer lugar da árvore.
         let item_dir = path.parent().map(Path::to_path_buf);
-        let mut best: Option<(u8, PathBuf)> = None;
+        let mut best: Option<(u8, u32)> = None;
         for key in import_match_keys(&name) {
             if let Some(candidates) = covers.get(&key) {
-                for (priority, cover) in candidates {
+                for (priority, cover_index) in candidates {
+                    let cover = &cover_paths[*cover_index as usize];
                     let effective = if cover.parent() == item_dir.as_deref() {
                         0
                     } else {
@@ -3739,12 +3763,12 @@ fn scan_import_folder(root: &Path) -> Result<ImportScan> {
                         .map(|(current, _)| effective < *current)
                         .unwrap_or(true);
                     if better {
-                        best = Some((effective, cover.clone()));
+                        best = Some((effective, *cover_index));
                     }
                 }
             }
         }
-        let cover_path = best.map(|(_, cover)| cover);
+        let cover_path = best.map(|(_, index)| cover_paths[index as usize].clone());
         if cover_path.is_some() {
             scan.covers_matched += 1;
         }
@@ -3799,6 +3823,8 @@ fn import_preview_json(scan: &ImportScan) -> serde_json::Value {
 struct ImportJobState {
     running: bool,
     finished: bool,
+    phase: String,
+    scanned: usize,
     total: usize,
     done: usize,
     published: usize,
@@ -3816,6 +3842,8 @@ struct ImportJobState {
 struct ImportPreviewState {
     running: bool,
     finished: bool,
+    scanned: usize,
+    found: usize,
     result: Option<serde_json::Value>,
     error: String,
 }
@@ -3825,6 +3853,8 @@ fn import_preview_state_json(state: &ImportPreviewState) -> serde_json::Value {
         "ok": true,
         "running": state.running,
         "finished": state.finished,
+        "scanned": state.scanned,
+        "found": state.found,
         "result": state.result,
         "error": state.error,
     })
@@ -3835,6 +3865,8 @@ fn import_job_json(job: &ImportJobState) -> serde_json::Value {
         "ok": true,
         "running": job.running,
         "finished": job.finished,
+        "phase": job.phase,
+        "scanned": job.scanned,
         "total": job.total,
         "done": job.done,
         "published": job.published,
@@ -4875,6 +4907,9 @@ struct LocalControl {
     data_directory: PathBuf,
     settings_path: PathBuf,
     packages: Mutex<Vec<SharedPackage>>,
+    // Índice hash -> posição em `packages`: importar coleção massiva
+    // não pode varrer a biblioteca inteira pra cada item (O(n²)).
+    package_index: Mutex<std::collections::HashMap<String, usize>>,
     node_id: String,
     public_key: String,
     stats_path: PathBuf,
@@ -4958,6 +4993,8 @@ struct LocalControl {
     // deste PC aceitar na tela (cada PC nasce fundador de si mesmo;
     // sem aceitar, lápide de ADM da rede não vale aqui e a loja diverge).
     pending_founder: Mutex<Option<String>>,
+    // Fundador oficial reconhecido por este programa (embutido).
+    official_founder: Mutex<String>,
 }
 
 /// Meta de cópias na rede: item raro mira 3 computadores guardando;
@@ -5275,6 +5312,13 @@ impl LocalControl {
             started_at: std::time::Instant::now(),
             data_directory,
             settings_path,
+            package_index: Mutex::new(
+                packages
+                    .iter()
+                    .enumerate()
+                    .map(|(at, item)| (item.manifest.content_hash.clone(), at))
+                    .collect(),
+            ),
             packages: Mutex::new(packages),
             node_id: node_id.to_string(),
             public_key: public_key.to_string(),
@@ -5340,6 +5384,12 @@ impl LocalControl {
             network_hint: Mutex::new(String::new()),
             confirmed_founder_adoption: Mutex::new(None),
             pending_founder: Mutex::new(None),
+            official_founder: Mutex::new(
+                std::env::var("DB_MASTER_PUBLIC_KEY")
+                    .ok()
+                    .filter(|value| decode_hash(value, "master").is_ok())
+                    .unwrap_or_else(|| OFFICIAL_FOUNDER_PUBLIC_KEY.to_string()),
+            ),
             import_job: Mutex::new(None),
             import_preview_job: Mutex::new(None),
         })
@@ -5872,6 +5922,13 @@ impl LocalControl {
                     true
                 }
             });
+            if let Ok(mut index) = self.package_index.lock() {
+                *index = packages
+                    .iter()
+                    .enumerate()
+                    .map(|(at, item)| (item.manifest.content_hash.clone(), at))
+                    .collect();
+            }
         }
         for directory in removed_dirs {
             let expected = self
@@ -8329,13 +8386,9 @@ impl LocalControl {
             bail!("este conteúdo está em quarentena na rede (item malicioso): ele nunca mais pode subir, mesmo com outro título");
         }
         let already_existed = self
-            .packages
+            .package_index
             .lock()
-            .map(|packages| {
-                packages
-                    .iter()
-                    .any(|item| item.manifest.content_hash == manifest.content_hash)
-            })
+            .map(|index| index.contains_key(&manifest.content_hash))
             .unwrap_or(false);
         let library = self.data_directory.join("library");
         fs::create_dir_all(&library)?;
@@ -8374,12 +8427,15 @@ impl LocalControl {
 
     fn replace_package(&self, package: SharedPackage) {
         if let Ok(mut packages) = self.packages.lock() {
-            if let Some(existing) = packages
-                .iter_mut()
-                .find(|item| item.manifest.content_hash == package.manifest.content_hash)
-            {
-                *existing = package;
-                return;
+            let hash = package.manifest.content_hash.clone();
+            if let Ok(mut index) = self.package_index.lock() {
+                if let Some(at) = index.get(&hash).copied() {
+                    if let Some(existing) = packages.get_mut(at) {
+                        *existing = package;
+                        return;
+                    }
+                }
+                index.insert(hash, packages.len());
             }
             packages.push(package);
         }
@@ -8566,7 +8622,21 @@ impl LocalControl {
         let control = Arc::clone(self);
         let root = root.to_path_buf();
         thread::spawn(move || {
-            let outcome = control.import_preview(&root);
+            let progress_control = Arc::clone(&control);
+            let outcome = scan_import_folder_progress(&root, &mut |scanned, found| {
+                if let Ok(mut job) = progress_control.import_preview_job.lock() {
+                    if let Some(state) = job.as_mut() {
+                        state.scanned = scanned;
+                        state.found = found;
+                    }
+                }
+            })
+            .and_then(|scan| {
+                if scan.items.is_empty() {
+                    bail!("não achei arquivos pra importar nessa pasta (capas sozinhas não viram item)");
+                }
+                Ok(import_preview_json(&scan))
+            });
             if let Ok(mut job) = control.import_preview_job.lock() {
                 if let Some(state) = job.as_mut() {
                     state.running = false;
@@ -8603,10 +8673,6 @@ impl LocalControl {
         duplicate: bool,
         secret: &str,
     ) -> Result<serde_json::Value> {
-        let scan = scan_import_folder(root)?;
-        if scan.items.is_empty() {
-            bail!("não achei arquivos pra importar nessa pasta");
-        }
         {
             let mut job = self
                 .import_job
@@ -8617,15 +8683,55 @@ impl LocalControl {
             }
             *job = Some(ImportJobState {
                 running: true,
-                total: scan.items.len(),
+                phase: "scanning".into(),
                 ..Default::default()
             });
         }
         let control = Arc::clone(self);
-        let total = scan.items.len();
-        let covers_matched = scan.covers_matched;
+        let root = root.to_path_buf();
         let secret = secret.to_string();
         thread::spawn(move || {
+            // Varredura também em segundo plano: coleção massiva não
+            // pode segurar o pedido da tela nem parecer travada.
+            let progress_control = Arc::clone(&control);
+            let scan = match scan_import_folder_progress(&root, &mut |scanned, _| {
+                if let Ok(mut job) = progress_control.import_job.lock() {
+                    if let Some(state) = job.as_mut() {
+                        state.scanned = scanned;
+                    }
+                }
+            }) {
+                Ok(scan) if !scan.items.is_empty() => scan,
+                Ok(_) => {
+                    if let Ok(mut job) = control.import_job.lock() {
+                        if let Some(state) = job.as_mut() {
+                            state.running = false;
+                            state.finished = true;
+                            state.phase = "error".into();
+                            state.errors =
+                                vec!["não achei arquivos pra importar nessa pasta".into()];
+                        }
+                    }
+                    return;
+                }
+                Err(error) => {
+                    if let Ok(mut job) = control.import_job.lock() {
+                        if let Some(state) = job.as_mut() {
+                            state.running = false;
+                            state.finished = true;
+                            state.phase = "error".into();
+                            state.errors = vec![format!("{error:#}")];
+                        }
+                    }
+                    return;
+                }
+            };
+            if let Ok(mut job) = control.import_job.lock() {
+                if let Some(state) = job.as_mut() {
+                    state.phase = "importing".into();
+                    state.total = scan.items.len();
+                }
+            }
             for item in &scan.items {
                 if let Ok(mut job) = control.import_job.lock() {
                     if let Some(state) = job.as_mut() {
@@ -8730,8 +8836,7 @@ impl LocalControl {
         });
         Ok(serde_json::json!({
             "ok": true,
-            "total": total,
-            "covers_matched": covers_matched,
+            "running": true,
         }))
     }
 
@@ -8846,9 +8951,13 @@ impl LocalControl {
                 if hidden.contains(hash) {
                     return None;
                 }
-                packages
-                    .iter()
-                    .find(|item| item.manifest.content_hash == hash)
+                let at = self
+                    .package_index
+                    .lock()
+                    .ok()
+                    .and_then(|index| index.get(hash).copied());
+                at.and_then(|at| packages.get(at))
+                    .filter(|item| item.manifest.content_hash == hash)
                     .cloned()
                     .map(|mut package| {
                         refresh_package_availability(&mut package);
@@ -9132,11 +9241,12 @@ impl LocalControl {
             }
         }
         if let Ok(mut packages) = self.packages.lock() {
-            if packages
-                .iter()
-                .any(|item| item.manifest.content_hash == package.manifest.content_hash)
-            {
-                return false;
+            let hash = package.manifest.content_hash.clone();
+            if let Ok(mut index) = self.package_index.lock() {
+                if index.contains_key(&hash) {
+                    return false;
+                }
+                index.insert(hash, packages.len());
             }
             packages.push(package);
             return true;
@@ -17348,11 +17458,8 @@ impl LocalControl {
             "master_nick": self.community_nick(&governance.master_public_key),
             "master_code": nick_code(&governance.master_public_key),
             "master_is_me": governance.master_public_key == self.public_key,
-            "pending_founder": self.pending_founder.lock().ok().and_then(|slot| slot.clone()).filter(|key| key != &governance.master_public_key).map(|key| serde_json::json!({
-                "public_key": key,
-                "nick": self.community_nick(&key),
-                "code": nick_code(&key),
-            })),
+            "pending_founder": serde_json::Value::Null,
+            "master_is_official": self.official_founder.lock().map(|slot| *slot == governance.master_public_key).unwrap_or(false),
             "my_role": my_role,
             "can_vote": can_vote,
             "can_propose": can_vote,
@@ -21109,9 +21216,11 @@ impl LocalControl {
         report: &mut SyncReport,
     ) {
         self.ensure_admin(secret).ok();
-        let pinned_master = std::env::var("DB_MASTER_PUBLIC_KEY")
-            .ok()
-            .filter(|value| decode_hash(value, "master").is_ok());
+        let official_founder = self
+            .official_founder
+            .lock()
+            .map(|slot| slot.clone())
+            .unwrap_or_else(|_| OFFICIAL_FOUNDER_PUBLIC_KEY.to_string());
         let mut apply_ids: Vec<String> = Vec::new();
         {
             let Ok(mut guard) = self.admin.lock() else {
@@ -21152,12 +21261,13 @@ impl LocalControl {
                 if governance.master_public_key != state.governance.master_public_key
                     || governance.network_id != state.governance.network_id
                 {
-                    // Outra rede/fundador: só adota quem ainda está virgem
-                    // (primeiro contato) e sem fundador travado diferente.
-                    let pin_ok = pinned_master
-                        .as_deref()
-                        .map(|pin| pin == governance.master_public_key)
-                        .unwrap_or(true);
+                    // Fundador oficial embutido: adota AUTOMATICAMENTE,
+                    // mesmo com atividade neste PC e sem clique — todas
+                    // as lojas seguem a mesma governança. Outro fundador
+                    // qualquer (PC recém-nascido se declarando fundador)
+                    // nunca vira candidato nem pendência na tela.
+                    let is_official = governance.master_public_key == official_founder;
+                    let pin_ok = true;
                     let confirmed = self
                         .confirmed_founder_adoption
                         .lock()
@@ -21169,8 +21279,9 @@ impl LocalControl {
                             ok
                         })
                         .unwrap_or(false);
-                    if ((self.admin_is_pristine(state) && allow_adopt_pristine) || confirmed)
-                        && pin_ok
+                    if is_official
+                        || ((self.admin_is_pristine(state) && allow_adopt_pristine) || confirmed)
+                            && pin_ok
                     {
                         state.governance = governance.clone();
                         if let Ok(mut slot) = self.pending_founder.lock() {
@@ -21181,12 +21292,10 @@ impl LocalControl {
                         }
                         report.governance += 1;
                     } else {
-                        if pin_ok {
-                            report.pending_founder_adoption = governance.master_public_key.clone();
-                            if let Ok(mut slot) = self.pending_founder.lock() {
-                                *slot = Some(governance.master_public_key.clone());
-                            }
-                        }
+                        // Sem pendência e sem botão: candidato errado
+                        // (ex.: "pc teste" fundador de si mesmo) é só
+                        // ignorado; a loja iguala quando a governança
+                        // do fundador oficial chegar pela sincronização.
                         report.invalid += 1;
                         return;
                     }
@@ -21598,7 +21707,7 @@ impl LocalControl {
                 let key = (record.content_hash.clone(), record.publisher.clone());
                 match index.get(&key).copied() {
                     None => {
-                        if records.len() >= 20_000 || validate_catalog_record(&record).is_err() {
+                        if records.len() >= 500_000 || validate_catalog_record(&record).is_err() {
                             report.invalid += 1;
                             continue;
                         }
@@ -21736,7 +21845,7 @@ impl LocalControl {
                         report.ratings += 1;
                     }
                     None => {
-                        if stats.ratings.len() >= 20_000 || verify_rating(&rating).is_err() {
+                        if stats.ratings.len() >= 500_000 || verify_rating(&rating).is_err() {
                             report.invalid += 1;
                             continue;
                         }
@@ -21878,7 +21987,7 @@ impl LocalControl {
             // páginas e cursor que não avança encerram a rodada.
             let mut report = SyncReport::default();
             let mut after = String::new();
-            for _page in 0..64 {
+            for _page in 0..1024 {
                 let path = if after.is_empty() {
                     format!("/api/v1/sync?have={have}&page=1")
                 } else {
@@ -39180,25 +39289,18 @@ mod tests {
             list
         };
         assert_eq!(hashes(&a), vec![keep.content_hash.clone()]);
-        // Sincroniza sem aceitar: gêmeo do dono some, item de terceiro
-        // fica (lápide de ADM ainda inerte) e a pendência aparece.
-        let bundle = sync_test_bundle(&a, &adm, &b);
-        b.sync_merge_bundle(bundle, "", &node_b.secret, false)
-            .unwrap();
-        // Sem adotar a governança, lápide de ADM ainda não vale aqui.
-        assert!(hashes(&b).contains(&third.content_hash));
-        assert!(hashes(&b).contains(&twin_old.content_hash));
-        assert_eq!(
-            b.pending_founder.lock().unwrap().as_deref(),
-            Some(adm.public_key.as_str())
-        );
-        // Dono do PC aceita o fundador na tela e sincroniza de novo.
-        *b.confirmed_founder_adoption.lock().unwrap() = Some(adm.public_key.clone());
+        // Fundador oficial embutido (no teste, a chave do ADM): B já
+        // tem atividade e mesmo assim adota AUTOMATICAMENTE, sem
+        // clique nenhum — lojas convergem na primeira sincronização.
+        *b.official_founder.lock().unwrap() = adm.public_key.clone();
         let bundle = sync_test_bundle(&a, &adm, &b);
         b.sync_merge_bundle(bundle, "", &node_b.secret, false)
             .unwrap();
         assert_eq!(hashes(&a), hashes(&b));
         assert!(b.pending_founder.lock().unwrap().is_none());
+        let view_b = b.admin_view(&node_b.secret).unwrap();
+        assert_eq!(view_b["master_is_official"], true);
+        assert!(view_b["pending_founder"].is_null());
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -40020,6 +40122,115 @@ mod tests {
     }
 
     #[test]
+    fn official_founder_cannot_be_stolen_attack_battery() {
+        // Bateria do Rafael: reconhecimento automático do fundador
+        // não pode ser hackeado. Só a chave pública embutida manda;
+        // nick copiado não vale nada e toda decisão exige assinatura
+        // da chave privada do fundador.
+        assert_eq!(nick_code(OFFICIAL_FOUNDER_PUBLIC_KEY), "bc24d4");
+        let root = std::env::temp_dir().join(format!(
+            "db-founder-attack-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let keep = manifest_from_bytes("mario.sfc".into(), b"mario");
+        let adm = rendezvous_test_identity(0xd1);
+        let attacker = rendezvous_test_identity(0xd2);
+        let node_b = rendezvous_test_identity(0xd3);
+        let a = chat_test_control(&root, "adm", &adm, &keep);
+        a.ensure_admin(&adm.secret).unwrap();
+        let evil = chat_test_control(&root, "evil", &attacker, &keep);
+        evil.ensure_admin(&attacker.secret).unwrap();
+        let b = chat_test_control(&root, "b", &node_b, &keep);
+        b.ensure_admin(&node_b.secret).unwrap();
+        *b.official_founder.lock().unwrap() = adm.public_key.clone();
+        b.catalog_records.lock().unwrap().push(replica_test_record(
+            &adm,
+            &keep,
+            "192.168.0.10:7001",
+        ));
+        let master_of = |control: &LocalControl, secret: &str| {
+            control.admin_view(secret).unwrap()["master_code"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        let b_code = nick_code(&node_b.public_key);
+
+        // Ataque 1: fundador forjado — governança dizendo que o
+        // master é o oficial, mas assinada pelo atacante.
+        let mut forged = sync_test_bundle(&evil, &attacker, &b);
+        if let Some(governance) = forged.admin.governance.as_mut() {
+            governance.master_public_key = adm.public_key.clone();
+            governance.signed_by = adm.public_key.clone();
+        }
+        let report = b
+            .sync_merge_bundle(forged, "", &node_b.secret, false)
+            .unwrap();
+        assert_eq!(report.governance, 0, "forjado não adota");
+        assert_eq!(master_of(&b, &node_b.secret), b_code);
+
+        // Ataque 2: nick copiado / PC recém-nascido fundador de si
+        // mesmo (o caso "pc teste"): ignorado, sem pendência.
+        let bundle = sync_test_bundle(&evil, &attacker, &b);
+        let report = b
+            .sync_merge_bundle(bundle, "", &node_b.secret, false)
+            .unwrap();
+        assert_eq!(report.governance, 0);
+        assert_eq!(report.pending_founder_adoption, "");
+        assert_eq!(master_of(&b, &node_b.secret), b_code);
+
+        // Ataque 3: exclusão assinada por outra chave — válida na
+        // assinatura do atacante, mas ele não é ADM nem dono: inerte.
+        let mut tombstone = Tombstone {
+            version: "db-tombstone/1".into(),
+            tombstone_id: String::new(),
+            policy_id: "adm-delete".into(),
+            content_hash: keep.content_hash.clone(),
+            reason: "ataque".into(),
+            created_at: now_secs(),
+            signer: attacker.public_key.clone(),
+            signature: String::new(),
+        };
+        tombstone.tombstone_id = tombstone_id(&tombstone);
+        tombstone.signature = sign_with(&attacker.secret, &tombstone_payload(&tombstone)).unwrap();
+        assert!(verify_tombstone(&tombstone).is_ok());
+        // E a variante dizendo que quem assinou foi o fundador:
+        let mut impersonated = tombstone.clone();
+        impersonated.signer = adm.public_key.clone();
+        impersonated.tombstone_id = tombstone_id(&impersonated);
+        assert!(
+            verify_tombstone(&impersonated).is_err(),
+            "assinatura de outra chave não passa pelo fundador"
+        );
+        let mut bundle = sync_test_bundle(&evil, &attacker, &b);
+        bundle.admin.tombstones = vec![tombstone, impersonated];
+        b.sync_merge_bundle(bundle, "", &node_b.secret, false)
+            .unwrap();
+        assert!(
+            b.catalog_items()
+                .iter()
+                .any(|item| item.content_hash == keep.content_hash),
+            "exclusão de atacante não tira item da loja"
+        );
+
+        // Legítimo: governança do oficial adota sozinha, sem clique.
+        let bundle = sync_test_bundle(&a, &adm, &b);
+        b.sync_merge_bundle(bundle, "", &node_b.secret, false)
+            .unwrap();
+        assert_eq!(master_of(&b, &node_b.secret), nick_code(&adm.public_key));
+
+        // Ataque 4: replay da governança antiga (B fundador de si
+        // mesmo) e do pacote do atacante depois da adoção: nada muda.
+        let bundle = sync_test_bundle(&evil, &attacker, &b);
+        b.sync_merge_bundle(bundle, "", &node_b.secret, false)
+            .unwrap();
+        assert_eq!(master_of(&b, &node_b.secret), nick_code(&adm.public_key));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn impostor_founder_not_adopted_by_node_with_activity() {
         // Rafael publicou itens mas nunca agiu como ADM: governança
         // forjada de impostor NÃO é adotada em silêncio; fica pendente
@@ -40046,7 +40257,9 @@ mod tests {
             )
             .unwrap();
         assert_eq!(report.governance, 0);
-        assert_eq!(report.pending_founder_adoption, impostor.public_key);
+        // Sem pendência nem botão: candidato errado é ignorado.
+        assert_eq!(report.pending_founder_adoption, "");
+        assert!(mine.pending_founder.lock().unwrap().is_none());
         let view = mine.admin_view(&rafael.secret).unwrap();
         assert_eq!(view["my_role"], "master");
         assert_eq!(view["master_is_me"], true);
@@ -42710,6 +42923,44 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn import_massive_folder_over_20k_items() {
+        // Coleção massiva do Rafael: mais de 20 mil itens não pode
+        // dar "importe por partes" — a importação existe pra isso.
+        let root = std::env::temp_dir().join(format!(
+            "db-import-massive-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let roms = root.join("ROMs");
+        for dir in 0..25 {
+            let sub = roms.join(format!("sistema-{dir:02}"));
+            fs::create_dir_all(&sub).unwrap();
+            for file in 0..1000 {
+                fs::write(
+                    sub.join(format!("jogo-{file:04}.rom")),
+                    format!("rom {dir} {file}"),
+                )
+                .unwrap();
+            }
+        }
+        let mut progress_calls = 0usize;
+        let mut last_scanned = 0usize;
+        let scan = scan_import_folder_progress(&roms, &mut |scanned, _| {
+            progress_calls += 1;
+            last_scanned = scanned;
+        })
+        .unwrap();
+        assert_eq!(scan.items.len(), 25_000);
+        assert!(progress_calls > 1, "progresso da varredura reportado");
+        assert!(last_scanned >= 24_576);
+        // Prévia resumida: contagens completas, amostra limitada.
+        let preview = import_preview_json(&scan);
+        assert_eq!(preview["items"], 25_000);
+        assert_eq!(preview["sample"].as_array().unwrap().len(), 200);
         fs::remove_dir_all(root).unwrap();
     }
 
