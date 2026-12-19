@@ -3757,12 +3757,101 @@ fn is_cover_dir_name(name: &str) -> bool {
             | "artes"
             | "thumbnails"
             | "thumbs"
+            | "foto"
+            | "fotos"
+            | "media"
+            | "medias"
+            | "screenshot"
+            | "screenshots"
+            | "snaps"
+            | "wheel"
+            | "wheels"
+            | "marquee"
+            | "marquees"
+            | "fanart"
+            | "poster"
+            | "posters"
+            | "coverart"
+            | "boxarts"
     )
 }
 
 /// Chave de casamento capa↔item: nome sem extensão, minúsculas,
 /// espaços/aparados normalizados. "3 Ninjas Kick Back.sfc" casa com
 /// "3 ninjas kick back.png" e também com "3 Ninjas Kick Back.sfc.png".
+/// Nome normalizado pra casar capa: sem extensao, sem regiao/idioma
+/// entre parenteses/colchetes, sem sufixo de midia (-image, -thumb,
+/// -boxart...), sem pontuacao/acento. "Game (USA) (En,Fr).sfc" casa
+/// com "fotos/Game-image.png" e com "Game [Europe].jpg".
+fn normalize_match_key(name: &str) -> String {
+    let mut base = name.trim().to_ascii_lowercase();
+    for _ in 0..2 {
+        if let Some((stem, ext)) = base.rsplit_once('.') {
+            if !stem.is_empty() && ext.len() <= 5 && ext.chars().all(|c| c.is_ascii_alphanumeric())
+            {
+                base = stem.to_string();
+            }
+        }
+    }
+    let mut cleaned = String::new();
+    let mut depth = 0usize;
+    for ch in base.chars() {
+        match ch {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => cleaned.push(ch),
+            _ => {}
+        }
+    }
+    for suffix in [
+        "-image",
+        "_image",
+        "-thumb",
+        "_thumb",
+        "-thumbnail",
+        "-boxart",
+        "_boxart",
+        "-cover",
+        "_cover",
+        "-screenshot",
+        "-snap",
+        "-wheel",
+        "-marquee",
+        "-fanart",
+        "-poster",
+        "-front",
+        "_front",
+        "-capa",
+        "_capa",
+    ] {
+        if let Some(stripped) = cleaned.trim_end().strip_suffix(suffix) {
+            cleaned = stripped.to_string();
+        }
+    }
+    let mut out = String::new();
+    let mut last_space = true;
+    for ch in cleaned.chars() {
+        let folded = match ch {
+            'á' | 'à' | 'â' | 'ã' | 'ä' => 'a',
+            'é' | 'è' | 'ê' | 'ë' => 'e',
+            'í' | 'ì' | 'î' => 'i',
+            'ó' | 'ò' | 'ô' | 'õ' | 'ö' => 'o',
+            'ú' | 'ù' | 'û' | 'ü' => 'u',
+            'ç' => 'c',
+            'ñ' => 'n',
+            other => other,
+        };
+        if folded.is_ascii_alphanumeric() {
+            out.push(folded);
+            last_space = false;
+        } else if !last_space {
+            out.push(' ');
+            last_space = true;
+        }
+    }
+    out.trim().to_string()
+}
+
 fn import_match_keys(name: &str) -> Vec<String> {
     let lower = name.trim().to_ascii_lowercase();
     let mut keys = vec![lower.clone()];
@@ -3775,6 +3864,10 @@ fn import_match_keys(name: &str) -> Vec<String> {
                 }
             }
         }
+    }
+    let normalized = normalize_match_key(name);
+    if !normalized.is_empty() {
+        keys.push(format!("norm:{normalized}"));
     }
     keys.sort();
     keys.dedup();
@@ -3906,12 +3999,7 @@ fn scan_import_folder_progress_kind(
                     continue;
                 }
                 scan.covers_found += 1;
-                let parent_is_cover_dir = child
-                    .parent()
-                    .and_then(|p| p.file_name())
-                    .and_then(|n| n.to_str())
-                    .map(is_cover_dir_name)
-                    .unwrap_or(false);
+                let parent_is_cover_dir = relative.split('/').any(is_cover_dir_name);
                 let priority = if parent_is_cover_dir { 1 } else { 2 };
                 let cover_index = cover_paths.len() as u32;
                 cover_paths.push(child.clone());
@@ -4055,6 +4143,18 @@ struct ImportJobState {
 /// não pode segurar o pedido da tela (parecia que "sumia e nada
 /// acontecia" — o erro ia pro aviso do topo e o redesenho apagava).
 /// A tela pergunta o andamento e o resultado/erro ficam guardados aqui.
+#[derive(Debug, Clone, Default)]
+struct CoversReapplyState {
+    running: bool,
+    finished: bool,
+    scanned: usize,
+    matched: usize,
+    applied: usize,
+    skipped: usize,
+    error: String,
+    path: String,
+}
+
 #[derive(Debug, Clone, Default)]
 struct ImportPreviewState {
     running: bool,
@@ -5203,6 +5303,19 @@ struct LocalControl {
     bulletin_seen: Mutex<std::collections::HashMap<String, String>>,
     bulletin_last_hash: Mutex<String>,
     bulletin_last_at: AtomicU64,
+    // Paginas do boletim/vitrine ja publicadas: id -> (fingerprint,
+    // quando). Catalogo inteiro pagina por bucket de hash; so a
+    // pagina que mudou sobe de novo (54 mil itens nao republicam
+    // tudo a cada importacao).
+    bulletin_pages: Mutex<std::collections::HashMap<String, (String, u64)>>,
+    // Cache curto da resposta do catalogo da tela: refresh de 4s com
+    // dezenas de milhares de itens nao recomputa tudo toda vez.
+    catalog_cache: Mutex<Option<(u64, Vec<u8>)>>,
+    covers_reapply: Mutex<CoversReapplyState>,
+    vitrine_pages: Mutex<std::collections::HashMap<String, (String, u64)>>,
+    // ETags das paginas do quadro: fusao a cada 15s nao rebaixa
+    // megabytes de boletim que nao mudou (304 sem corpo).
+    board_etags: Mutex<std::collections::HashMap<String, String>>,
     // Presença anunciada no quadro de encontro (nunca silenciosa:
     // sucesso e falha viram estado visível na tela).
     presence_visible: AtomicBool,
@@ -5609,6 +5722,11 @@ impl LocalControl {
             bulletin_seen: Mutex::new(std::collections::HashMap::new()),
             bulletin_last_hash: Mutex::new(String::new()),
             bulletin_last_at: AtomicU64::new(0),
+            bulletin_pages: Mutex::new(std::collections::HashMap::new()),
+            catalog_cache: Mutex::new(None),
+            covers_reapply: Mutex::new(CoversReapplyState::default()),
+            vitrine_pages: Mutex::new(std::collections::HashMap::new()),
+            board_etags: Mutex::new(std::collections::HashMap::new()),
             presence_visible: AtomicBool::new(false),
             presence_attempted: AtomicBool::new(false),
             presence_last_ok: AtomicU64::new(0),
@@ -6644,65 +6762,104 @@ impl LocalControl {
         }
         let catalog = self.catalog_items();
         let items = vitrine_items_from_catalog(&catalog, |hash| self.cover_bytes(hash));
-        let fingerprint = vitrine_items_fingerprint(&items);
+        let item_count = items.len();
         let now = now_secs();
-        let unchanged = self
-            .vitrine_last_hash
-            .lock()
-            .map(|hash| *hash == fingerprint)
-            .unwrap_or(false);
-        if unchanged
-            && now.saturating_sub(self.vitrine_last_at.load(Ordering::Relaxed))
-                < VITRINE_REPUBLISH_SECS
-        {
-            return;
-        }
         if items.is_empty() {
-            // Loja vazia neste PC: nada pra vitrine (e lista vazia nem
-            // grava no Firebase). Apaga resumo antigo e marca feito.
             let id = vitrine_id(&identity.public_key);
             for server in &self.rendezvous_servers_list() {
                 if is_firebase_server(server) {
                     let _ = firebase_delete(server, &format!("vitrine/{id}"));
                 }
             }
-            if let Ok(mut hash) = self.vitrine_last_hash.lock() {
-                *hash = fingerprint;
+            if let Ok(mut pages) = self.vitrine_pages.lock() {
+                pages.clear();
             }
             self.vitrine_last_at.store(now, Ordering::Relaxed);
             return;
         }
-        let Ok(summary) = make_vitrine_summary(identity, items, now) else {
+        let Ok(summaries) = make_vitrine_summaries(identity, items, now) else {
             return;
         };
-        let Ok(payload) = serde_json::to_value(&summary) else {
-            return;
-        };
-        let id = vitrine_id(&identity.public_key);
-        let mut published = false;
+        // So sobe pagina que mudou (ou vencendo): catalogo de 54 mil
+        // nao republica tudo a cada ciclo. Pagina que sumiu do
+        // catalogo e apagada do quadro.
+        let mut published_any = false;
+        let mut failed = false;
+        let current_ids: std::collections::HashSet<String> =
+            summaries.iter().map(|(id, _)| id.clone()).collect();
+        let mut to_put: Vec<(String, String, serde_json::Value)> = Vec::new();
+        for (id, summary) in &summaries {
+            let fingerprint =
+                vitrine_items_fingerprint(&summary.items) + &summary.manifest.join(",");
+            let fresh = self
+                .vitrine_pages
+                .lock()
+                .ok()
+                .and_then(|pages| pages.get(id).cloned())
+                .is_some_and(|(hash, at)| {
+                    hash == fingerprint && now.saturating_sub(at) < VITRINE_REPUBLISH_SECS
+                });
+            if fresh {
+                continue;
+            }
+            if let Ok(payload) = serde_json::to_value(summary) {
+                to_put.push((id.clone(), fingerprint, payload));
+            }
+        }
+        let mut ok_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
         for server in &self.rendezvous_servers_list() {
-            if is_firebase_server(server)
-                && firebase_put_json(server, &format!("vitrine/{id}"), &payload)
-            {
-                published = true;
+            if !is_firebase_server(server) {
+                continue;
+            }
+            let pages: Vec<(String, serde_json::Value)> = to_put
+                .iter()
+                .map(|(id, _, payload)| (format!("vitrine/{id}"), payload.clone()))
+                .collect();
+            for ((id, _, _), ok) in to_put.iter().zip(firebase_put_pages(server, &pages)) {
+                if ok {
+                    ok_ids.insert(id.clone());
+                }
+            }
+        }
+        for (id, fingerprint, _) in &to_put {
+            if ok_ids.contains(id) {
+                published_any = true;
+                if let Ok(mut pages) = self.vitrine_pages.lock() {
+                    pages.insert(id.clone(), (fingerprint.clone(), now));
+                }
+            } else {
+                failed = true;
+            }
+        }
+        let stale: Vec<String> = self
+            .vitrine_pages
+            .lock()
+            .map(|pages| {
+                pages
+                    .keys()
+                    .filter(|id| !current_ids.contains(*id))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        for id in stale {
+            for server in &self.rendezvous_servers_list() {
+                if is_firebase_server(server) {
+                    let _ = firebase_delete(server, &format!("vitrine/{id}"));
+                }
+            }
+            if let Ok(mut pages) = self.vitrine_pages.lock() {
+                pages.remove(&id);
             }
         }
         if let Ok(mut status) = self.vitrine_status.lock() {
-            *status = if published {
-                format!(
-                    "vitrine atualizada com {} item(ns) da loja",
-                    summary.items.len()
-                )
-            } else {
+            *status = if failed && !published_any {
                 "não consegui publicar o resumo da vitrine agora; tento de novo sozinho".into()
+            } else {
+                format!("vitrine atualizada com {item_count} item(ns) da loja")
             };
         }
-        if published {
-            if let Ok(mut hash) = self.vitrine_last_hash.lock() {
-                *hash = fingerprint;
-            }
-            self.vitrine_last_at.store(now, Ordering::Relaxed);
-        }
+        self.vitrine_last_at.store(now, Ordering::Relaxed);
     }
 
     /// Capas/descrições assinadas pro boletim, com os bytes da capa
@@ -6714,6 +6871,8 @@ impl LocalControl {
             .lock()
             .map(|metas| metas.values().cloned().collect())
             .unwrap_or_default();
+        let tombstoned = self.tombstoned_hashes();
+        let mut adopted_any = false;
         let mut out = Vec::new();
         for mut meta in all {
             // Fundador adota capa que ele já exibe mas foi assinada
@@ -6730,10 +6889,10 @@ impl LocalControl {
                     if let Ok(mut metas) = self.metas.lock() {
                         metas.insert(meta.content_hash.clone(), meta.clone());
                     }
-                    self.persist_metas();
+                    adopted_any = true;
                 }
             }
-            if self.tombstoned_hashes().contains(&meta.content_hash) {
+            if tombstoned.contains(&meta.content_hash) {
                 continue;
             }
             let cover_base64 = if meta.cover_hash.is_some() {
@@ -6748,6 +6907,9 @@ impl LocalControl {
                 record: meta,
                 cover_base64,
             });
+        }
+        if adopted_any {
+            self.persist_metas();
         }
         out
     }
@@ -6778,54 +6940,103 @@ impl LocalControl {
             .unwrap_or((None, Vec::new()));
         let now = now_secs();
         let metas = self.bulletin_metas(secret);
-        let Ok(bulletin) =
-            make_catalog_bulletin(identity, governance, records, tombstones, metas, now)
+        let Ok(pages) =
+            make_catalog_bulletins(identity, governance, records, tombstones, metas, now)
         else {
             return;
         };
-        // Fingerprint só do conteúdo (sem issued_at/assinatura):
-        // antes mudava a cada rodada, republicava sempre e quem
-        // recebia refundia tudo; e a conferência lia a variável da
-        // vitrine, não a do boletim.
-        let mut content = bulletin.clone();
-        content.issued_at = 0;
-        content.expires_at = 0;
-        content.signature.clear();
-        let fingerprint = hex_hash(hash(
-            serde_json::to_string(&content)
-                .unwrap_or_default()
-                .as_bytes(),
-        ));
-        let key = format!("boletim:{fingerprint}");
-        let unchanged = self
-            .bulletin_last_hash
-            .lock()
-            .map(|hash| *hash == key)
-            .unwrap_or(false);
-        if unchanged
-            && now.saturating_sub(self.bulletin_last_at.load(Ordering::Relaxed))
-                < BULLETIN_REPUBLISH_SECS
-        {
-            return;
+        // Catalogo inteiro paginado por bucket; so pagina que mudou
+        // (ou vencendo) sobe. Pagina que sumiu e apagada; id legado
+        // de pagina unica tambem sai pra nao ressuscitar item.
+        let current_ids: std::collections::HashSet<String> =
+            pages.iter().map(|(id, _)| id.clone()).collect();
+        let mut to_put: Vec<(String, String, serde_json::Value)> = Vec::new();
+        for (id, bulletin) in &pages {
+            let mut content = bulletin.clone();
+            content.issued_at = 0;
+            content.expires_at = 0;
+            content.signature.clear();
+            let fingerprint = hex_hash(hash(
+                serde_json::to_string(&content)
+                    .unwrap_or_default()
+                    .as_bytes(),
+            ));
+            let fresh = self
+                .bulletin_pages
+                .lock()
+                .ok()
+                .and_then(|known| known.get(id).cloned())
+                .is_some_and(|(hash, at)| {
+                    hash == fingerprint && now.saturating_sub(at) < BULLETIN_REPUBLISH_SECS
+                });
+            if fresh {
+                continue;
+            }
+            if let Ok(payload) = serde_json::to_value(bulletin) {
+                to_put.push((id.clone(), fingerprint, payload));
+            }
         }
-        let Ok(payload) = serde_json::to_value(&bulletin) else {
-            return;
-        };
-        let id = bulletin_id(&identity.public_key);
-        let mut published = false;
+        let mut ok_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
         for server in &self.rendezvous_servers_list() {
-            if is_firebase_server(server)
-                && firebase_put_json(server, &format!("catalogo/{id}"), &payload)
-            {
-                published = true;
+            if !is_firebase_server(server) {
+                continue;
+            }
+            let payloads: Vec<(String, serde_json::Value)> = to_put
+                .iter()
+                .map(|(id, _, payload)| (format!("catalogo/{id}"), payload.clone()))
+                .collect();
+            for ((id, _, _), ok) in to_put.iter().zip(firebase_put_pages(server, &payloads)) {
+                if ok {
+                    ok_ids.insert(id.clone());
+                }
             }
         }
-        if published {
-            if let Ok(mut hash) = self.bulletin_last_hash.lock() {
-                *hash = key;
+        for (id, fingerprint, _) in &to_put {
+            if ok_ids.contains(id) {
+                if let Ok(mut known) = self.bulletin_pages.lock() {
+                    known.insert(id.clone(), (fingerprint.clone(), now));
+                }
             }
-            self.bulletin_last_at.store(now, Ordering::Relaxed);
         }
+        let stale: Vec<String> = self
+            .bulletin_pages
+            .lock()
+            .map(|known| {
+                known
+                    .keys()
+                    .filter(|id| !current_ids.contains(*id))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        for id in stale {
+            for server in &self.rendezvous_servers_list() {
+                if is_firebase_server(server) {
+                    let _ = firebase_delete(server, &format!("catalogo/{id}"));
+                }
+            }
+            if let Ok(mut known) = self.bulletin_pages.lock() {
+                known.remove(&id);
+            }
+        }
+        // Id legado (boletim unico de ate 500): apaga uma vez.
+        let legacy = bulletin_id(&identity.public_key);
+        let legacy_done = self
+            .bulletin_pages
+            .lock()
+            .map(|known| known.contains_key("legado-apagado"))
+            .unwrap_or(false);
+        if !legacy_done {
+            for server in &self.rendezvous_servers_list() {
+                if is_firebase_server(server) {
+                    let _ = firebase_delete(server, &format!("catalogo/{legacy}"));
+                }
+            }
+            if let Ok(mut known) = self.bulletin_pages.lock() {
+                known.insert("legado-apagado".into(), (String::new(), now));
+            }
+        }
+        self.bulletin_last_at.store(now, Ordering::Relaxed);
     }
 
     /// Lê os boletins do quadro e funde com as mesmas regras da
@@ -6841,24 +7052,70 @@ impl LocalControl {
             if !is_firebase_server(server) {
                 continue;
             }
-            let url = format!("{}/catalogo.json", firebase_base(server));
+            // Lista de paginas (shallow: so as chaves) e busca cada
+            // pagina com ETag: pagina que nao mudou volta 304 sem
+            // corpo. Catalogo de 54 mil nao rebaixa megabytes a
+            // cada 15 segundos nem estoura o teto de leitura.
+            let shallow_url = format!("{}/catalogo.json?shallow=true", firebase_base(server));
             let Ok(response) = firebase_agent(server)
-                .get(&url)
+                .get(&shallow_url)
                 .timeout(std::time::Duration::from_secs(15))
                 .call()
             else {
                 continue;
             };
             learn_clock_from_response(&response);
-            let Ok(body) = read_capped_string(response, 16 * 1024 * 1024) else {
+            let Ok(body) = read_capped_string(response, 4 * 1024 * 1024) else {
                 continue;
             };
-            let Ok(board) =
-                serde_json::from_str::<std::collections::HashMap<String, CatalogBulletin>>(&body)
+            let Ok(keys) =
+                serde_json::from_str::<std::collections::HashMap<String, serde_json::Value>>(&body)
             else {
                 continue;
             };
-            total.add(&self.merge_bulletins(board.into_values().collect(), &official, secret));
+            let mut bulletins: Vec<CatalogBulletin> = Vec::new();
+            for key in keys.keys().take(8192) {
+                if key.len() > 200 || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+                    continue;
+                }
+                let etag = self
+                    .board_etags
+                    .lock()
+                    .ok()
+                    .and_then(|etags| etags.get(key).cloned());
+                let url = format!("{}/catalogo/{key}.json", firebase_base(server));
+                let mut request = firebase_agent(server)
+                    .get(&url)
+                    .timeout(std::time::Duration::from_secs(20))
+                    .set("X-Firebase-ETag", "true");
+                if let Some(etag) = &etag {
+                    request = request.set("If-None-Match", etag);
+                }
+                let response = match request.call() {
+                    Ok(response) => response,
+                    Err(ureq::Error::Status(304, _)) => continue,
+                    Err(_) => continue,
+                };
+                if response.status() == 304 {
+                    continue;
+                }
+                learn_clock_from_response(&response);
+                if let Some(new_etag) = response.header("ETag") {
+                    if let Ok(mut etags) = self.board_etags.lock() {
+                        if etags.len() > 16384 {
+                            etags.clear();
+                        }
+                        etags.insert(key.clone(), new_etag.to_string());
+                    }
+                }
+                let Ok(body) = read_capped_string(response, 16 * 1024 * 1024) else {
+                    continue;
+                };
+                if let Ok(bulletin) = serde_json::from_str::<CatalogBulletin>(&body) {
+                    bulletins.push(bulletin);
+                }
+            }
+            total.add(&self.merge_bulletins(bulletins, &official, secret));
         }
         total
     }
@@ -6872,7 +7129,13 @@ impl LocalControl {
         let mut total = SyncReport::default();
         let now = now_secs();
         bulletins.sort_by_key(|bulletin| bulletin.public_key != official);
-        for bulletin in bulletins.into_iter().take(64) {
+        // Agrupa paginas do mesmo publicador num pacote so: fundir
+        // pagina a pagina reconstruia indice e regravava o catalogo
+        // inteiro centenas de vezes (colecao massiva levava minutos).
+        let mut grouped: std::collections::HashMap<String, SyncBundle> =
+            std::collections::HashMap::new();
+        let mut order: Vec<String> = Vec::new();
+        for bulletin in bulletins.into_iter().take(8192) {
             if bulletin.public_key == self.public_key {
                 continue;
             }
@@ -6880,45 +7143,48 @@ impl LocalControl {
                 total.invalid += 1;
                 continue;
             }
-            let id = bulletin_id(&bulletin.public_key);
             {
                 let Ok(mut seen) = self.bulletin_seen.lock() else {
                     continue;
                 };
-                // Visto é pela assinatura (conteúdo), não pelo
-                // issued_at: republicação imediata no mesmo segundo
-                // (importou/apagou) era ignorada por quem já tinha
-                // visto o boletim anterior daquele segundo.
-                if seen.get(&id).is_some_and(|sig| sig == &bulletin.signature) {
+                // Visto pela assinatura da PAGINA: republicacao no
+                // mesmo segundo nao e ignorada e pagina ja fundida
+                // nao refunde na rodada seguinte.
+                if seen.contains_key(&bulletin.signature) {
                     continue;
                 }
-                seen.insert(id, bulletin.signature.clone());
-                if seen.len() > 4096 {
+                seen.insert(bulletin.signature.clone(), bulletin.signature.clone());
+                if seen.len() > 65536 {
                     seen.clear();
                 }
             }
             let node_id = decode_hash(&bulletin.public_key, "public_key")
                 .map(|key| hex_hash(hash(&key)))
                 .unwrap_or_default();
-            let bundle = SyncBundle {
-                version: "db-sync/1".into(),
-                from_node_id: node_id,
-                from_public_key: bulletin.public_key.clone(),
-                generated_at: bulletin.issued_at,
-                admin: SyncAdmin {
-                    governance: bulletin.governance.clone(),
-                    rules: None,
-                    proposals: Vec::new(),
-                    history: Vec::new(),
-                    tombstones: bulletin.tombstones.clone(),
-                    categories: Vec::new(),
-                },
-                catalog: bulletin.records.clone(),
-                metas: bulletin.metas.clone(),
-                ..SyncBundle::default()
-            };
-            if let Ok(report) = self.sync_merge_bundle(bundle, "", secret, false) {
-                total.add(&report);
+            let entry = grouped
+                .entry(bulletin.public_key.clone())
+                .or_insert_with(|| {
+                    order.push(bulletin.public_key.clone());
+                    SyncBundle {
+                        version: "db-sync/1".into(),
+                        from_node_id: node_id,
+                        from_public_key: bulletin.public_key.clone(),
+                        generated_at: bulletin.issued_at,
+                        ..SyncBundle::default()
+                    }
+                });
+            if entry.admin.governance.is_none() {
+                entry.admin.governance = bulletin.governance.clone();
+            }
+            entry.admin.tombstones.extend(bulletin.tombstones);
+            entry.catalog.extend(bulletin.records);
+            entry.metas.extend(bulletin.metas);
+        }
+        for key in order {
+            if let Some(bundle) = grouped.remove(&key) {
+                if let Ok(report) = self.sync_merge_bundle(bundle, "", secret, false) {
+                    total.add(&report);
+                }
             }
         }
         total
@@ -9191,6 +9457,185 @@ impl LocalControl {
         }
     }
 
+    fn covers_reapply_status(&self) -> serde_json::Value {
+        let state = self
+            .covers_reapply
+            .lock()
+            .map(|state| state.clone())
+            .unwrap_or_default();
+        serde_json::json!({
+            "ok": true,
+            "running": state.running,
+            "finished": state.finished,
+            "scanned": state.scanned,
+            "matched": state.matched,
+            "applied": state.applied,
+            "skipped": state.skipped,
+            "error": state.error,
+            "path": state.path,
+        })
+    }
+
+    /// Reaplica capas em massa nos itens ja importados sem capa,
+    /// apontando a pasta de fotos (RetroBat: roms de um lado, fotos
+    /// do outro). Sem reimportar nada: casa por nome normalizado,
+    /// recursivo em qualquer nivel, e publica no fim.
+    fn start_covers_reapply(
+        self: &Arc<Self>,
+        root: &Path,
+        secret: &str,
+    ) -> Result<serde_json::Value> {
+        if !root.is_dir() {
+            bail!("não achei essa pasta de fotos: {}", root.display());
+        }
+        {
+            let mut state = self
+                .covers_reapply
+                .lock()
+                .map_err(|_| anyhow::anyhow!("reaplicar capas indisponível agora"))?;
+            if state.running {
+                bail!("já estou reaplicando capas; espera terminar");
+            }
+            *state = CoversReapplyState {
+                running: true,
+                path: root.display().to_string(),
+                ..CoversReapplyState::default()
+            };
+        }
+        let control = self.clone();
+        let root = root.to_path_buf();
+        let secret = secret.to_string();
+        std::thread::spawn(move || {
+            let result = control.run_covers_reapply(&root, &secret);
+            if let Ok(mut state) = control.covers_reapply.lock() {
+                state.running = false;
+                state.finished = true;
+                if let Err(error) = result {
+                    state.error = error.to_string();
+                }
+            }
+        });
+        Ok(self.covers_reapply_status())
+    }
+
+    fn run_covers_reapply(&self, root: &Path, secret: &str) -> Result<()> {
+        let canonical_root = fs::canonicalize(root)
+            .with_context(|| format!("não consegui abrir a pasta {}", root.display()))?;
+        // Fotos candidatas por chave normalizada; pasta de fotos
+        // conhecida ganha de pasta qualquer.
+        let mut covers: std::collections::HashMap<String, (u8, PathBuf)> =
+            std::collections::HashMap::new();
+        let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
+        let mut scanned = 0usize;
+        while let Some((dir, depth)) = stack.pop() {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let child = entry.path();
+                scanned += 1;
+                if scanned > IMPORT_MAX_SCANNED {
+                    bail!("pasta grande demais; confira se apontou a pasta de fotos certa");
+                }
+                let Ok(metadata) = fs::symlink_metadata(&child) else {
+                    continue;
+                };
+                if metadata.file_type().is_symlink() {
+                    continue;
+                }
+                if metadata.is_dir() {
+                    if depth < IMPORT_MAX_DEPTH {
+                        stack.push((child, depth + 1));
+                    }
+                    continue;
+                }
+                let Some(name) = child.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if !is_cover_image_name(name)
+                    || metadata.len() == 0
+                    || metadata.len() > COVER_MAX_BYTES as u64
+                {
+                    continue;
+                }
+                match fs::canonicalize(&child) {
+                    Ok(real) if real.starts_with(&canonical_root) => {}
+                    _ => continue,
+                }
+                let relative = child
+                    .strip_prefix(root)
+                    .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|_| name.to_string());
+                let priority = if relative.split('/').any(is_cover_dir_name) {
+                    1
+                } else {
+                    2
+                };
+                for key in import_match_keys(name) {
+                    let entry = covers.entry(key).or_insert((priority, child.clone()));
+                    if priority < entry.0 {
+                        *entry = (priority, child.clone());
+                    }
+                }
+            }
+            if scanned % 4096 < 64 {
+                if let Ok(mut state) = self.covers_reapply.lock() {
+                    state.scanned = scanned;
+                }
+            }
+        }
+        if let Ok(mut state) = self.covers_reapply.lock() {
+            state.scanned = scanned;
+        }
+        // Itens sem capa que eu posso editar (publiquei originalmente).
+        let items = self.catalog_items();
+        let mut matched = 0usize;
+        let mut applied = 0usize;
+        let mut skipped = 0usize;
+        for item in items {
+            if item.cover_hash.is_some() {
+                continue;
+            }
+            let mut found: Option<PathBuf> = None;
+            for key in import_match_keys(&item.title) {
+                if let Some((_, path)) = covers.get(&key) {
+                    found = Some(path.clone());
+                    break;
+                }
+            }
+            let Some(path) = found else {
+                continue;
+            };
+            matched += 1;
+            let Ok(bytes) = fs::read(&path) else {
+                skipped += 1;
+                continue;
+            };
+            if validate_cover_image(&bytes).is_err() {
+                skipped += 1;
+                continue;
+            }
+            match self.set_item_meta(
+                &item.content_hash,
+                &item.description,
+                Some(Some(bytes)),
+                secret,
+            ) {
+                Ok(_) => applied += 1,
+                Err(_) => skipped += 1,
+            }
+            if let Ok(mut state) = self.covers_reapply.lock() {
+                state.matched = matched;
+                state.applied = applied;
+                state.skipped = skipped;
+            }
+        }
+        if applied > 0 {
+            self.publish_board_now(secret);
+        }
+        Ok(())
+    }
+
     /// Importação em lote em segundo plano, com progresso consultável.
     /// Modo original por padrão (sem duplicar GBs); duplicar é opção.
     /// Um item que falha não para os outros; duplicado (mesmo conteúdo
@@ -9829,35 +10274,50 @@ impl LocalControl {
         // naquele PC naquele momento, e a contagem divergia entre
         // PCs. Republicação nova (depois da lápide) volta a aparecer.
         if let Ok(records) = self.catalog_records.lock() {
+            // Indices numa passada: exclusao em massa (milhares de
+            // lapides x dezenas de milhares de registros) nao pode
+            // varrer o catalogo inteiro pra cada lapide.
+            let mut titles_by_hash: std::collections::HashMap<String, Vec<String>> =
+                std::collections::HashMap::new();
+            let mut by_title: std::collections::HashMap<String, Vec<usize>> =
+                std::collections::HashMap::new();
+            for (at, item) in records.iter().enumerate() {
+                let title = item.record.title.trim().to_lowercase();
+                titles_by_hash
+                    .entry(item.record.content_hash.clone())
+                    .or_default()
+                    .push(title.clone());
+                by_title.entry(title).or_default().push(at);
+            }
             for tombstone in &authorized {
-                let titles: Vec<String> = records
-                    .iter()
-                    .filter(|item| item.record.content_hash == tombstone.content_hash)
-                    .map(|item| item.record.title.trim().to_lowercase())
-                    .collect();
-                if titles.is_empty() {
+                let Some(titles) = titles_by_hash.get(&tombstone.content_hash) else {
                     continue;
-                }
+                };
                 let dead_originals: Vec<String> = originals
                     .get(&tombstone.content_hash)
                     .map(|(_, publishers)| publishers.clone())
                     .unwrap_or_else(|| vec![tombstone.signer.clone()]);
-                for item in records.iter() {
-                    if hidden.contains(&item.record.content_hash)
-                        || !titles.contains(&item.record.title.trim().to_lowercase())
-                        || item.record.updated_at > tombstone.created_at
-                    {
+                for title in titles {
+                    let Some(candidates) = by_title.get(title) else {
                         continue;
-                    }
-                    let twin_originals = originals
-                        .get(&item.record.content_hash)
-                        .map(|(_, publishers)| publishers.clone())
-                        .unwrap_or_default();
-                    if twin_originals
-                        .iter()
-                        .any(|key| dead_originals.contains(key))
-                    {
-                        hidden.insert(item.record.content_hash.clone());
+                    };
+                    for at in candidates {
+                        let item = &records[*at];
+                        if hidden.contains(&item.record.content_hash)
+                            || item.record.updated_at > tombstone.created_at
+                        {
+                            continue;
+                        }
+                        let twin_originals = originals
+                            .get(&item.record.content_hash)
+                            .map(|(_, publishers)| publishers.as_slice())
+                            .unwrap_or(&[]);
+                        if twin_originals
+                            .iter()
+                            .any(|key| dead_originals.contains(key))
+                        {
+                            hidden.insert(item.record.content_hash.clone());
+                        }
                     }
                 }
             }
@@ -15205,7 +15665,28 @@ struct VitrineSummary {
     issued_at: u64,
     expires_at: u64,
     items: Vec<VitrineItem>,
+    // Paginacao sem teto de catalogo: loja inteira em paginas por
+    // bucket de hash. page/pages/manifest fora do payload assinado
+    // (compatibilidade); itens continuam assinados um a um no
+    // payload da pagina, e o manifesto so lista ids de paginas do
+    // fundador pra pagina velha nao ressuscitar item apagado.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    page: usize,
+    #[serde(default, skip_serializing_if = "is_one_usize")]
+    pages: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    manifest: Vec<String>,
     signature: String,
+}
+
+fn is_zero_usize(value: &usize) -> bool {
+    *value == 0
+}
+fn is_one_usize(value: &usize) -> bool {
+    *value <= 1
+}
+fn bucket_of(content_hash: &str) -> usize {
+    usize::from_str_radix(content_hash.get(..2).unwrap_or("0"), 16).unwrap_or(0)
 }
 
 /// Id do resumo no quadro: hash próprio, NÃO é o node_id (não liga
@@ -15272,6 +15753,13 @@ fn vitrine_items_fingerprint(items: &[VitrineItem]) -> String {
     hex_hash(hash(lines.join("\n").as_bytes()))
 }
 
+fn sign_vitrine_summary(identity: &NodeIdentity, summary: &mut VitrineSummary) -> Result<()> {
+    let secret = decode_hash(&identity.secret, "secret")?;
+    let signing_key = SigningKey::from_bytes(&secret);
+    summary.signature = hex::encode(signing_key.sign(&vitrine_payload(summary)).to_bytes());
+    Ok(())
+}
+
 fn make_vitrine_summary(
     identity: &NodeIdentity,
     items: Vec<VitrineItem>,
@@ -15283,12 +15771,72 @@ fn make_vitrine_summary(
         issued_at: now,
         expires_at: now + VITRINE_TTL_SECS,
         items: items.into_iter().take(VITRINE_MAX_ITEMS).collect(),
+        page: 0,
+        pages: 1,
+        manifest: Vec::new(),
         signature: String::new(),
     };
-    let secret = decode_hash(&identity.secret, "secret")?;
-    let signing_key = SigningKey::from_bytes(&secret);
-    summary.signature = hex::encode(signing_key.sign(&vitrine_payload(&summary)).to_bytes());
+    sign_vitrine_summary(identity, &mut summary)?;
     Ok(summary)
+}
+
+/// Vitrine inteira paginada por bucket do hash (sem teto de
+/// catalogo): retorna (id no quadro, resumo assinado). O resumo no
+/// id legado leva o manifesto com todos os ids de pagina; bucket
+/// estavel faz item novo mexer so na pagina dele.
+fn make_vitrine_summaries(
+    identity: &NodeIdentity,
+    items: Vec<VitrineItem>,
+    now: u64,
+) -> Result<Vec<(String, VitrineSummary)>> {
+    let base_id = vitrine_id(&identity.public_key);
+    let mut buckets: std::collections::BTreeMap<usize, Vec<VitrineItem>> =
+        std::collections::BTreeMap::new();
+    for item in items {
+        buckets.entry(bucket_of(&item.hash)).or_default().push(item);
+    }
+    let mut pages: Vec<(String, Vec<VitrineItem>)> = Vec::new();
+    for (bucket, mut bucket_items) in buckets {
+        bucket_items.sort_by(|a, b| a.hash.cmp(&b.hash));
+        for (index, chunk) in bucket_items.chunks(VITRINE_MAX_ITEMS).enumerate() {
+            let id = if index == 0 {
+                format!("{base_id}-b{bucket:03}")
+            } else {
+                format!("{base_id}-b{bucket:03}-s{index}")
+            };
+            pages.push((id, chunk.to_vec()));
+        }
+    }
+    if pages.is_empty() {
+        return Ok(Vec::new());
+    }
+    let total = pages.len() + 1; // + manifesto no id legado
+    let mut manifest: Vec<String> = vec![base_id.clone()];
+    manifest.extend(pages.iter().map(|(id, _)| id.clone()));
+    let mut out: Vec<(String, VitrineSummary)> = Vec::new();
+    for (index, (id, chunk)) in pages.into_iter().enumerate() {
+        let mut summary = VitrineSummary {
+            version: "db-vitrine/1".into(),
+            public_key: identity.public_key.clone(),
+            issued_at: now,
+            expires_at: now + VITRINE_TTL_SECS,
+            items: chunk,
+            page: index + 1,
+            pages: total,
+            manifest: Vec::new(),
+            signature: String::new(),
+        };
+        sign_vitrine_summary(identity, &mut summary)?;
+        out.push((id, summary));
+    }
+    // Manifesto: mesmos itens da primeira pagina (deduplicado na
+    // pagina web) + lista de ids validos desta rodada.
+    let mut head = out[0].1.clone();
+    head.page = 0;
+    head.manifest = manifest;
+    sign_vitrine_summary(identity, &mut head)?;
+    out.insert(0, (base_id, head));
+    Ok(out)
 }
 
 fn validate_vitrine_summary(summary: &VitrineSummary, now: u64) -> Result<()> {
@@ -15296,6 +15844,12 @@ fn validate_vitrine_summary(summary: &VitrineSummary, now: u64) -> Result<()> {
         bail!("resumo de vitrine fora do formato");
     }
     if summary.items.len() > VITRINE_MAX_ITEMS
+        || summary.manifest.len() > 8192
+        || summary
+            .manifest
+            .iter()
+            .any(|id| id.len() > 160 || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+        || (summary.pages > 0 && summary.page >= summary.pages)
         || summary.expires_at <= now
         || summary.issued_at > now.saturating_add(60)
         || summary.expires_at.saturating_sub(summary.issued_at) > VITRINE_TTL_SECS + 86_400
@@ -15315,7 +15869,7 @@ fn validate_vitrine_summary(summary: &VitrineSummary, now: u64) -> Result<()> {
                 .rating_average
                 .is_some_and(|value| !(0.0..=5.0).contains(&value))
             || item.cover.as_ref().is_some_and(|cover| {
-                cover.len() > 70_000
+                cover.len() > 720_000
                     || !(cover.starts_with("data:image/png;base64,")
                         || cover.starts_with("data:image/jpeg;base64,")
                         || cover.starts_with("data:image/webp;base64,"))
@@ -15348,7 +15902,8 @@ fn validate_vitrine_summary(summary: &VitrineSummary, now: u64) -> Result<()> {
 // a do fundador oficial. Sem endereço IP nem caminho local no boletim.
 
 const BULLETIN_MAX_RECORDS: usize = 500;
-const BULLETIN_MAX_TOMBSTONES: usize = 500;
+// 5000: exclusao em massa de milhares de itens propaga num boletim so.
+const BULLETIN_MAX_TOMBSTONES: usize = 5000;
 const BULLETIN_MAX_METAS: usize = 100;
 const BULLETIN_COVER_BUDGET_BYTES: usize = 2 * 1024 * 1024;
 const BULLETIN_COVER_MAX_BYTES: usize = 512 * 1024;
@@ -15372,6 +15927,13 @@ struct CatalogBulletin {
     // em conexão direta — caso 3 Ninjas do Rafael.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     metas: Vec<SyncMeta>,
+    // Paginacao por bucket de hash: catalogo inteiro converge pelo
+    // quadro, sem teto de 500 itens. Fora do payload assinado
+    // (zerado antes de assinar/conferir) pra PC antigo aceitar.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    page: usize,
+    #[serde(default, skip_serializing_if = "is_one_usize")]
+    pages: usize,
     signature: String,
 }
 
@@ -15382,6 +15944,8 @@ fn bulletin_id(public_key: &str) -> String {
 fn bulletin_payload(bulletin: &CatalogBulletin) -> Vec<u8> {
     let mut unsigned = bulletin.clone();
     unsigned.signature.clear();
+    unsigned.page = 0;
+    unsigned.pages = 1;
     let mut text = format!(
         "DB-CATALOGO/1\n{}\n{}\n{}\n",
         bulletin.public_key, bulletin.issued_at, bulletin.expires_at
@@ -15393,54 +15957,175 @@ fn bulletin_payload(bulletin: &CatalogBulletin) -> Vec<u8> {
 fn make_catalog_bulletin(
     identity: &NodeIdentity,
     governance: Option<NetworkGovernance>,
+    records: Vec<CatalogRecord>,
+    tombstones: Vec<Tombstone>,
+    metas: Vec<SyncMeta>,
+    now: u64,
+) -> Result<CatalogBulletin> {
+    // Compatibilidade (testes/ataque): primeira pagina do boletim.
+    Ok(
+        make_catalog_bulletins(identity, governance, records, tombstones, metas, now)?
+            .into_iter()
+            .next()
+            .map(|(_, bulletin)| bulletin)
+            .unwrap_or(CatalogBulletin {
+                version: "db-catalogo/1".into(),
+                public_key: identity.public_key.clone(),
+                issued_at: now,
+                expires_at: now + BULLETIN_TTL_SECS,
+                governance: None,
+                records: Vec::new(),
+                tombstones: Vec::new(),
+                metas: Vec::new(),
+                page: 0,
+                pages: 1,
+                signature: String::new(),
+            }),
+    )
+}
+
+/// Boletim paginado por bucket do hash do conteudo: catalogo
+/// INTEIRO (54 mil+) converge pelo quadro, sem teto de itens.
+/// Cada pagina respeita os tetos anti-abuso por pagina (registros/
+/// metas/lapides/capas); bucket estavel faz item novo mexer so na
+/// pagina dele. Retorna (id no quadro, boletim assinado).
+fn make_catalog_bulletins(
+    identity: &NodeIdentity,
+    governance: Option<NetworkGovernance>,
     mut records: Vec<CatalogRecord>,
     mut tombstones: Vec<Tombstone>,
     mut metas: Vec<SyncMeta>,
     now: u64,
-) -> Result<CatalogBulletin> {
+) -> Result<Vec<(String, CatalogBulletin)>> {
     records.sort_by(|a, b| {
         a.content_hash
             .cmp(&b.content_hash)
             .then_with(|| a.publisher.cmp(&b.publisher))
     });
     records.dedup_by(|a, b| a.content_hash == b.content_hash && a.publisher == b.publisher);
-    // Teto do boletim: os mais novos primeiro, senão item recém
-    // importado numa coleção de 54 mil nunca chegava aos outros PCs
-    // pelo quadro (corte era por ordem de hash, arbitrário).
-    records.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-    records.truncate(BULLETIN_MAX_RECORDS);
     tombstones.sort_by(|a, b| a.tombstone_id.cmp(&b.tombstone_id));
     tombstones.dedup_by(|a, b| a.tombstone_id == b.tombstone_id);
-    tombstones.truncate(BULLETIN_MAX_TOMBSTONES);
     metas.sort_by(|a, b| a.record.content_hash.cmp(&b.record.content_hash));
     metas.dedup_by(|a, b| a.record.content_hash == b.record.content_hash);
-    // Orçamento de capas do boletim: capa grande demais fica pra
-    // sincronização direta, meta sem capa viaja sempre.
-    let mut cover_budget = BULLETIN_COVER_BUDGET_BYTES;
-    metas.retain_mut(|meta| {
-        if let Some(encoded) = &meta.cover_base64 {
-            let bytes = encoded.len() * 3 / 4;
-            if bytes > BULLETIN_COVER_MAX_BYTES || bytes > cover_budget {
-                return meta.record.cover_hash.is_none();
-            }
-            cover_budget -= bytes;
-        }
-        true
+    // Meta com capa gigante nao viaja com capa (fica pra sync
+    // direto); meta sem capa viaja sempre.
+    metas.retain(|meta| {
+        meta.cover_base64
+            .as_ref()
+            .is_none_or(|encoded| encoded.len() * 3 / 4 <= BULLETIN_COVER_MAX_BYTES)
+            || meta.record.cover_hash.is_none()
     });
-    metas.truncate(BULLETIN_MAX_METAS);
-    let mut bulletin = CatalogBulletin {
-        version: "db-catalogo/1".into(),
-        public_key: identity.public_key.clone(),
-        issued_at: now,
-        expires_at: now + BULLETIN_TTL_SECS,
-        governance: governance.filter(|gov| !is_official_placeholder(gov)),
-        records,
-        tombstones,
-        metas,
-        signature: String::new(),
-    };
-    bulletin.signature = sign_with(&identity.secret, &bulletin_payload(&bulletin))?;
-    Ok(bulletin)
+    let governance = governance.filter(|gov| !is_official_placeholder(gov));
+    let base_id = bulletin_id(&identity.public_key);
+    let mut record_buckets: std::collections::BTreeMap<usize, Vec<CatalogRecord>> =
+        std::collections::BTreeMap::new();
+    for record in records {
+        record_buckets
+            .entry(bucket_of(&record.content_hash))
+            .or_default()
+            .push(record);
+    }
+    let mut meta_buckets: std::collections::BTreeMap<usize, Vec<SyncMeta>> =
+        std::collections::BTreeMap::new();
+    for meta in metas {
+        meta_buckets
+            .entry(bucket_of(&meta.record.content_hash))
+            .or_default()
+            .push(meta);
+    }
+    let mut tomb_buckets: std::collections::BTreeMap<usize, Vec<Tombstone>> =
+        std::collections::BTreeMap::new();
+    for tombstone in tombstones {
+        tomb_buckets
+            .entry(bucket_of(&tombstone.content_hash))
+            .or_default()
+            .push(tombstone);
+    }
+    let mut buckets: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+    buckets.extend(record_buckets.keys().copied());
+    buckets.extend(meta_buckets.keys().copied());
+    buckets.extend(tomb_buckets.keys().copied());
+    if buckets.is_empty() {
+        buckets.insert(0);
+    }
+    // Primeira passada: monta as paginas de cada bucket.
+    let mut raw_pages: Vec<(String, Vec<CatalogRecord>, Vec<Tombstone>, Vec<SyncMeta>)> =
+        Vec::new();
+    for bucket in buckets {
+        let bucket_records = record_buckets.remove(&bucket).unwrap_or_default();
+        let bucket_tombs = tomb_buckets.remove(&bucket).unwrap_or_default();
+        let bucket_metas = meta_buckets.remove(&bucket).unwrap_or_default();
+        // Metas em lotes por contagem E bytes de capa da pagina.
+        let mut meta_chunks: Vec<Vec<SyncMeta>> = Vec::new();
+        let mut current: Vec<SyncMeta> = Vec::new();
+        let mut current_bytes = 0usize;
+        for meta in bucket_metas {
+            let bytes = meta
+                .cover_base64
+                .as_ref()
+                .map(|encoded| encoded.len() * 3 / 4)
+                .unwrap_or(0);
+            if !current.is_empty()
+                && (current.len() >= BULLETIN_MAX_METAS
+                    || current_bytes + bytes > BULLETIN_COVER_BUDGET_BYTES)
+            {
+                meta_chunks.push(std::mem::take(&mut current));
+                current_bytes = 0;
+            }
+            current_bytes += bytes;
+            current.push(meta);
+        }
+        if !current.is_empty() {
+            meta_chunks.push(current);
+        }
+        let record_chunks: Vec<&[CatalogRecord]> =
+            bucket_records.chunks(BULLETIN_MAX_RECORDS).collect();
+        let tomb_chunks: Vec<&[Tombstone]> = bucket_tombs.chunks(BULLETIN_MAX_TOMBSTONES).collect();
+        let page_count = record_chunks
+            .len()
+            .max(meta_chunks.len())
+            .max(tomb_chunks.len())
+            .max(1);
+        for index in 0..page_count {
+            let id = if index == 0 {
+                format!("{base_id}-b{bucket:03}")
+            } else {
+                format!("{base_id}-b{bucket:03}-s{index}")
+            };
+            raw_pages.push((
+                id,
+                record_chunks
+                    .get(index)
+                    .map(|c| c.to_vec())
+                    .unwrap_or_default(),
+                tomb_chunks
+                    .get(index)
+                    .map(|c| c.to_vec())
+                    .unwrap_or_default(),
+                meta_chunks.get(index).cloned().unwrap_or_default(),
+            ));
+        }
+    }
+    let total = raw_pages.len();
+    let mut out = Vec::new();
+    for (index, (id, page_records, page_tombs, page_metas)) in raw_pages.into_iter().enumerate() {
+        let mut bulletin = CatalogBulletin {
+            version: "db-catalogo/1".into(),
+            public_key: identity.public_key.clone(),
+            issued_at: now,
+            expires_at: now + BULLETIN_TTL_SECS,
+            governance: governance.clone(),
+            records: page_records,
+            tombstones: page_tombs,
+            metas: page_metas,
+            page: index,
+            pages: total,
+            signature: String::new(),
+        };
+        bulletin.signature = sign_with(&identity.secret, &bulletin_payload(&bulletin))?;
+        out.push((id, bulletin));
+    }
+    Ok(out)
 }
 
 fn validate_catalog_bulletin(bulletin: &CatalogBulletin, now: u64) -> Result<()> {
@@ -15453,6 +16138,8 @@ fn validate_catalog_bulletin(bulletin: &CatalogBulletin, now: u64) -> Result<()>
                 .as_ref()
                 .is_some_and(|c| c.len() > 720_000)
         })
+        || (bulletin.pages > 0 && bulletin.page >= bulletin.pages)
+        || bulletin.pages > 100_000
         || bulletin.expires_at <= now
         || bulletin.issued_at > now.saturating_add(60)
         || bulletin.expires_at.saturating_sub(bulletin.issued_at) > BULLETIN_TTL_SECS + 3600
@@ -15479,28 +16166,35 @@ fn vitrine_items_from_catalog<F>(catalog: &[CatalogItem], cover_lookup: F) -> Ve
 where
     F: Fn(&str) -> Option<(Vec<u8>, String)>,
 {
+    // Sem teto de catalogo: todos os itens entram, paginados por
+    // bucket depois. Orcamento de capa por bucket (pagina), nao
+    // global: colecao de 54 mil nao fica so com as primeiras capas.
     let mut sorted: Vec<&CatalogItem> = catalog.iter().collect();
     sorted.sort_by(|a, b| {
-        b.downloads
-            .cmp(&a.downloads)
+        bucket_of(&a.content_hash)
+            .cmp(&bucket_of(&b.content_hash))
+            .then_with(|| b.downloads.cmp(&a.downloads))
             .then_with(|| a.title.cmp(&b.title))
     });
-    let mut cover_budget = VITRINE_COVER_BUDGET_BYTES;
+    let mut cover_budgets: std::collections::HashMap<usize, usize> =
+        std::collections::HashMap::new();
     sorted
         .into_iter()
-        .take(VITRINE_MAX_ITEMS)
         .map(|item| {
+            let cover_budget = cover_budgets
+                .entry(bucket_of(&item.content_hash))
+                .or_insert(VITRINE_COVER_BUDGET_BYTES);
             let cover = if item.cover_hash.is_some() {
                 cover_lookup(&item.content_hash).and_then(|(bytes, media)| {
                     // Capa só com magic bytes conferidos de novo aqui:
                     // disfarçada de imagem não entra na vitrine.
                     if bytes.len() > VITRINE_COVER_MAX_BYTES
-                        || bytes.len() > cover_budget
+                        || bytes.len() > *cover_budget
                         || validate_cover_image(&bytes).ok() != Some(media.as_str())
                     {
                         return None;
                     }
-                    cover_budget -= bytes.len();
+                    *cover_budget -= bytes.len();
                     Some(format!("data:{media};base64,{}", base64_encode(&bytes)))
                 })
             } else {
@@ -15547,6 +16241,31 @@ fn firebase_put_json(base: &str, path: &str, payload: &serde_json::Value) -> boo
         }
         Err(_) => false,
     }
+}
+
+/// Publica paginas em paralelo (8 por vez): catalogo paginado de
+/// 54 mil itens nao pode esperar PUT sequencial pagina a pagina.
+fn firebase_put_pages(base: &str, pages: &[(String, serde_json::Value)]) -> Vec<bool> {
+    let mut results = vec![false; pages.len()];
+    std::thread::scope(|scope| {
+        let mut handles: Vec<std::thread::ScopedJoinHandle<'_, (usize, bool)>> = Vec::new();
+        for (index, (path, payload)) in pages.iter().enumerate() {
+            if handles.len() >= 8 {
+                let (done_index, ok) = handles.remove(0).join().unwrap_or((usize::MAX, false));
+                if done_index < results.len() {
+                    results[done_index] = ok;
+                }
+            }
+            handles.push(scope.spawn(move || (index, firebase_put_json(base, path, payload))));
+        }
+        for handle in handles {
+            let (done_index, ok) = handle.join().unwrap_or((usize::MAX, false));
+            if done_index < results.len() {
+                results[done_index] = ok;
+            }
+        }
+    });
+    results
 }
 
 fn firebase_delete(base: &str, path: &str) -> bool {
@@ -21787,7 +22506,7 @@ impl LocalControl {
                         .tombstones
                         .iter()
                         .filter(|tombstone| missing("t", &tombstone.tombstone_id))
-                        .take(SYNC_MAX_PROPOSALS)
+                        .take(500_000)
                         .cloned()
                         .collect();
                     admin.categories = state
@@ -22090,20 +22809,41 @@ impl LocalControl {
             // recusava o pacote inteiro da administração — o catálogo
             // convergia, mas a exclusão não, e a loja ficava com
             // contagem diferente em cada PC (4 no ADM, 6 nos outros).
-            for tombstone in remote.tombstones.iter().take(SYNC_MAX_PROPOSALS) {
-                if verify_tombstone(tombstone).is_err() {
-                    report.invalid += 1;
-                    continue;
+            {
+                // Indice: exclusao em massa de dezenas de milhares
+                // nao pode custar O(n^2) na fusao.
+                let mut known: std::collections::HashSet<String> = state
+                    .tombstones
+                    .iter()
+                    .map(|item| item.tombstone_id.clone())
+                    .collect();
+                let mut signer_counts: std::collections::HashMap<String, usize> =
+                    std::collections::HashMap::new();
+                for item in &state.tombstones {
+                    *signer_counts.entry(item.signer.clone()).or_default() += 1;
                 }
-                if state.tombstones.len() < 5000
-                    && tombstone_signer_quota_ok(state, tombstone)
-                    && !state
-                        .tombstones
-                        .iter()
-                        .any(|item| item.tombstone_id == tombstone.tombstone_id)
-                {
-                    state.tombstones.push(tombstone.clone());
-                    report.tombstones += 1;
+                for tombstone in remote.tombstones.iter().take(500_000) {
+                    if known.contains(&tombstone.tombstone_id) {
+                        continue;
+                    }
+                    if verify_tombstone(tombstone).is_err() {
+                        report.invalid += 1;
+                        continue;
+                    }
+                    let is_admin = tombstone.signer == state.governance.master_public_key
+                        || state
+                            .governance
+                            .council
+                            .iter()
+                            .any(|member| member.public_key == tombstone.signer);
+                    let quota_ok = is_admin
+                        || signer_counts.get(&tombstone.signer).copied().unwrap_or(0) < 100;
+                    if state.tombstones.len() < 500_000 && quota_ok {
+                        known.insert(tombstone.tombstone_id.clone());
+                        *signer_counts.entry(tombstone.signer.clone()).or_default() += 1;
+                        state.tombstones.push(tombstone.clone());
+                        report.tombstones += 1;
+                    }
                 }
             }
             if let Some(governance) = &remote.governance {
@@ -22314,28 +23054,39 @@ impl LocalControl {
                     state.history.push(decision);
                 }
             }
-            for tombstone in remote.tombstones.into_iter().take(SYNC_MAX_PROPOSALS) {
-                // Vale tombstone de ADM/fundador OU de quem publicou o
-                // item originalmente (dono apagando o que é dele).
-                // Guarda toda lápide com assinatura válida, mesmo sem
-                // autorização conhecida AINDA: ela pode ter chegado
-                // antes do catálogo que prova quem é o dono (inclusive
-                // no mesmo pacote — governança junta antes do catálogo).
-                // Quem decide se ela vale é tombstoned_hashes(), na
-                // hora de usar; lápide de estranho fica inerte.
-                if verify_tombstone(&tombstone).is_err() {
-                    report.invalid += 1;
-                    continue;
+            {
+                let mut known: std::collections::HashSet<String> = state
+                    .tombstones
+                    .iter()
+                    .map(|item| item.tombstone_id.clone())
+                    .collect();
+                let mut signer_counts: std::collections::HashMap<String, usize> =
+                    std::collections::HashMap::new();
+                for item in &state.tombstones {
+                    *signer_counts.entry(item.signer.clone()).or_default() += 1;
                 }
-                if state.tombstones.len() < 5000
-                    && tombstone_signer_quota_ok(state, &tombstone)
-                    && !state
-                        .tombstones
-                        .iter()
-                        .any(|item| item.tombstone_id == tombstone.tombstone_id)
-                {
-                    state.tombstones.push(tombstone);
-                    report.tombstones += 1;
+                for tombstone in remote.tombstones.into_iter().take(500_000) {
+                    if known.contains(&tombstone.tombstone_id) {
+                        continue;
+                    }
+                    if verify_tombstone(&tombstone).is_err() {
+                        report.invalid += 1;
+                        continue;
+                    }
+                    let is_admin = tombstone.signer == state.governance.master_public_key
+                        || state
+                            .governance
+                            .council
+                            .iter()
+                            .any(|member| member.public_key == tombstone.signer);
+                    let quota_ok = is_admin
+                        || signer_counts.get(&tombstone.signer).copied().unwrap_or(0) < 100;
+                    if state.tombstones.len() < 500_000 && quota_ok {
+                        known.insert(tombstone.tombstone_id.clone());
+                        *signer_counts.entry(tombstone.signer.clone()).or_default() += 1;
+                        state.tombstones.push(tombstone);
+                        report.tombstones += 1;
+                    }
                 }
             }
             // Categorias aprovadas: só entra a que tem proposta aplicada
@@ -22555,7 +23306,9 @@ impl LocalControl {
                 })
                 .collect();
             let quarantined = self.quarantined_hashes();
-            for record in bundle.catalog.into_iter().take(SYNC_MAX_CATALOG) {
+            // Sem teto pratico: boletim paginado agrupa o catalogo inteiro
+            // (pacote direto ja e limitado por bytes na rede).
+            for record in bundle.catalog.into_iter().take(500_000) {
                 if quarantined.contains(&record.content_hash) {
                     continue;
                 }
@@ -22616,7 +23369,7 @@ impl LocalControl {
         }
         self.persist_catalog_records();
         // Capas/descrições (revisão maior do mesmo publicador vence).
-        for meta in bundle.metas.into_iter().take(100) {
+        for meta in bundle.metas.into_iter().take(500_000) {
             let cover = match &meta.cover_base64 {
                 Some(encoded) => match base64_decode(encoded) {
                     Ok(bytes) => Some(bytes),
@@ -28342,11 +29095,29 @@ fn serve_connection(
             ("GET", "/local/v1/catalog") => {
                 // Catálogo da tela: com can_delete/can_edit_meta do
                 // dono/ADM. A API pública continua zerando as flags.
-                let _ = control.ensure_admin(secret);
-                let body = serde_json::to_vec(&CatalogResponse {
-                    scope: "connected-node".to_string(),
-                    items: control.catalog_items(),
-                })?;
+                // Cache de 2s: abertura/refresh nao empilha computacao
+                // de catalogo gigante (dash travando carregando).
+                let cached = control
+                    .catalog_cache
+                    .lock()
+                    .ok()
+                    .and_then(|cache| cache.clone())
+                    .filter(|(at, _)| now_millis().saturating_sub(*at) < 2000)
+                    .map(|(_, body)| body);
+                let body = match cached {
+                    Some(body) => body,
+                    None => {
+                        let _ = control.ensure_admin(secret);
+                        let body = serde_json::to_vec(&CatalogResponse {
+                            scope: "connected-node".to_string(),
+                            items: control.catalog_items(),
+                        })?;
+                        if let Ok(mut cache) = control.catalog_cache.lock() {
+                            *cache = Some((now_millis(), body.clone()));
+                        }
+                        body
+                    }
+                };
                 local_http_response(&mut stream, "200 OK", "application/json", &body, origin)
             }
             ("GET", "/local/v1/categories") => {
@@ -29213,6 +29984,40 @@ fn serve_connection(
             }
             ("GET", "/local/v1/import/preview/status") => {
                 local_json(&mut stream, control.import_preview_status(), origin)
+            }
+            ("POST", "/local/v1/covers/reapply") => {
+                let length = content_length.unwrap_or(0) as usize;
+                let body = read_exact_body(&mut stream, &initial_body, length, 16 * 1024)?;
+                let request: serde_json::Value =
+                    serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+                let path = request
+                    .get("path")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if path.is_empty() {
+                    local_error(
+                        &mut stream,
+                        "400 Bad Request",
+                        "aponte a pasta de fotos",
+                        origin,
+                    )
+                } else {
+                    let path = normalize_manual_path(&path);
+                    match control.start_covers_reapply(&path, secret) {
+                        Ok(status) => local_json(&mut stream, status, origin),
+                        Err(error) => local_error(
+                            &mut stream,
+                            "400 Bad Request",
+                            &format!("{error:#}"),
+                            origin,
+                        ),
+                    }
+                }
+            }
+            ("GET", "/local/v1/covers/reapply/status") => {
+                local_json(&mut stream, control.covers_reapply_status(), origin)
             }
             ("POST", "/local/v1/folder-index") => {
                 // Ver dentro da pasta antes de baixar: lista conferida
@@ -30585,6 +31390,20 @@ fn serve_with_listener(
                 let _ = control.sync_known_peers(&secret);
             }));
             thread::sleep(std::time::Duration::from_secs(45));
+        });
+    }
+    // Boletins do quadro a cada 15s, em thread propria: exclusao/
+    // item novo reflete em segundos, sem esperar a rodada completa
+    // de sincronizacao (15s + rodada + 45s de pausa).
+    {
+        let control = Arc::clone(&control);
+        let secret = secret.clone();
+        thread::spawn(move || loop {
+            thread::sleep(std::time::Duration::from_secs(15));
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                DEFER_PERSIST.with(|flag| flag.set(false));
+                let _ = control.merge_board_bulletins(&secret);
+            }));
         });
     }
     // Caixa de recados do furo: a cada poucos segundos vê se algum
@@ -39416,7 +40235,11 @@ mod tests {
         assert!(validate_vitrine_summary(&summary, now + VITRINE_TTL_SECS + 1).is_err());
         item.title = "x".repeat(201);
         let big = vitrine_items_from_catalog(&vec![item.clone(); VITRINE_MAX_ITEMS + 5], |_| None);
-        assert!(big.len() <= VITRINE_MAX_ITEMS);
+        assert_eq!(
+            big.len(),
+            VITRINE_MAX_ITEMS + 5,
+            "vitrine sem teto de catalogo"
+        );
         assert!(big[0].title.chars().count() <= 200);
         // Loja e vitrine têm que bater (Rafael: loja 4, vitrine 3):
         // pasta gigante, item sem capa e descrição longa não caem.
@@ -41223,7 +42046,7 @@ mod tests {
                 .as_ref()
                 .map(|state| (Some(state.governance.clone()), state.tombstones.clone()))
                 .unwrap_or((None, Vec::new()));
-            make_catalog_bulletin(
+            make_catalog_bulletins(
                 identity,
                 governance,
                 records,
@@ -41232,14 +42055,15 @@ mod tests {
                 now_secs(),
             )
             .unwrap()
+            .into_iter()
+            .map(|(_, bulletin)| bulletin)
+            .collect::<Vec<_>>()
         };
         // Rodadas só pelo quadro (boletins), sem sync direto.
         for _ in 0..2 {
-            let bulletins = vec![
-                bulletin_of(&a, &adm),
-                bulletin_of(&b, &pc_teste),
-                bulletin_of(&c, &terceiro),
-            ];
+            let mut bulletins = bulletin_of(&a, &adm);
+            bulletins.extend(bulletin_of(&b, &pc_teste));
+            bulletins.extend(bulletin_of(&c, &terceiro));
             for (control, secret) in [
                 (&a, &adm.secret),
                 (&b, &pc_teste.secret),
@@ -41274,7 +42098,7 @@ mod tests {
 
         // Ataques pelo quadro:
         // 1) Boletim velho/vencido com item ressuscitado: ignorado.
-        let mut stale = bulletin_of(&a, &adm);
+        let mut stale = bulletin_of(&a, &adm).into_iter().next().unwrap();
         stale.issued_at = now_secs() - BULLETIN_TTL_SECS - 100;
         stale.expires_at = now_secs() - 10;
         stale.signature = sign_with(&adm.secret, &bulletin_payload(&stale)).unwrap();
@@ -41316,7 +42140,7 @@ mod tests {
         let view = b.admin_view(&pc_teste.secret).unwrap();
         assert_eq!(view["master_code"], nick_code(&adm.public_key));
         // 3) Boletim adulterado depois de assinado: recusado inteiro.
-        let mut tampered = bulletin_of(&a, &adm);
+        let mut tampered = bulletin_of(&a, &adm).into_iter().next().unwrap();
         tampered.records.clear();
         assert!(validate_catalog_bulletin(&tampered, now_secs()).is_err());
         // Exclusão em massa do ADM propaga pelo boletim; comum não exclui.
@@ -41331,11 +42155,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(res["deleted_count"], 2);
-        b.merge_bulletins(
-            vec![bulletin_of(&a, &adm)],
-            &adm.public_key,
-            &pc_teste.secret,
-        );
+        b.merge_bulletins(bulletin_of(&a, &adm), &adm.public_key, &pc_teste.secret);
         assert_eq!(hashes(&a), hashes(&b), "exclusão em massa convergiu");
         assert_eq!(hashes(&a).len(), 2);
 
@@ -41350,7 +42170,7 @@ mod tests {
             .push(replica_test_record(&pc_teste, &novo, ""));
         // Terceiro só fala com o pc teste (fundador desligado).
         c.merge_bulletins(
-            vec![bulletin_of(&b, &pc_teste)],
+            bulletin_of(&b, &pc_teste),
             &adm.public_key,
             &terceiro.secret,
         );
@@ -41369,12 +42189,184 @@ mod tests {
             assert_ne!(view["role"], "master", "ninguém vira fundador");
         }
         // Fundador volta: funde o boletim do pc teste e iguala.
-        a.merge_bulletins(
-            vec![bulletin_of(&b, &pc_teste)],
-            &adm.public_key,
-            &adm.secret,
-        );
+        a.merge_bulletins(bulletin_of(&b, &pc_teste), &adm.public_key, &adm.secret);
         assert_eq!(hashes(&a), hashes(&b), "fundador voltou e igualou");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[test]
+    fn covers_reapply_retrobat_photos_folder_and_normalized_names() {
+        // Caso Rafael: roms de um lado, fotos do outro (RetroBat),
+        // nome com regiao na ROM e sufixo -image na foto. Importacao
+        // casa, e reaplicar em massa nos ja importados sem capa
+        // tambem, sem reimportar.
+        assert_eq!(
+            normalize_match_key("Game (USA) (En,Fr).sfc"),
+            normalize_match_key("Game-image.png")
+        );
+        assert_eq!(
+            normalize_match_key("Ação Total [Europe].zip"),
+            normalize_match_key("Acao Total.jpg")
+        );
+        let root = std::env::temp_dir().join(format!(
+            "db-covers-retrobat-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let roms = root.join("RetroBat").join("roms").join("snes");
+        let fotos = root
+            .join("RetroBat")
+            .join("fotos")
+            .join("snes")
+            .join("images");
+        fs::create_dir_all(&roms).unwrap();
+        fs::create_dir_all(&fotos).unwrap();
+        fs::write(roms.join("3 Ninjas Kick Back (USA).sfc"), b"rom ninjas").unwrap();
+        fs::write(fotos.join("3 Ninjas Kick Back-image.png"), tiny_png()).unwrap();
+        // Importacao apontando a raiz RetroBat casa a capa separada.
+        let scan = scan_import_folder(&root.join("RetroBat")).unwrap();
+        assert_eq!(scan.covers_matched, 1, "capa da pasta de fotos casa");
+        // Ja importado sem capa: reaplicar apontando so as fotos.
+        let manifest = manifest_from_bytes("3 Ninjas Kick Back (USA).sfc".into(), b"rom ninjas");
+        let owner = rendezvous_test_identity(0xd1);
+        let control = chat_test_control(&root, "dono", &owner, &manifest);
+        if let Ok(mut servers) = control.rendezvous_servers.lock() {
+            servers.clear();
+        }
+        assert!(control
+            .catalog_items()
+            .iter()
+            .all(|item| item.cover_hash.is_none()));
+        control
+            .run_covers_reapply(&root.join("RetroBat").join("fotos"), &owner.secret)
+            .unwrap();
+        let items = control.catalog_items();
+        assert!(
+            items.iter().any(|item| item.cover_hash.is_some()),
+            "capa reaplicada em massa sem reimportar"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn bulletin_pagination_converges_thousands_of_items() {
+        // Loja igual de verdade com colecao massiva: 6.000 itens no
+        // fundador convergem inteiros pros outros dois PCs so pelo
+        // boletim paginado (sem teto de 500), com capa, e exclusao
+        // em massa de 2.000 propaga igual. Vitrine idem: todas as
+        // paginas somam o catalogo inteiro.
+        let root = std::env::temp_dir().join(format!(
+            "db-bulletin-big-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let adm = rendezvous_test_identity(0xc1);
+        let pc2 = rendezvous_test_identity(0xc2);
+        let pc3 = rendezvous_test_identity(0xc3);
+        let seed = manifest_from_bytes("seed.sfc".into(), b"seed");
+        let a = chat_test_control(&root, "adm", &adm, &seed);
+        *a.official_founder.lock().unwrap() = adm.public_key.clone();
+        a.ensure_admin(&adm.secret).unwrap();
+        let b = chat_test_control(&root, "pc2", &pc2, &seed);
+        *b.official_founder.lock().unwrap() = adm.public_key.clone();
+        b.ensure_admin(&pc2.secret).unwrap();
+        let c = chat_test_control(&root, "pc3", &pc3, &seed);
+        *c.official_founder.lock().unwrap() = adm.public_key.clone();
+        c.ensure_admin(&pc3.secret).unwrap();
+        for node in [&a, &b, &c] {
+            if let Ok(mut servers) = node.rendezvous_servers.lock() {
+                servers.clear();
+            }
+        }
+        let total_items = 6000usize;
+        let mut hashes_all: Vec<String> = Vec::new();
+        {
+            let mut records = a.catalog_records.lock().unwrap();
+            for i in 0..total_items {
+                let manifest =
+                    manifest_from_bytes(format!("jogo-{i:05}.sfc"), format!("rom-{i}").as_bytes());
+                hashes_all.push(manifest.content_hash.clone());
+                records.push(replica_test_record(&adm, &manifest, ""));
+            }
+        }
+        a.set_item_meta(
+            &seed.content_hash,
+            "com capa",
+            Some(Some(test_png())),
+            &adm.secret,
+        )
+        .unwrap();
+        let bulletin_of = |control: &LocalControl, identity: &NodeIdentity| {
+            let records: Vec<CatalogRecord> = control
+                .catalog_records
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|item| item.record.clone())
+                .collect();
+            let (governance, tombstones) = control
+                .admin
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|state| (Some(state.governance.clone()), state.tombstones.clone()))
+                .unwrap_or((None, Vec::new()));
+            make_catalog_bulletins(
+                identity,
+                governance,
+                records,
+                tombstones,
+                control.bulletin_metas(&identity.secret),
+                now_secs(),
+            )
+            .unwrap()
+            .into_iter()
+            .map(|(_, bulletin)| bulletin)
+            .collect::<Vec<_>>()
+        };
+        let pages = bulletin_of(&a, &adm);
+        assert!(pages.len() > 10, "paginou: {} paginas", pages.len());
+        assert!(pages
+            .iter()
+            .all(|page| page.records.len() <= BULLETIN_MAX_RECORDS));
+        let count = |control: &LocalControl| control.catalog_items().len();
+        b.merge_bulletins(pages.clone(), &adm.public_key, &pc2.secret);
+        c.merge_bulletins(pages, &adm.public_key, &pc3.secret);
+        assert_eq!(count(&a), count(&b), "pc2 igual ao fundador");
+        assert_eq!(count(&b), count(&c), "pc3 igual tambem");
+        assert!(count(&b) >= total_items, "catalogo inteiro: {}", count(&b));
+        let covered = b
+            .catalog_items()
+            .into_iter()
+            .find(|item| item.content_hash == seed.content_hash)
+            .expect("item com capa");
+        assert!(covered.cover_url.is_some(), "capa viajou na paginacao");
+        // Vitrine paginada soma o catalogo inteiro.
+        let catalog = a.catalog_items();
+        let items = vitrine_items_from_catalog(&catalog, |hash| a.cover_bytes(hash));
+        assert_eq!(items.len(), catalog.len());
+        let summaries = make_vitrine_summaries(&adm, items, now_secs()).unwrap();
+        assert!(summaries.len() > 10);
+        assert!(!summaries[0].1.manifest.is_empty(), "manifesto presente");
+        let mut seen = std::collections::HashSet::new();
+        for (_, summary) in &summaries {
+            assert!(validate_vitrine_summary(summary, now_secs()).is_ok());
+            for item in &summary.items {
+                seen.insert(item.hash.clone());
+            }
+        }
+        assert_eq!(seen.len(), catalog.len(), "vitrine inteira, sem teto");
+        // Exclusao em massa de 2.000 propaga inteira pelo boletim.
+        let doomed: Vec<String> = hashes_all[..2000].to_vec();
+        a.delete_items_bulk(&doomed, false, &adm.secret).unwrap();
+        b.merge_bulletins(bulletin_of(&a, &adm), &adm.public_key, &pc2.secret);
+        c.merge_bulletins(bulletin_of(&a, &adm), &adm.public_key, &pc3.secret);
+        assert_eq!(count(&a), count(&b));
+        assert_eq!(count(&b), count(&c));
+        assert_eq!(count(&a), total_items + 1 - 2000);
         fs::remove_dir_all(root).unwrap();
     }
 

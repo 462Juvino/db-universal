@@ -671,6 +671,15 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0d1015;border:1px so
         <button id="importPreviewBtn" type="button">Ver prévia</button>
       </div>
       <div id="importPreview" style="margin-top:12px"></div>
+      <div style="margin-top:16px;border-top:1px solid var(--border,#333);padding-top:12px">
+        <b>Itens já importados sem capa?</b>
+        <p class="meta" style="margin:4px 0 10px">Aponte a pasta de fotos (ex.: a pasta de fotos do RetroBat) e o DB casa as capas em massa nos itens sem capa, pelo nome — sem reimportar nada.</p>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <input id="coversPath" type="text" placeholder="Ex.: F:\RetroBat\fotos" style="flex:1;min-width:240px" aria-label="Pasta de fotos">
+          <button id="coversReapplyBtn" type="button">Reaplicar capas em massa</button>
+        </div>
+        <p class="meta" id="coversStatus" style="margin-top:8px"></p>
+      </div>
       <div id="importRunBox" hidden style="margin-top:12px">
         <label style="display:block"><input type="radio" name="importMode" value="original" checked> <b>Usar os arquivos onde estão</b> — sem cópia, economiza disco (recomendado pra coleção grande).</label>
         <label style="display:block;margin-top:6px"><input type="radio" name="importMode" value="duplicate"> <b>Duplicar pro DB</b> — copia tudo pra dentro do DB; ocupa espaço em dobro.</label>
@@ -1020,7 +1029,7 @@ function rate(n){return bytes(n)+"/s"}
 function toast(msg){const t=$("#toast");t.textContent=msg;t.classList.add("show");clearTimeout(t._timer);t._timer=setTimeout(()=>t.classList.remove("show"),4200)}
 function notice(msg,kind=""){const n=$("#notice");n.textContent=msg;n.className="notice show "+kind}
 function hideNotice(){$("#notice").className="notice"}
-async function getJson(path){const r=await fetch(endpoint+path,{cache:"no-store",headers:{"X-DB-Local-Token":DB_LOCAL_TOKEN}});if(!r.ok)throw new Error("HTTP "+r.status);return r.json()}
+async function getJson(path){const ctl=new AbortController();const timer=setTimeout(()=>ctl.abort(),20000);try{const r=await fetch(endpoint+path,{cache:"no-store",signal:ctl.signal,headers:{"X-DB-Local-Token":DB_LOCAL_TOKEN}});if(!r.ok)throw new Error("HTTP "+r.status);return await r.json()}finally{clearTimeout(timer)}}
 async function localPost(path,body){const r=await fetch(endpoint+path,{method:"POST",headers:{"Content-Type":"application/json","X-DB-Local-Control":"1","X-DB-Local-Token":DB_LOCAL_TOKEN},body:body?JSON.stringify(body):undefined});const data=await r.json().catch(()=>({}));if(!r.ok)throw new Error(data.error||("HTTP "+r.status));return data}
 
 const kindIcons={
@@ -1906,14 +1915,17 @@ $("#proLeave").onclick=async()=>{
  catch(e){notice("Não consegui sair: "+e.message,"bad")}
 };
 
+let refreshing=false;
 async function refresh(showError=false){
+ if(refreshing)return;refreshing=true;
  const savedScroll=captureScroll();
  try{
-  const [catalog,status,credits,admin,chat,community]=await Promise.all([getJson("/local/v1/catalog"),getJson("/local/v1/status"),getJson("/local/v1/credits").catch(()=>null),getJson("/local/v1/admin").catch(()=>null),getJson("/local/v1/chat").catch(()=>null),getJson("/local/v1/community").catch(()=>null)]);
+  const [catalog,status,credits,admin,chat,community]=await Promise.all([getJson("/local/v1/catalog").catch(()=>null),getJson("/local/v1/status"),getJson("/local/v1/credits").catch(()=>null),getJson("/local/v1/admin").catch(()=>null),getJson("/local/v1/chat").catch(()=>null),getJson("/local/v1/community").catch(()=>null)]);
+  if(!catalog&&!items.length)notice("Carregando sua loja… coleção grande pode levar alguns segundos na primeira abertura.","");
   if(chat){chatData=chat;drawChat()}
   adminData=admin;drawAdmin();loadReplication();loadPro();
   const rb=$("#roleBadge");if(rb)rb.textContent=admin?(admin.my_role==="master"?"👑 Você é o ADM fundador":admin.my_role==="adm"?"🗳️ Você é ADM do conselho":"Usuário comum"):"";
-  items=Array.isArray(catalog.items)?catalog.items:[];localStatus=status;if(credits)creditInfo=credits;
+  if(catalog&&Array.isArray(catalog.items))items=catalog.items;localStatus=status;if(credits)creditInfo=credits;
   if(community)communityData=community;
   draw();drawStatus();drawCommunity();drawBackupBanner();hideNotice();
   if(credits){
@@ -1932,7 +1944,7 @@ async function refresh(showError=false){
   $("#pauseButton").disabled=true;
   if(showError||!items.length)notice("Não achei o DB Universal ligado neste computador. Abra o programa (ícone “Iniciar DB Universal”) e depois aperte Atualizar. Nenhum dado foi inventado aqui.","bad");
   if(!items.length){$("#catalog").innerHTML=`<div class="empty"><strong>O programa está desligado</strong>Abra o DB Universal e aperte Atualizar para ver seus arquivos.</div>`}
- }
+ }finally{refreshing=false}
 }
 $("#refresh").onclick=()=>refresh(true);
 let searchTimer=null;
@@ -2174,6 +2186,31 @@ function bindImport(){
  const pick=$("#importPick");if(!pick||pick._bound)return;pick._bound=true;
  pick.onclick=()=>importPreview("");
  $("#importPreviewBtn").onclick=()=>importPreview($("#importPath").value.trim());
+let coversPolling=false;
+async function coversPoll(){
+ if(coversPolling)return;coversPolling=true;
+ try{
+  for(let i=0;i<720;i++){
+   const s=await getJson("/local/v1/covers/reapply/status").catch(()=>null);
+   if(!s)break;
+   const box=$("#coversStatus");
+   if(s.running){if(box)box.textContent="Procurando fotos… "+s.scanned+" arquivo(s) vistos, "+s.applied+" capa(s) aplicadas."}
+   else if(s.finished){
+    if(box)box.textContent=s.error?("Não consegui: "+s.error):("Pronto ✓ "+s.applied+" capa(s) aplicadas em massa ("+s.matched+" casaram, "+s.skipped+" puladas). A loja já republicou.");
+    if(!s.error)refresh();
+    break;
+   }else break;
+   await new Promise(r=>setTimeout(r,1000));
+  }
+ }finally{coversPolling=false}
+}
+const coversBtn=$("#coversReapplyBtn");
+if(coversBtn)coversBtn.onclick=async()=>{
+ const path=$("#coversPath").value.trim();
+ if(!path){toast("Aponte a pasta de fotos primeiro.");return}
+ try{await localPost("/local/v1/covers/reapply",{path});$("#coversStatus").textContent="Procurando fotos…";coversPoll()}
+ catch(e){toast("Não consegui reaplicar: "+e.message)}
+};
  $("#importRunBtn").onclick=async()=>{
   if(importState.phase!=="preview"||!importState.data){toast("Veja a prévia primeiro.");return}
   const mode=document.querySelector('input[name="importMode"]:checked')?.value||"original";

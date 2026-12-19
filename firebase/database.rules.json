@@ -154,6 +154,18 @@
             }
           },
           ".validate": "!newData.hasChild('500')"
+        },
+        "page": {
+          ".validate": "newData.isNumber() && newData.val() >= 0 && newData.val() <= 100000"
+        },
+        "pages": {
+          ".validate": "newData.isNumber() && newData.val() >= 1 && newData.val() <= 100000"
+        },
+        "manifest": {
+          "$i": {
+            ".validate": "$i.matches(/^([0-9]|[1-9][0-9]|[1-9][0-9][0-9]|[1-7][0-9][0-9][0-9])$/) && newData.isString() && newData.val().length <= 160"
+          },
+          ".validate": "!newData.hasChild('8192')"
         }
       }
     },
@@ -266,7 +278,7 @@
             "$other": {
               ".validate": false
             },
-            ".validate": "$i.matches(/^([0-9]|[1-9][0-9]|[1-4][0-9][0-9])$/) && newData.hasChildren(['version','tombstone_id','policy_id','content_hash','reason','created_at','signer','signature'])",
+            ".validate": "$i.matches(/^([0-9]|[1-9][0-9]|[1-9][0-9][0-9]|[1-4][0-9][0-9][0-9])$/) && newData.hasChildren(['version','tombstone_id','policy_id','content_hash','reason','created_at','signer','signature'])",
             "version": {
               ".validate": "newData.isString() && newData.val() === 'db-tombstone/1'"
             },
@@ -292,7 +304,7 @@
               ".validate": "newData.isString() && newData.val().matches(/^[0-9a-f]{128}$/)"
             }
           },
-          ".validate": "!newData.hasChild('500')"
+          ".validate": "!newData.hasChild('5000')"
         },
         "metas": {
           "$i": {
@@ -311,6 +323,12 @@
             }
           },
           ".validate": "!newData.hasChild('100')"
+        },
+        "page": {
+          ".validate": "newData.isNumber() && newData.val() >= 0 && newData.val() <= 100000"
+        },
+        "pages": {
+          ".validate": "newData.isNumber() && newData.val() >= 1 && newData.val() <= 100000"
         }
       }
     }

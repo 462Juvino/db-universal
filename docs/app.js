@@ -14,7 +14,7 @@ const CACHE_KEY = "db-vitrine-catalogo-v2";
 const OFFICIAL_FOUNDER_PUBLIC_KEY =
   "2333605c11908a344ba1edbb25cb3881ace7a1238c9548605778bf591237b4b8";
 const MAX_ITEMS = 500;
-const MAX_SUMMARIES = 200;
+const MAX_SUMMARIES = 8192;
 const HEX64 = /^[0-9a-f]{64}$/;
 const HEX128 = /^[0-9a-f]{128}$/;
 const COVER_OK = /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/;
@@ -192,9 +192,12 @@ async function validSummary(raw, nowSecs) {
     if (!item) return null; // um item fora do formato derruba o resumo inteiro
     items.push(item);
   }
+  const manifest = Array.isArray(raw.manifest)
+    ? raw.manifest.filter((id) => typeof id === "string" && /^[A-Za-z0-9-]{1,160}$/.test(id)).slice(0, 8192)
+    : [];
   const summary = {
     public_key: raw.public_key, issued_at: raw.issued_at,
-    expires_at: raw.expires_at, items,
+    expires_at: raw.expires_at, items, manifest,
   };
   const payload = await summaryPayload(summary);
   const ok = await ed25519Verify(hexToBytes(raw.public_key), hexToBytes(raw.signature), payload);
@@ -202,20 +205,41 @@ async function validSummary(raw, nowSecs) {
 }
 async function mergeSummaries(board, nowSecs, officialKey) {
   const official = officialKey || OFFICIAL_FOUNDER_PUBLIC_KEY;
-  let best = null;
-  const entries = Object.values(board || {}).slice(0, MAX_SUMMARIES);
-  for (const raw of entries) {
+  const entries = Object.entries(board || {}).slice(0, MAX_SUMMARIES);
+  const valid = [];
+  for (const [id, raw] of entries) {
     if (!raw || raw.public_key !== official) continue;
     const summary = await validSummary(raw, nowSecs);
-    if (!summary) continue;
-    if (!best || summary.issued_at > best.issued_at) best = summary;
+    if (summary) valid.push({ id, summary });
   }
-  if (!best) return { items: [], updatedAt: 0 };
+  if (!valid.length) return { items: [], updatedAt: 0 };
+  // Loja inteira paginada: o resumo-manifesto do fundador lista os
+  // ids de pagina validos desta rodada. Pagina velha fora do
+  // manifesto nao ressuscita item apagado. Sem manifesto (versao
+  // antiga), vale o resumo mais novo, como antes.
+  const withManifest = valid
+    .filter((entry) => entry.summary.manifest && entry.summary.manifest.length)
+    .sort((a, b) => b.summary.issued_at - a.summary.issued_at);
+  let chosen;
+  let updatedAt;
+  if (withManifest.length) {
+    const allowed = new Set(withManifest[0].summary.manifest);
+    chosen = valid.filter((entry) => allowed.has(entry.id));
+    if (!chosen.length) chosen = [withManifest[0]];
+    updatedAt = withManifest[0].summary.issued_at;
+  } else {
+    const best = valid.sort((a, b) => b.summary.issued_at - a.summary.issued_at)[0];
+    chosen = [best];
+    updatedAt = best.summary.issued_at;
+  }
   const byHash = new Map();
-  for (const item of best.items) {
-    if (!byHash.has(item.hash)) byHash.set(item.hash, item);
+  for (const { summary } of chosen) {
+    for (const item of summary.items) {
+      const existing = byHash.get(item.hash);
+      if (!existing || (!existing.cover && item.cover)) byHash.set(item.hash, item);
+    }
   }
-  return { items: Array.from(byHash.values()), updatedAt: best.issued_at };
+  return { items: Array.from(byHash.values()), updatedAt };
 }
 
 /* ---------- Tela ---------- */
@@ -325,9 +349,34 @@ function showCatalog(items, updatedAt, offline) {
 }
 async function load() {
   try {
-    const response = await fetch(VITRINE_URL, { cache: "no-store" });
-    if (!response.ok) throw new Error("quadro respondeu " + response.status);
-    const board = await response.json();
+    // Manifesto primeiro (id legado do fundador), depois so as
+    // paginas listadas: catalogo de 54 mil nao baixa o quadro
+    // inteiro de uma vez nem traz pagina velha.
+    const base = VITRINE_URL.replace(/vitrine\.json$/, "vitrine/");
+    const headId = await sha256Hex("DB-VITRINE-ID/1\n" + OFFICIAL_FOUNDER_PUBLIC_KEY);
+    let board = null;
+    try {
+      const headResponse = await fetch(base + headId + ".json", { cache: "no-store" });
+      const head = headResponse.ok ? await headResponse.json() : null;
+      if (head && Array.isArray(head.manifest) && head.manifest.length) {
+        board = { [headId]: head };
+        const ids = head.manifest.filter((id) => id !== headId).slice(0, MAX_SUMMARIES);
+        for (let i = 0; i < ids.length; i += 16) {
+          await Promise.all(ids.slice(i, i + 16).map(async (id) => {
+            if (!/^[A-Za-z0-9-]{1,160}$/.test(id)) return;
+            try {
+              const r = await fetch(base + id + ".json", { cache: "no-store" });
+              if (r.ok) board[id] = await r.json();
+            } catch (_) { /* pagina faltando: resto da loja entra */ }
+          }));
+        }
+      }
+    } catch (_) { board = null; }
+    if (!board) {
+      const response = await fetch(VITRINE_URL, { cache: "no-store" });
+      if (!response.ok) throw new Error("quadro respondeu " + response.status);
+      board = await response.json();
+    }
     const merged = await mergeSummaries(board, Math.floor(Date.now() / 1000));
     if (!merged.items.length) throw new Error("nenhum resumo válido");
     try {
