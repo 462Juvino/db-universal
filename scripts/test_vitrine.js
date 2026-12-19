@@ -75,5 +75,18 @@ function assert(cond, label) {
   assert(css.includes("aspect-ratio:16/10"), "capa em proporção fixa");
   assert(css.includes("-webkit-line-clamp:2"), "título cortado em 2 linhas");
   assert(css.includes("-webkit-line-clamp:3"), "descrição cortada em 3 linhas");
+
+  // Vitrine é a loja oficial: só resumo do fundador oficial conta.
+  // Resumo assinado de outro PC (teste/hacker) não infla a contagem
+  // (caso 5 no celular contra 4 na loja) e duplicado não dobra.
+  assert(app.OFFICIAL_FOUNDER_PUBLIC_KEY ===
+    "2333605c11908a344ba1edbb25cb3881ace7a1238c9548605778bf591237b4b8",
+    "chave do fundador oficial embutida na página");
+  const board = { oficial: signed, teste: signed, hacker: forged };
+  const onlyOfficial = await app.mergeSummaries(board, 1797700000, signed.public_key);
+  assert(onlyOfficial.items.length === 1, "só o resumo do oficial entra, sem duplicar");
+  const noneOfficial = await app.mergeSummaries(board, 1797700000);
+  assert(noneOfficial.items.length === 0,
+    "resumo de não-fundador ignorado mesmo assinado de verdade");
   console.log("VITRINE_OK");
 })().catch((error) => { console.error(error.message); process.exit(1); });

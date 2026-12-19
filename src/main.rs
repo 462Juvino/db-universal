@@ -4970,6 +4970,9 @@ struct LocalControl {
     // Estado visível da vitrine (publicou quantos itens / falhou):
     // divergência loja×vitrine nunca pode ser silenciosa.
     vitrine_status: Mutex<String>,
+    bulletin_seen: Mutex<std::collections::HashMap<String, u64>>,
+    bulletin_last_hash: Mutex<String>,
+    bulletin_last_at: AtomicU64,
     // Presença anunciada no quadro de encontro (nunca silenciosa:
     // sucesso e falha viram estado visível na tela).
     presence_visible: AtomicBool,
@@ -5373,6 +5376,9 @@ impl LocalControl {
             vitrine_last_hash: Mutex::new(String::new()),
             vitrine_last_at: AtomicU64::new(0),
             vitrine_status: Mutex::new(String::new()),
+            bulletin_seen: Mutex::new(std::collections::HashMap::new()),
+            bulletin_last_hash: Mutex::new(String::new()),
+            bulletin_last_at: AtomicU64::new(0),
             presence_visible: AtomicBool::new(false),
             presence_attempted: AtomicBool::new(false),
             presence_last_ok: AtomicU64::new(0),
@@ -6367,6 +6373,33 @@ impl LocalControl {
         if !self.vitrine_enabled() || self.paused.load(Ordering::Relaxed) {
             return;
         }
+        if identity.public_key != self.official_founder_key() {
+            // Vitrine é a loja oficial: só o fundador publica o
+            // resumo. Resumo de outro PC (velho, de teste ou de
+            // hacker) ressuscitava item e inflava a contagem
+            // (5 no celular contra 4 na loja). Apaga o próprio uma
+            // vez e não publica mais.
+            let already = self
+                .vitrine_last_hash
+                .lock()
+                .map(|hash| *hash == "nao-fundador")
+                .unwrap_or(false);
+            if !already {
+                let id = vitrine_id(&identity.public_key);
+                for server in &self.rendezvous_servers_list() {
+                    if is_firebase_server(server) {
+                        let _ = firebase_delete(server, &format!("vitrine/{id}"));
+                    }
+                }
+                if let Ok(mut hash) = self.vitrine_last_hash.lock() {
+                    *hash = "nao-fundador".into();
+                }
+                if let Ok(mut status) = self.vitrine_status.lock() {
+                    *status = "vitrine é publicada pelo computador do ADM fundador".into();
+                }
+            }
+            return;
+        }
         let catalog = self.catalog_items();
         let items = vitrine_items_from_catalog(&catalog, |hash| self.cover_bytes(hash));
         let fingerprint = vitrine_items_fingerprint(&items);
@@ -6428,6 +6461,159 @@ impl LocalControl {
             }
             self.vitrine_last_at.store(now, Ordering::Relaxed);
         }
+    }
+
+    /// Publica o boletim de catálogo no quadro quando muda (ou a
+    /// cada 30 min). É o que faz a loja igualar mesmo quando a
+    /// conexão direta entre os PCs não abre.
+    fn maybe_publish_bulletin(&self, identity: &NodeIdentity, secret: &str) {
+        if self.paused.load(Ordering::Relaxed) {
+            return;
+        }
+        self.ensure_local_catalog_records(secret);
+        let _ = self.ensure_admin(secret);
+        let records: Vec<CatalogRecord> = self
+            .catalog_records
+            .lock()
+            .map(|records| records.iter().map(|item| item.record.clone()).collect())
+            .unwrap_or_default();
+        let (governance, tombstones) = self
+            .admin
+            .lock()
+            .ok()
+            .and_then(|admin| {
+                admin
+                    .as_ref()
+                    .map(|state| (Some(state.governance.clone()), state.tombstones.clone()))
+            })
+            .unwrap_or((None, Vec::new()));
+        let now = now_secs();
+        let Ok(bulletin) = make_catalog_bulletin(identity, governance, records, tombstones, now)
+        else {
+            return;
+        };
+        let fingerprint = hex_hash(hash(&bulletin_payload(&bulletin)));
+        let key = format!("boletim:{fingerprint}");
+        let unchanged = self
+            .vitrine_last_hash
+            .lock()
+            .map(|hash| *hash == key)
+            .unwrap_or(false);
+        if unchanged
+            && now.saturating_sub(self.bulletin_last_at.load(Ordering::Relaxed))
+                < BULLETIN_REPUBLISH_SECS
+        {
+            return;
+        }
+        let Ok(payload) = serde_json::to_value(&bulletin) else {
+            return;
+        };
+        let id = bulletin_id(&identity.public_key);
+        let mut published = false;
+        for server in &self.rendezvous_servers_list() {
+            if is_firebase_server(server)
+                && firebase_put_json(server, &format!("catalogo/{id}"), &payload)
+            {
+                published = true;
+            }
+        }
+        if published {
+            if let Ok(mut hash) = self.bulletin_last_hash.lock() {
+                *hash = key;
+            }
+            self.bulletin_last_at.store(now, Ordering::Relaxed);
+        }
+    }
+
+    /// Lê os boletins do quadro e funde com as mesmas regras da
+    /// sincronização direta. Fundador primeiro; boletim já visto
+    /// (mesmo issued_at) não refunde; teto de boletins por rodada.
+    fn merge_board_bulletins(&self, secret: &str) -> SyncReport {
+        let mut total = SyncReport::default();
+        if self.paused.load(Ordering::Relaxed) {
+            return total;
+        }
+        let official = self.official_founder_key();
+        for server in &self.rendezvous_servers_list() {
+            if !is_firebase_server(server) {
+                continue;
+            }
+            let url = format!("{}/catalogo.json", firebase_base(server));
+            let Ok(response) = firebase_agent(server)
+                .get(&url)
+                .timeout(std::time::Duration::from_secs(15))
+                .call()
+            else {
+                continue;
+            };
+            learn_clock_from_response(&response);
+            let Ok(body) = read_capped_string(response, 16 * 1024 * 1024) else {
+                continue;
+            };
+            let Ok(board) =
+                serde_json::from_str::<std::collections::HashMap<String, CatalogBulletin>>(&body)
+            else {
+                continue;
+            };
+            total.add(&self.merge_bulletins(board.into_values().collect(), &official, secret));
+        }
+        total
+    }
+
+    fn merge_bulletins(
+        &self,
+        mut bulletins: Vec<CatalogBulletin>,
+        official: &str,
+        secret: &str,
+    ) -> SyncReport {
+        let mut total = SyncReport::default();
+        let now = now_secs();
+        bulletins.sort_by_key(|bulletin| bulletin.public_key != official);
+        for bulletin in bulletins.into_iter().take(64) {
+            if bulletin.public_key == self.public_key {
+                continue;
+            }
+            if validate_catalog_bulletin(&bulletin, now).is_err() {
+                total.invalid += 1;
+                continue;
+            }
+            let id = bulletin_id(&bulletin.public_key);
+            {
+                let Ok(mut seen) = self.bulletin_seen.lock() else {
+                    continue;
+                };
+                if seen.get(&id).is_some_and(|at| *at >= bulletin.issued_at) {
+                    continue;
+                }
+                seen.insert(id, bulletin.issued_at);
+                if seen.len() > 4096 {
+                    seen.clear();
+                }
+            }
+            let node_id = decode_hash(&bulletin.public_key, "public_key")
+                .map(|key| hex_hash(hash(&key)))
+                .unwrap_or_default();
+            let bundle = SyncBundle {
+                version: "db-sync/1".into(),
+                from_node_id: node_id,
+                from_public_key: bulletin.public_key.clone(),
+                generated_at: bulletin.issued_at,
+                admin: SyncAdmin {
+                    governance: bulletin.governance.clone(),
+                    rules: None,
+                    proposals: Vec::new(),
+                    history: Vec::new(),
+                    tombstones: bulletin.tombstones.clone(),
+                    categories: Vec::new(),
+                },
+                catalog: bulletin.records.clone(),
+                ..SyncBundle::default()
+            };
+            if let Ok(report) = self.sync_merge_bundle(bundle, "", secret, false) {
+                total.add(&report);
+            }
+        }
+        total
     }
 
     /// Marca que a cópia da conta foi gerada e guarda nos ajustes:
@@ -14689,6 +14875,106 @@ fn validate_vitrine_summary(summary: &VitrineSummary, now: u64) -> Result<()> {
     Ok(())
 }
 
+// --- Boletim de catálogo no quadro (convergência sem conexão direta) ---
+// A loja divergia entre PCs porque catálogo/governança/lápides só
+// viajavam em sincronização direta PC-PC, e NAT simétrico dos dois
+// lados bloqueia esse caminho por minutos ou pra sempre. O quadro
+// Firebase já era a porta de entrada: cada PC publica um boletim
+// assinado em /catalogo/<id> com os registros de catálogo que conhece
+// (cada registro já é assinado pelo publicador), a governança (se
+// assinada) e as lápides (cada uma assinada). Quem lê confere tudo
+// com a MESMA fusão da sincronização direta: registro forjado não
+// entra, lápide só vale de ADM da governança oficial, governança só
+// a do fundador oficial. Sem endereço IP nem caminho local no boletim.
+
+const BULLETIN_MAX_RECORDS: usize = 500;
+const BULLETIN_MAX_TOMBSTONES: usize = 500;
+const BULLETIN_TTL_SECS: u64 = 86_400;
+const BULLETIN_REPUBLISH_SECS: u64 = 1800;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+struct CatalogBulletin {
+    version: String,
+    public_key: String,
+    issued_at: u64,
+    expires_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    governance: Option<NetworkGovernance>,
+    #[serde(default)]
+    records: Vec<CatalogRecord>,
+    #[serde(default)]
+    tombstones: Vec<Tombstone>,
+    signature: String,
+}
+
+fn bulletin_id(public_key: &str) -> String {
+    hex_hash(hash(format!("DB-CATALOGO-ID/1\n{public_key}").as_bytes()))
+}
+
+fn bulletin_payload(bulletin: &CatalogBulletin) -> Vec<u8> {
+    let mut unsigned = bulletin.clone();
+    unsigned.signature.clear();
+    let mut text = format!(
+        "DB-CATALOGO/1\n{}\n{}\n{}\n",
+        bulletin.public_key, bulletin.issued_at, bulletin.expires_at
+    );
+    text.push_str(&serde_json::to_string(&unsigned).unwrap_or_default());
+    text.into_bytes()
+}
+
+fn make_catalog_bulletin(
+    identity: &NodeIdentity,
+    governance: Option<NetworkGovernance>,
+    mut records: Vec<CatalogRecord>,
+    mut tombstones: Vec<Tombstone>,
+    now: u64,
+) -> Result<CatalogBulletin> {
+    records.sort_by(|a, b| {
+        a.content_hash
+            .cmp(&b.content_hash)
+            .then_with(|| a.publisher.cmp(&b.publisher))
+    });
+    records.dedup_by(|a, b| a.content_hash == b.content_hash && a.publisher == b.publisher);
+    records.truncate(BULLETIN_MAX_RECORDS);
+    tombstones.sort_by(|a, b| a.tombstone_id.cmp(&b.tombstone_id));
+    tombstones.dedup_by(|a, b| a.tombstone_id == b.tombstone_id);
+    tombstones.truncate(BULLETIN_MAX_TOMBSTONES);
+    let mut bulletin = CatalogBulletin {
+        version: "db-catalogo/1".into(),
+        public_key: identity.public_key.clone(),
+        issued_at: now,
+        expires_at: now + BULLETIN_TTL_SECS,
+        governance: governance.filter(|gov| !is_official_placeholder(gov)),
+        records,
+        tombstones,
+        signature: String::new(),
+    };
+    bulletin.signature = sign_with(&identity.secret, &bulletin_payload(&bulletin))?;
+    Ok(bulletin)
+}
+
+fn validate_catalog_bulletin(bulletin: &CatalogBulletin, now: u64) -> Result<()> {
+    if bulletin.version != "db-catalogo/1"
+        || bulletin.records.len() > BULLETIN_MAX_RECORDS
+        || bulletin.tombstones.len() > BULLETIN_MAX_TOMBSTONES
+        || bulletin.expires_at <= now
+        || bulletin.issued_at > now.saturating_add(60)
+        || bulletin.expires_at.saturating_sub(bulletin.issued_at) > BULLETIN_TTL_SECS + 3600
+    {
+        bail!("boletim de catálogo fora dos limites ou vencido");
+    }
+    let public_key = decode_hash(&bulletin.public_key, "public_key")?;
+    let signature_bytes = hex::decode(&bulletin.signature)
+        .map_err(|_| anyhow::anyhow!("assinatura do boletim inválida"))?;
+    let signature = Signature::from_slice(&signature_bytes)
+        .map_err(|_| anyhow::anyhow!("assinatura do boletim inválida"))?;
+    VerifyingKey::from_bytes(&public_key)
+        .map_err(|_| anyhow::anyhow!("chave pública do boletim inválida"))?
+        .verify(&bulletin_payload(bulletin), &signature)
+        .map_err(|_| anyhow::anyhow!("assinatura do boletim não confere"))?;
+    Ok(())
+}
+
 /// Catálogo da loja -> itens de vitrine. Só metadados públicos:
 /// nada de caminho original, quem guarda, cópias ou estado local.
 /// Capa só entra pequena e dentro do orçamento total (mais baixados
@@ -16100,6 +16386,37 @@ fn validate_member_id(member_id: &str) -> Result<()> {
     validate_account_id(member_id)
 }
 
+/// Governança de nascimento de um PC que NÃO é o fundador oficial:
+/// o master já é o fundador oficial embutido desde a primeira
+/// abertura (Rafael: "todas as lojas iguais, quem manda é o
+/// fundador"), sem assinatura porque só o PC do fundador assina.
+/// Nunca viaja pela rede: quem recebe uma dessas ignora, e o pacote
+/// de sincronização nem a exporta. A governança assinada do oficial,
+/// quando chega, substitui esta.
+fn official_founder_placeholder(official: &str) -> NetworkGovernance {
+    NetworkGovernance {
+        version: "db-network-governance/1".into(),
+        network_id: "db-universal".into(),
+        master_public_key: official.to_string(),
+        signed_by: official.to_string(),
+        mode: "founder".into(),
+        council: Vec::new(),
+        threshold: 0,
+        sequence: 0,
+        signature: String::new(),
+    }
+}
+
+fn is_official_placeholder(governance: &NetworkGovernance) -> bool {
+    governance.signature.is_empty()
+        && governance.mode == "founder"
+        && governance.council.is_empty()
+        && governance.threshold == 0
+        && governance.sequence == 0
+        && governance.signed_by == governance.master_public_key
+        && governance.network_id == "db-universal"
+}
+
 fn validate_network_governance(governance: &NetworkGovernance) -> Result<()> {
     if governance.version != "db-network-governance/1" {
         bail!("versão de governança global inválida");
@@ -16136,6 +16453,11 @@ fn validate_network_governance(governance: &NetworkGovernance) -> Result<()> {
         }
     } else if governance.signed_by != governance.master_public_key {
         bail!("bootstrap fundador deve ser assinado pelo ADM master");
+    }
+    if is_official_placeholder(governance) {
+        // Só forma local de nascimento; adoção pela rede é barrada
+        // em sync_merge_admin e o pacote nem exporta esta forma.
+        return Ok(());
     }
     let signature = Signature::from_slice(&hex::decode(&governance.signature)?)?;
     VerifyingKey::from_bytes(&signer)?
@@ -17364,26 +17686,31 @@ impl LocalControl {
         let _ = write_json_atomic(state, &self.admin_path);
     }
 
-    /// Garante o estado de administração: na primeira vez, quem abre o
-    /// programa é o ADM master fundador (mesma regra da primeira conta).
+    fn official_founder_key(&self) -> String {
+        self.official_founder
+            .lock()
+            .map(|slot| slot.clone())
+            .unwrap_or_else(|_| OFFICIAL_FOUNDER_PUBLIC_KEY.to_string())
+    }
+
+    /// Garante o estado de administração. Quem manda é o fundador
+    /// oficial embutido desde a primeira abertura: PC que não é o
+    /// fundador NUNCA se diz fundador, nem antes de sincronizar
+    /// (caso pc teste #9aa549 na v0.5.29). Estado antigo com master
+    /// próprio (ou de outro qualquer) migra na abertura: governança
+    /// vira a do oficial, lápides ficam (autorização é conferida no
+    /// uso), propostas/histórico/categorias da autoridade falsa saem.
     fn ensure_admin(&self, secret: &str) -> Result<()> {
+        let official = self.official_founder_key();
         let mut admin = self
             .admin
             .lock()
             .map_err(|_| anyhow::anyhow!("administração bloqueada"))?;
         if admin.is_none() {
-            let mut governance = NetworkGovernance {
-                version: "db-network-governance/1".into(),
-                network_id: "db-universal".into(),
-                master_public_key: self.public_key.clone(),
-                signed_by: self.public_key.clone(),
-                mode: "founder".into(),
-                council: Vec::new(),
-                threshold: 0,
-                sequence: 0,
-                signature: String::new(),
-            };
-            sign_network_governance(&mut governance, secret)?;
+            let mut governance = official_founder_placeholder(&official);
+            if self.public_key == official {
+                sign_network_governance(&mut governance, secret)?;
+            }
             let state = AdminState {
                 version: "db-admin/1".into(),
                 governance,
@@ -17396,6 +17723,14 @@ impl LocalControl {
             validate_admin_state(&state)?;
             self.persist_admin(&state);
             *admin = Some(state);
+        } else if let Some(state) = admin.as_mut() {
+            if state.governance.master_public_key != official {
+                state.governance = official_founder_placeholder(&official);
+                state.proposals.clear();
+                state.history.clear();
+                state.categories.clear();
+                self.persist_admin(state);
+            }
         }
         Ok(())
     }
@@ -17475,7 +17810,7 @@ impl LocalControl {
             "ok": true,
             "mode": governance.mode,
             "master_short": short(&governance.master_public_key),
-            "master_nick": self.community_nick(&governance.master_public_key),
+             "master_nick": if governance.master_public_key == self.official_founder_key() && self.profile_record(&governance.master_public_key).is_none() { "ADM FUNDADOR".to_string() } else { self.community_nick(&governance.master_public_key) },
             "master_code": nick_code(&governance.master_public_key),
             "master_is_me": governance.master_public_key == self.public_key,
             "pending_founder": serde_json::Value::Null,
@@ -20932,7 +21267,9 @@ impl LocalControl {
         if after.is_none_or(|after| after.is_empty()) {
             if let Ok(guard) = self.admin.lock() {
                 if let Some(state) = guard.as_ref() {
-                    if missing("g", &sync_digest(&state.governance)) {
+                    if !is_official_placeholder(&state.governance)
+                        && missing("g", &sync_digest(&state.governance))
+                    {
                         admin.governance = Some(state.governance.clone());
                         admin.rules = Some(state.rules.clone());
                     }
@@ -21274,11 +21611,25 @@ impl LocalControl {
                 }
             }
             if let Some(governance) = &remote.governance {
-                if validate_network_governance(governance).is_err() {
+                if is_official_placeholder(governance)
+                    || validate_network_governance(governance).is_err()
+                {
+                    // Placeholder é só forma local de nascimento:
+                    // vindo da rede é forja, nunca adota.
                     report.invalid += 1;
                     return;
                 }
-                if governance.master_public_key != state.governance.master_public_key
+                if is_official_placeholder(&state.governance)
+                    && governance.master_public_key == official_founder
+                {
+                    // Governança assinada do oficial substitui a de
+                    // nascimento, mesmo com sequence igual.
+                    state.governance = governance.clone();
+                    if let Some(rules) = &remote.rules {
+                        state.rules = rules.clone();
+                    }
+                    report.governance += 1;
+                } else if governance.master_public_key != state.governance.master_public_key
                     || governance.network_id != state.governance.network_id
                 {
                     // Fundador oficial embutido: adota AUTOMATICAMENTE,
@@ -21286,23 +21637,11 @@ impl LocalControl {
                     // as lojas seguem a mesma governança. Outro fundador
                     // qualquer (PC recém-nascido se declarando fundador)
                     // nunca vira candidato nem pendência na tela.
-                    let is_official = governance.master_public_key == official_founder;
-                    let pin_ok = true;
-                    let confirmed = self
-                        .confirmed_founder_adoption
-                        .lock()
-                        .map(|mut slot| {
-                            let ok = slot.as_deref() == Some(governance.master_public_key.as_str());
-                            if ok {
-                                *slot = None;
-                            }
-                            ok
-                        })
-                        .unwrap_or(false);
-                    if is_official
-                        || ((self.admin_is_pristine(state) && allow_adopt_pristine) || confirmed)
-                            && pin_ok
-                    {
+                    // Só o fundador oficial adota. Nem PC virgem em
+                    // sincronização manual nem confirmação antiga
+                    // transformam outro PC em fundador desta rede.
+                    let _ = allow_adopt_pristine;
+                    if governance.master_public_key == official_founder {
                         state.governance = governance.clone();
                         if let Ok(mut slot) = self.pending_founder.lock() {
                             *slot = None;
@@ -22082,6 +22421,9 @@ impl LocalControl {
         if self.paused.load(Ordering::Relaxed) {
             return total;
         }
+        // Quadro primeiro: boletins assinados igualam a loja mesmo
+        // sem conexão direta com nenhum PC.
+        total.add(&self.merge_board_bulletins(secret));
         self.attest_super_peers(secret);
         // Quadro e casa primeiro (endereço fresco); catálogo local
         // depois, sem esconder peer do quadro atrás de endereço velho
@@ -29633,6 +29975,7 @@ fn serve_with_listener(
                     // Vitrine pública da loja: resumo assinado só com
                     // metadados, quando o catálogo muda.
                     control.maybe_publish_vitrine(&identity);
+                    control.maybe_publish_bulletin(&identity, &identity.secret);
                     // PC apresenta PC: super peers descobertos entram na
                     // lista (bootstrap continua como reserva inicial).
                     let discovered =
@@ -38243,6 +38586,7 @@ mod tests {
             &master.node_id,
             &master.public_key,
         );
+        *control.official_founder.lock().unwrap() = master.public_key.clone();
         // Fundador monta o conselho: proposta + voto do master já aplica.
         for (id, identity) in [("bia", &adm_b), ("caio", &adm_c), ("duda", &adm_d)] {
             let proposal = control
@@ -38965,7 +39309,7 @@ mod tests {
         // Sincroniza pra outro nó: categorias aprovadas chegam juntas.
         let other = chat_test_control(&root, "other", &common, &manifest);
         // Nó com item publicado confirma o fundador antes de adotar.
-        *other.confirmed_founder_adoption.lock().unwrap() = Some(master.public_key.clone());
+        *other.official_founder.lock().unwrap() = master.public_key.clone();
         let bundle = sync_test_bundle(&control, &master, &other);
         other
             .sync_merge_bundle(bundle, "", &common.secret, true)
@@ -39260,7 +39604,7 @@ mod tests {
             .unwrap();
         // B e C aceitam o fundador da rede na tela (confirmação).
         for control in [&b, &c] {
-            *control.confirmed_founder_adoption.lock().unwrap() = Some(owner.public_key.clone());
+            *control.official_founder.lock().unwrap() = owner.public_key.clone();
         }
         // Rodadas de sincronização entre os três, nos dois sentidos.
         for _ in 0..2 {
@@ -39742,17 +40086,20 @@ mod tests {
     ) -> Arc<LocalControl> {
         let package = root.join(name).join("data").join("package");
         fs::create_dir_all(package.join("chunks")).unwrap();
-        LocalControl::new(
+        let control = LocalControl::new(
             &package,
             manifest.clone(),
             availability_from_manifest(manifest),
             None,
             &identity.node_id,
             &identity.public_key,
-        )
+        );
+        *control.official_founder.lock().unwrap() = identity.public_key.clone();
+        control
     }
 
     fn chat_test_install_governance(control: &LocalControl, governance: &NetworkGovernance) {
+        *control.official_founder.lock().unwrap() = governance.master_public_key.clone();
         let state = AdminState {
             version: "db-admin/1".into(),
             governance: governance.clone(),
@@ -40168,6 +40515,223 @@ mod tests {
     }
 
     #[test]
+    fn non_founder_never_claims_founder_from_birth_or_old_state() {
+        // Caso pc teste #9aa549 (v0.5.29): Administração dizia "Você
+        // é o ADM master (fundador)" porque cada PC nascia master de
+        // si e só adotava o oficial se sincronizasse. Agora o oficial
+        // manda desde a primeira abertura, sem sync nenhum, e estado
+        // antigo com master próprio migra na abertura.
+        let root = std::env::temp_dir().join(format!(
+            "db-founder-birth-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let keep = manifest_from_bytes("mario.sfc".into(), b"mario");
+        let adm = rendezvous_test_identity(0xa1);
+        let pc_teste = rendezvous_test_identity(0xa2);
+        // Nascimento: oficial embutido = adm, sem sincronizar nada.
+        let b = chat_test_control(&root, "b", &pc_teste, &keep);
+        *b.official_founder.lock().unwrap() = adm.public_key.clone();
+        let view = b.admin_view(&pc_teste.secret).unwrap();
+        assert_eq!(view["master_code"], nick_code(&adm.public_key));
+        assert_eq!(view["master_is_me"], false);
+        assert_eq!(view["master_is_official"], true);
+        assert_eq!(view["my_role"], "usuario");
+        assert_eq!(view["can_vote"], false);
+        // Não apaga item nem como "fundador de si mesmo".
+        assert!(b
+            .delete_item(&keep.content_hash, "", &pc_teste.secret)
+            .is_err());
+        // Estado antigo (v0.5.29): master = ele mesmo, assinado.
+        let c = chat_test_control(&root, "c", &pc_teste, &keep);
+        c.ensure_admin(&pc_teste.secret).unwrap(); // oficial=ele no helper
+        assert_eq!(
+            c.admin_view(&pc_teste.secret).unwrap()["master_is_me"],
+            true
+        );
+        // Atualizou: oficial passa a ser o adm e a abertura migra.
+        *c.official_founder.lock().unwrap() = adm.public_key.clone();
+        let view = c.admin_view(&pc_teste.secret).unwrap();
+        assert_eq!(view["master_code"], nick_code(&adm.public_key));
+        assert_eq!(view["master_is_me"], false);
+        assert_eq!(view["my_role"], "usuario");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn three_nodes_converge_via_board_bulletins_and_attacks_fail() {
+        // Simulação fiel do caso Rafael: ADM com 4 itens (inclui
+        // pasta gigante GTA), pc teste com 3, terceiro divergente.
+        // Sem conexão direta nenhuma: só boletins do quadro. Todas
+        // as lojas convergem iguais; boletim velho, forjado e de
+        // hacker não infla, não esconde e não apaga nada.
+        let root = std::env::temp_dir().join(format!(
+            "db-bulletin-converge-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let ninjas = manifest_from_bytes("3 Ninjas Kick Back.7z".into(), b"ninjas");
+        let mario = manifest_from_bytes("Super Mario World.7z".into(), b"mario");
+        let bemvindo = manifest_from_bytes("Bem-vindo ao DB Universal.txt".into(), b"oi");
+        let adm = rendezvous_test_identity(0xb1);
+        let pc_teste = rendezvous_test_identity(0xb2);
+        let terceiro = rendezvous_test_identity(0xb3);
+        let hacker = rendezvous_test_identity(0xb4);
+        // Pasta gigante: registro assinado com tamanho real do GTA.
+        let gta_size: u64 = 224_017_533_713;
+        let mut gta = CatalogRecord {
+            version: "db-catalog/1".into(),
+            title: "GTA VI v1.0.2.1".into(),
+            kind: "folder".into(),
+            content_hash: hex_hash(hash(b"gta-gigante")),
+            merkle_root: hex_hash(hash(b"gta-merkle")),
+            size: gta_size,
+            chunk_size: CHUNK_SIZE,
+            chunks: ((gta_size - 1) / CHUNK_SIZE as u64 + 1) as usize,
+            publisher: adm.public_key.clone(),
+            node_id: adm.node_id.clone(),
+            updated_at: now_secs(),
+            signature: String::new(),
+        };
+        gta.signature = sign_with(&adm.secret, &catalog_record_payload(&gta)).unwrap();
+        assert!(validate_catalog_record(&gta).is_ok());
+
+        let a = chat_test_control(&root, "adm", &adm, &ninjas);
+        a.ensure_admin(&adm.secret).unwrap();
+        let b = chat_test_control(&root, "teste", &pc_teste, &mario);
+        *b.official_founder.lock().unwrap() = adm.public_key.clone();
+        b.ensure_admin(&pc_teste.secret).unwrap();
+        let c = chat_test_control(&root, "terceiro", &terceiro, &bemvindo);
+        *c.official_founder.lock().unwrap() = adm.public_key.clone();
+        c.ensure_admin(&terceiro.secret).unwrap();
+        // Catálogos divergentes de partida.
+        a.catalog_records.lock().unwrap().extend([
+            replica_test_record(&adm, &ninjas, ""),
+            replica_test_record(&adm, &mario, ""),
+            replica_test_record(&adm, &bemvindo, ""),
+            KnownCatalogItem {
+                record: gta.clone(),
+                source_address: String::new(),
+                source_public_key: adm.public_key.clone(),
+                source_node_id: adm.node_id.clone(),
+                last_seen: now_secs(),
+                first_seen_ms: now_millis(),
+            },
+        ]);
+        b.catalog_records.lock().unwrap().extend([
+            replica_test_record(&adm, &ninjas, ""),
+            replica_test_record(&adm, &mario, ""),
+            replica_test_record(&adm, &bemvindo, ""),
+        ]);
+        c.catalog_records
+            .lock()
+            .unwrap()
+            .push(replica_test_record(&adm, &ninjas, ""));
+        let hashes = |control: &LocalControl| {
+            let mut list: Vec<String> = control
+                .catalog_items()
+                .iter()
+                .map(|item| item.content_hash.clone())
+                .collect();
+            list.sort();
+            list
+        };
+        assert_eq!(hashes(&a).len(), 4);
+        assert_eq!(hashes(&b).len(), 3);
+        assert_eq!(hashes(&c).len(), 2); // pacote local + 1 registro
+
+        let bulletin_of = |control: &LocalControl, identity: &NodeIdentity| {
+            let records: Vec<CatalogRecord> = control
+                .catalog_records
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|item| item.record.clone())
+                .collect();
+            let (governance, tombstones) = control
+                .admin
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|state| (Some(state.governance.clone()), state.tombstones.clone()))
+                .unwrap_or((None, Vec::new()));
+            make_catalog_bulletin(identity, governance, records, tombstones, now_secs()).unwrap()
+        };
+        // Rodadas só pelo quadro (boletins), sem sync direto.
+        for _ in 0..2 {
+            let bulletins = vec![
+                bulletin_of(&a, &adm),
+                bulletin_of(&b, &pc_teste),
+                bulletin_of(&c, &terceiro),
+            ];
+            for (control, secret) in [
+                (&a, &adm.secret),
+                (&b, &pc_teste.secret),
+                (&c, &terceiro.secret),
+            ] {
+                control.merge_bulletins(bulletins.clone(), &adm.public_key, secret);
+            }
+        }
+        assert_eq!(hashes(&a), hashes(&b), "loja do pc teste igual à do ADM");
+        assert_eq!(hashes(&b), hashes(&c), "terceiro igual também");
+        assert_eq!(hashes(&a).len(), 4);
+        assert!(
+            hashes(&b).contains(&gta.content_hash),
+            "pasta gigante viajou"
+        );
+
+        // Ataques pelo quadro:
+        // 1) Boletim velho/vencido com item ressuscitado: ignorado.
+        let mut stale = bulletin_of(&a, &adm);
+        stale.issued_at = now_secs() - BULLETIN_TTL_SECS - 100;
+        stale.expires_at = now_secs() - 10;
+        stale.signature = sign_with(&adm.secret, &bulletin_payload(&stale)).unwrap();
+        let report = b.merge_bulletins(vec![stale], &adm.public_key, &pc_teste.secret);
+        assert_eq!(report.catalog, 0);
+        // 2) Hacker: boletim assinado por ele com registro forjado em
+        // nome do ADM + lápide falsa apagando o Mario + governança
+        // dizendo que ele é o fundador.
+        let mut forged_record = gta.clone();
+        forged_record.title = "GTA VI v1.0.2.1".into();
+        forged_record.content_hash = hex_hash(hash(b"item-do-hacker"));
+        // assinatura continua a do ADM sobre outro conteúdo: inválida
+        let mut fake_tombstone = Tombstone {
+            version: "db-tombstone/1".into(),
+            tombstone_id: String::new(),
+            policy_id: "adm-delete".into(),
+            content_hash: mario.content_hash.clone(),
+            reason: "ataque".into(),
+            created_at: now_secs(),
+            signer: hacker.public_key.clone(),
+            signature: String::new(),
+        };
+        fake_tombstone.tombstone_id = tombstone_id(&fake_tombstone);
+        fake_tombstone.signature =
+            sign_with(&hacker.secret, &tombstone_payload(&fake_tombstone)).unwrap();
+        let mut fake_governance = official_founder_placeholder(&hacker.public_key);
+        sign_network_governance(&mut fake_governance, &hacker.secret).unwrap();
+        let evil = make_catalog_bulletin(
+            &hacker,
+            Some(fake_governance),
+            vec![forged_record],
+            vec![fake_tombstone],
+            now_secs(),
+        )
+        .unwrap();
+        b.merge_bulletins(vec![evil], &adm.public_key, &pc_teste.secret);
+        assert_eq!(hashes(&b), hashes(&a), "hacker não inflou nem apagou");
+        let view = b.admin_view(&pc_teste.secret).unwrap();
+        assert_eq!(view["master_code"], nick_code(&adm.public_key));
+        // 3) Boletim adulterado depois de assinado: recusado inteiro.
+        let mut tampered = bulletin_of(&a, &adm);
+        tampered.records.clear();
+        assert!(validate_catalog_bulletin(&tampered, now_secs()).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn official_founder_cannot_be_stolen_attack_battery() {
         // Bateria do Rafael: reconhecimento automático do fundador
         // não pode ser hackeado. Só a chave pública embutida manda;
@@ -40202,7 +40766,7 @@ mod tests {
                 .unwrap()
                 .to_string()
         };
-        let b_code = nick_code(&node_b.public_key);
+        let b_code = nick_code(&adm.public_key); // já nasce seguindo o oficial
 
         // Ataque 1: fundador forjado — governança dizendo que o
         // master é o oficial, mas assinada pelo atacante.
@@ -40347,7 +40911,7 @@ mod tests {
         // B sincroniza manualmente do master e confirma o fundador
         // (tem item publicado, adoção não é silenciosa): adota a
         // governança, vê o item do master com capa na loja.
-        *control_b.confirmed_founder_adoption.lock().unwrap() = Some(master.public_key.clone());
+        *control_b.official_founder.lock().unwrap() = master.public_key.clone();
         let report = control_b
             .sync_merge_bundle(
                 sync_test_bundle(&control_master, &master, &control_b),
@@ -40427,8 +40991,7 @@ mod tests {
         );
         // Comum entra depois: confirma o fundador e adota governança,
         // banimento e catálogo.
-        *control_common.confirmed_founder_adoption.lock().unwrap() =
-            Some(master.public_key.clone());
+        *control_common.official_founder.lock().unwrap() = master.public_key.clone();
         control_common
             .sync_merge_bundle(
                 sync_test_bundle(&control_master, &master, &control_common),
@@ -41367,7 +41930,7 @@ mod tests {
         forged_bundle.requests[0].title = "título trocado por outro".into();
         forged_bundle.comments[0].body = "comentário trocado".into();
         forged_bundle.collections[0].title = "coleção trocada".into();
-        *control_b.confirmed_founder_adoption.lock().unwrap() = Some(author.public_key.clone());
+        *control_b.official_founder.lock().unwrap() = author.public_key.clone();
         let report = control_b
             .sync_merge_bundle(forged_bundle, "127.0.0.1:7000", &other.secret, true)
             .unwrap();

@@ -1603,7 +1603,7 @@ function drawAdmin(){
  area.innerHTML=`
   <div class="admin-box"><h3>${a.mode==="council"?"Conselho de ADMs ativo 🗳️":"Modo fundador 👑"}</h3>
    <p>${esc(a.how)}</p><p><b>${esc(roleText)}</b></p>
-   <p>ADM master (fundador${a.master_is_official?" oficial da rede 👑":""}): <b>${esc(a.master_nick||a.master_short+"…")}</b>${nickCodeHtml(a.master_code)}${a.master_pro_level?` <span class="pro-badge">⭐ ${esc(a.master_pro_label)}</span>`:""}${a.master_is_me?" (você)":""} · Quórum atual: <b>${a.threshold} voto(s) a favor</b> de ${a.voter_total} votante(s).</p>${a.master_is_official?"":'<p class="meta">Este PC ainda não sincronizou com a rede: quando sincronizar, ele passa a seguir o fundador oficial automaticamente e a loja fica igual em todos os PCs. Não precisa aceitar nada.</p>'}
+   <p>ADM master (fundador${a.master_is_official?" oficial da rede 👑":""}): <b>${esc(a.master_nick||a.master_short+"…")}</b>${nickCodeHtml(a.master_code)}${a.master_pro_level?` <span class="pro-badge">⭐ ${esc(a.master_pro_label)}</span>`:""}${a.master_is_me?" (você)":""} · Quórum atual: <b>${a.threshold} voto(s) a favor</b> de ${a.voter_total} votante(s).</p>
    <p>Regra atual: ${esc(a.rules)}</p>
    <h3 style="margin-top:16px">ADMs do conselho</h3><div class="adm-list">${council}</div>
    <p>${esc(a.scope_note)}</p></div>

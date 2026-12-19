@@ -186,6 +186,115 @@
           ".validate": "newData.isNumber() && newData.val() * 1000 < now + 60000 && newData.val() * 1000 > now - 86400000"
         }
       }
+    },
+    "catalogo": {
+      ".read": true,
+      "$id": {
+        "$other": {
+          ".validate": false
+        },
+        ".validate": "newData.hasChildren(['version','public_key','issued_at','expires_at','signature'])",
+        ".write": "(!newData.exists() && data.exists()) || (newData.exists() && newData.child('version').val() === 'db-catalogo/1' && newData.child('expires_at').isNumber() && newData.child('expires_at').val() * 1000 > now && newData.child('expires_at').val() * 1000 < now + 172800000 && newData.child('issued_at').isNumber() && newData.child('issued_at').val() * 1000 < now + 60000 && newData.child('issued_at').val() * 1000 > now - 172800000)",
+        "version": {
+          ".validate": "newData.isString() && newData.val() === 'db-catalogo/1'"
+        },
+        "public_key": {
+          ".validate": "newData.isString() && newData.val().matches(/^[0-9a-f]{64}$/)"
+        },
+        "signature": {
+          ".validate": "newData.isString() && newData.val().matches(/^[0-9a-f]{128}$/)"
+        },
+        "issued_at": {
+          ".validate": "newData.isNumber() && newData.val() >= 0"
+        },
+        "expires_at": {
+          ".validate": "newData.isNumber() && newData.val() >= 0"
+        },
+        "governance": {
+          "$other": {
+            ".validate": true
+          },
+          ".validate": "newData.hasChildren(['version','network_id','master_public_key','signed_by','mode','threshold','sequence','signature'])"
+        },
+        "records": {
+          "$i": {
+            "$other": {
+              ".validate": false
+            },
+            ".validate": "$i.matches(/^([0-9]|[1-9][0-9]|[1-4][0-9][0-9])$/) && newData.hasChildren(['version','title','kind','content_hash','merkle_root','size','chunk_size','chunks','publisher','node_id','updated_at','signature'])",
+            "version": {
+              ".validate": "newData.isString() && newData.val() === 'db-catalog/1'"
+            },
+            "title": {
+              ".validate": "newData.isString() && newData.val().length <= 255"
+            },
+            "kind": {
+              ".validate": "newData.isString() && newData.val().length <= 32"
+            },
+            "content_hash": {
+              ".validate": "newData.isString() && newData.val().matches(/^[0-9a-f]{64}$/)"
+            },
+            "merkle_root": {
+              ".validate": "newData.isString() && newData.val().matches(/^[0-9a-f]{64}$/)"
+            },
+            "size": {
+              ".validate": "newData.isNumber() && newData.val() >= 0 && newData.val() <= 9007199254740991"
+            },
+            "chunk_size": {
+              ".validate": "newData.isNumber() && newData.val() >= 0 && newData.val() <= 16777216"
+            },
+            "chunks": {
+              ".validate": "newData.isNumber() && newData.val() >= 0 && newData.val() <= 10000000"
+            },
+            "publisher": {
+              ".validate": "newData.isString() && newData.val().matches(/^[0-9a-f]{64}$/)"
+            },
+            "node_id": {
+              ".validate": "newData.isString() && newData.val().matches(/^[0-9a-f]{64}$/)"
+            },
+            "updated_at": {
+              ".validate": "newData.isNumber() && newData.val() >= 0"
+            },
+            "signature": {
+              ".validate": "newData.isString() && newData.val().matches(/^[0-9a-f]{128}$/)"
+            }
+          },
+          ".validate": "!newData.hasChild('500')"
+        },
+        "tombstones": {
+          "$i": {
+            "$other": {
+              ".validate": false
+            },
+            ".validate": "$i.matches(/^([0-9]|[1-9][0-9]|[1-4][0-9][0-9])$/) && newData.hasChildren(['version','tombstone_id','policy_id','content_hash','reason','created_at','signer','signature'])",
+            "version": {
+              ".validate": "newData.isString() && newData.val() === 'db-tombstone/1'"
+            },
+            "tombstone_id": {
+              ".validate": "newData.isString() && newData.val().matches(/^[0-9a-f]{64}$/)"
+            },
+            "policy_id": {
+              ".validate": "newData.isString() && newData.val().length <= 64"
+            },
+            "content_hash": {
+              ".validate": "newData.isString() && newData.val().matches(/^[0-9a-f]{64}$/)"
+            },
+            "reason": {
+              ".validate": "newData.isString() && newData.val().length <= 512"
+            },
+            "created_at": {
+              ".validate": "newData.isNumber() && newData.val() >= 0"
+            },
+            "signer": {
+              ".validate": "newData.isString() && newData.val().matches(/^[0-9a-f]{64}$/)"
+            },
+            "signature": {
+              ".validate": "newData.isString() && newData.val().matches(/^[0-9a-f]{128}$/)"
+            }
+          },
+          ".validate": "!newData.hasChild('500')"
+        }
+      }
     }
   }
 }

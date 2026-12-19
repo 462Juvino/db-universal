@@ -7,7 +7,12 @@
    existe link de download nesta página. */
 const VITRINE_URL =
   "https://db-universal-encontro-default-rtdb.firebaseio.com/vitrine.json";
-const CACHE_KEY = "db-vitrine-catalogo-v1";
+const CACHE_KEY = "db-vitrine-catalogo-v2";
+/* Fundador oficial da rede (ADM FUNDADOR #bc24d4): a vitrine é a
+   loja oficial dele. Resumo de qualquer outro computador — velho,
+   de teste ou de hacker — é ignorado inteiro, mesmo assinado. */
+const OFFICIAL_FOUNDER_PUBLIC_KEY =
+  "2333605c11908a344ba1edbb25cb3881ace7a1238c9548605778bf591237b4b8";
 const MAX_ITEMS = 500;
 const MAX_SUMMARIES = 200;
 const HEX64 = /^[0-9a-f]{64}$/;
@@ -195,28 +200,22 @@ async function validSummary(raw, nowSecs) {
   const ok = await ed25519Verify(hexToBytes(raw.public_key), hexToBytes(raw.signature), payload);
   return ok ? summary : null;
 }
-async function mergeSummaries(board, nowSecs) {
-  const byHash = new Map();
-  let newest = 0;
+async function mergeSummaries(board, nowSecs, officialKey) {
+  const official = officialKey || OFFICIAL_FOUNDER_PUBLIC_KEY;
+  let best = null;
   const entries = Object.values(board || {}).slice(0, MAX_SUMMARIES);
   for (const raw of entries) {
+    if (!raw || raw.public_key !== official) continue;
     const summary = await validSummary(raw, nowSecs);
     if (!summary) continue;
-    newest = Math.max(newest, summary.issued_at);
-    for (const item of summary.items) {
-      // Mesmo item em vários PCs: fica a versão mais completa
-      // (capa + descrição + categoria), não só a mais nova — senão
-      // um PC sem a capa apaga a capa que outro PC publicou.
-      const richness = (it) =>
-        (it.cover ? 4 : 0) + (it.description ? 2 : 0) + (it.category_label ? 1 : 0);
-      const previous = byHash.get(item.hash);
-      if (!previous || richness(item) > richness(previous.item) ||
-          (richness(item) === richness(previous.item) && summary.issued_at >= previous.at)) {
-        byHash.set(item.hash, { item, at: summary.issued_at });
-      }
-    }
+    if (!best || summary.issued_at > best.issued_at) best = summary;
   }
-  return { items: Array.from(byHash.values(), (entry) => entry.item), updatedAt: newest };
+  if (!best) return { items: [], updatedAt: 0 };
+  const byHash = new Map();
+  for (const item of best.items) {
+    if (!byHash.has(item.hash)) byHash.set(item.hash, item);
+  }
+  return { items: Array.from(byHash.values()), updatedAt: best.issued_at };
 }
 
 /* ---------- Tela ---------- */
@@ -370,5 +369,5 @@ if (typeof document !== "undefined") {
   load();
 }
 if (typeof module !== "undefined") {
-  module.exports = { ed25519VerifyPure, validSummary, mergeSummaries, summaryPayload, hexToBytes };
+  module.exports = { ed25519VerifyPure, validSummary, mergeSummaries, summaryPayload, hexToBytes, OFFICIAL_FOUNDER_PUBLIC_KEY };
 }
