@@ -1042,6 +1042,7 @@ struct LocalStatus {
     // Vitrine pública da loja ligada? (Meu PC desliga; padrão ligado.)
     #[serde(default = "default_true")]
     vitrine_enabled: bool,
+    vitrine_status: String,
 }
 
 fn sanitize_error_message(message: &str) -> String {
@@ -4966,6 +4967,9 @@ struct LocalControl {
     // só republica quando o catálogo muda ou a cada 30 min.
     vitrine_last_hash: Mutex<String>,
     vitrine_last_at: AtomicU64,
+    // Estado visível da vitrine (publicou quantos itens / falhou):
+    // divergência loja×vitrine nunca pode ser silenciosa.
+    vitrine_status: Mutex<String>,
     // Presença anunciada no quadro de encontro (nunca silenciosa:
     // sucesso e falha viram estado visível na tela).
     presence_visible: AtomicBool,
@@ -5368,6 +5372,7 @@ impl LocalControl {
             vitrine_enabled: AtomicBool::new(vitrine_enabled),
             vitrine_last_hash: Mutex::new(String::new()),
             vitrine_last_at: AtomicU64::new(0),
+            vitrine_status: Mutex::new(String::new()),
             presence_visible: AtomicBool::new(false),
             presence_attempted: AtomicBool::new(false),
             presence_last_ok: AtomicU64::new(0),
@@ -6407,6 +6412,16 @@ impl LocalControl {
                 published = true;
             }
         }
+        if let Ok(mut status) = self.vitrine_status.lock() {
+            *status = if published {
+                format!(
+                    "vitrine atualizada com {} item(ns) da loja",
+                    summary.items.len()
+                )
+            } else {
+                "não consegui publicar o resumo da vitrine agora; tento de novo sozinho".into()
+            };
+        }
         if published {
             if let Ok(mut hash) = self.vitrine_last_hash.lock() {
                 *hash = fingerprint;
@@ -6592,6 +6607,11 @@ impl LocalControl {
                     .unwrap_or(false),
             error_report_consent: self.error_report_consent(),
             vitrine_enabled: self.vitrine_enabled(),
+            vitrine_status: self
+                .vitrine_status
+                .lock()
+                .map(|value| value.clone())
+                .unwrap_or_default(),
         }
     }
 
@@ -38508,6 +38528,32 @@ mod tests {
         let big = vitrine_items_from_catalog(&vec![item.clone(); VITRINE_MAX_ITEMS + 5], |_| None);
         assert!(big.len() <= VITRINE_MAX_ITEMS);
         assert!(big[0].title.chars().count() <= 200);
+        // Loja e vitrine têm que bater (Rafael: loja 4, vitrine 3):
+        // pasta gigante, item sem capa e descrição longa não caem.
+        let mut catalog = Vec::new();
+        for (index, (title, kind, size)) in [
+            ("Super Mario World.7z", "archive", 315_016_u64),
+            ("3 Ninjas Kick Back.7z", "archive", 928_627),
+            ("GTA VI v1.0.2.1", "folder", 224_000_000_000),
+            ("Bem-vindo ao DB Universal.txt", "document", 270),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut entry = item.clone();
+            entry.title = title.into();
+            entry.kind = kind.into();
+            entry.size = size;
+            entry.content_hash = format!("{:064x}", index + 1);
+            entry.cover_hash = None;
+            entry.description = "descrição longa ".repeat(60);
+            catalog.push(entry);
+        }
+        let vitrine = vitrine_items_from_catalog(&catalog, |_| None);
+        assert_eq!(vitrine.len(), catalog.len(), "vitrine divergiu da loja");
+        assert!(vitrine
+            .iter()
+            .any(|entry| entry.title.starts_with("GTA VI")));
         // Interruptor: padrão ligado, desligar persiste.
         let settings: LocalSettings = serde_json::from_str("{}").unwrap();
         assert_eq!(settings.vitrine_enabled, None);

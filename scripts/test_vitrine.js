@@ -68,5 +68,12 @@ function assert(cond, label) {
   const html = fs.readFileSync(path.join(__dirname, "..", "docs", "index.html"), "utf8");
   assert(html.includes("default-src 'none'"), "CSP forte na página");
   assert(!html.includes("<script>") && !html.includes("onclick"), "sem script inline");
+  // Layout profissional: cards uniformes, capa em proporção fixa,
+  // título/descrição cortados com reticências (clamp + altura mínima).
+  const css = fs.readFileSync(path.join(__dirname, "..", "docs", "style.css"), "utf8");
+  assert(css.includes("grid-auto-rows:1fr"), "grade com linhas uniformes");
+  assert(css.includes("aspect-ratio:16/10"), "capa em proporção fixa");
+  assert(css.includes("-webkit-line-clamp:2"), "título cortado em 2 linhas");
+  assert(css.includes("-webkit-line-clamp:3"), "descrição cortada em 3 linhas");
   console.log("VITRINE_OK");
 })().catch((error) => { console.error(error.message); process.exit(1); });

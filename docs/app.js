@@ -204,8 +204,14 @@ async function mergeSummaries(board, nowSecs) {
     if (!summary) continue;
     newest = Math.max(newest, summary.issued_at);
     for (const item of summary.items) {
+      // Mesmo item em vários PCs: fica a versão mais completa
+      // (capa + descrição + categoria), não só a mais nova — senão
+      // um PC sem a capa apaga a capa que outro PC publicou.
+      const richness = (it) =>
+        (it.cover ? 4 : 0) + (it.description ? 2 : 0) + (it.category_label ? 1 : 0);
       const previous = byHash.get(item.hash);
-      if (!previous || summary.issued_at >= previous.at) {
+      if (!previous || richness(item) > richness(previous.item) ||
+          (richness(item) === richness(previous.item) && summary.issued_at >= previous.at)) {
         byHash.set(item.hash, { item, at: summary.issued_at });
       }
     }
