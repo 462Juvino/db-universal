@@ -293,6 +293,24 @@
             }
           },
           ".validate": "!newData.hasChild('500')"
+        },
+        "metas": {
+          "$i": {
+            "$other": {
+              ".validate": false
+            },
+            ".validate": "$i.matches(/^([0-9]|[1-9][0-9])$/) && newData.hasChildren(['record'])",
+            "record": {
+              "$other": {
+                ".validate": true
+              },
+              ".validate": "newData.hasChildren(['version','content_hash','publisher','node_id','description','revision','updated_at','signature']) && newData.child('version').val() === 'db-item-meta/1' && newData.child('content_hash').isString() && newData.child('content_hash').val().matches(/^[0-9a-f]{64}$/) && newData.child('publisher').isString() && newData.child('publisher').val().matches(/^[0-9a-f]{64}$/) && newData.child('description').isString() && newData.child('description').val().length <= 2000 && newData.child('signature').isString() && newData.child('signature').val().matches(/^[0-9a-f]{128}$/)"
+            },
+            "cover_base64": {
+              ".validate": "newData.isString() && newData.val().length <= 720000 && newData.val().matches(/^[A-Za-z0-9+\\/=]+$/)"
+            }
+          },
+          ".validate": "!newData.hasChild('100')"
         }
       }
     }

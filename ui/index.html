@@ -186,20 +186,37 @@ h1,h2,h3,h4{font-weight:650;letter-spacing:-.01em}
 /* ---------- detalhe do item ---------- */
 .back-link{background:none;border:0;color:var(--muted);padding:0 0 14px;font-size:13px}
 .back-link:hover{background:none;color:var(--text)}
-.detail-hero{position:relative;border-radius:10px;overflow:hidden;border:1px solid var(--line);
- min-height:280px;display:flex;background:var(--panel);margin-bottom:20px}
+.detail-hero{position:relative;border-radius:12px;overflow:hidden;border:1px solid var(--line);
+ min-height:340px;display:flex;background:var(--panel);margin-bottom:16px;box-shadow:0 18px 44px rgba(0,0,0,.28)}
 .detail-hero img.bg{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
 .detail-hero .shade{position:absolute;inset:0;
- background:linear-gradient(0deg,rgba(10,13,18,.94) 4%,rgba(10,13,18,.35) 55%,rgba(10,13,18,.05))}
-.detail-hero-body{position:relative;align-self:flex-end;padding:24px 28px;width:100%}
-.detail-hero h2{font-size:30px;margin:0 0 6px}
-.detail-cols{display:grid;grid-template-columns:1fr 300px;gap:22px;align-items:start}
+ background:linear-gradient(0deg,rgba(10,13,18,.96) 3%,rgba(10,13,18,.48) 52%,rgba(10,13,18,.04))}
+.detail-hero-body{position:relative;align-self:flex-end;padding:28px 30px;width:100%}
+.detail-hero h2{font-size:34px;line-height:1.12;margin:10px 0 8px;overflow-wrap:anywhere;text-shadow:0 2px 16px rgba(0,0,0,.55)}
+.detail-chips{display:flex;gap:7px;flex-wrap:wrap}
+.detail-chip{background:rgba(8,11,16,.78);border:1px solid rgba(255,255,255,.16);color:#e6edf7;
+ padding:4px 10px;border-radius:99px;font-size:11.5px;font-weight:700;letter-spacing:.035em;text-transform:uppercase}
+.detail-chip.good{color:#9fe0c8;border-color:rgba(87,199,160,.45)}
+.detail-stats{display:grid;grid-template-columns:repeat(5,1fr);gap:10px;margin-bottom:20px}
+.detail-stat{background:var(--panel);border:1px solid var(--line);border-radius:9px;padding:13px 15px;min-width:0}
+.detail-stat small{display:block;color:var(--faint);font-size:10.5px;font-weight:750;
+ letter-spacing:.07em;text-transform:uppercase;margin-bottom:4px}
+.detail-stat strong{display:block;font-size:17px;line-height:1.25;overflow-wrap:anywhere}
+.detail-stat span{display:block;color:var(--muted);font-size:12px;margin-top:2px}
+.detail-cols{display:grid;grid-template-columns:minmax(0,1fr) 330px;gap:22px;align-items:start}
+.detail-main{display:grid;gap:16px;min-width:0}
+.detail-side{position:sticky;top:16px;display:grid;gap:14px}
+.detail-description{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.65;font-size:14.5px!important}
+.detail-publisher{display:inline-flex;align-items:center;gap:7px;justify-content:flex-end;flex-wrap:wrap}
+.detail-facts .kv{gap:9px 18px}
+.detail-facts dd{font-weight:600}
+.detail-hash{font-family:ui-monospace,SFMono-Regular,monospace;font-size:12px}
 .panel{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:18px}
 .panel h3{margin:0 0 10px;font-size:15px}
 .panel p{color:var(--muted);font-size:13.5px}
 .kv{display:grid;grid-template-columns:auto 1fr;gap:7px 16px;font-size:13px}
 .kv dt{color:var(--faint)}.kv dd{margin:0;text-align:right;overflow-wrap:anywhere}
-.detail-actions{display:grid;gap:8px;margin-bottom:16px}
+.detail-actions{display:grid;gap:8px}
 .detail-actions button{padding:11px;font-size:14px}
 
 /* ---------- biblioteca ---------- */
@@ -389,7 +406,15 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0d1015;border:1px so
 
 @media(max-width:1020px){
  .detail-cols{grid-template-columns:1fr}
+ .detail-side{position:static}
+ .detail-stats{grid-template-columns:repeat(3,1fr)}
  .lib-layout{grid-template-columns:230px 1fr}
+}
+@media(max-width:560px){
+ .detail-hero{min-height:300px}
+ .detail-hero-body{padding:22px 18px}
+ .detail-hero h2{font-size:27px}
+ .detail-stats{grid-template-columns:repeat(2,1fr)}
 }
 @media(max-width:820px){
  :root{--sidebar:60px}
@@ -1078,7 +1103,7 @@ function creditPanelHtml(item,info){
  else if(m.missing==null)falta=`<p class="meta">Seu saldo aparece aqui quando o programa responder.</p>`;
  else if(m.missing>0)falta=`<p class="meta"><b>Faltam ${creditFmt(m.missing)} crédito(s)</b> pra baixar na fila normal — sem eles o download vai pela <b>fila lenta</b>, mas baixa do mesmo jeito, nunca é bloqueado. Pra ganhar: deixe o programa aberto compartilhando, suba arquivos que outras pessoas baixem de você, aceite guardar cópias em “Cópias na rede” ou atenda um pedido (+10 créditos).</p>`;
  else falta=`<p class="meta">✅ Seu saldo cobre este download: vai pela fila normal e gasta ${creditFmt(m.spendsNow)} crédito(s) no fim.</p>`;
- return `<div class="panel" style="margin-top:14px"><h3>Créditos deste arquivo</h3><dl class="kv">
+ return `<div class="panel"><h3>Créditos deste arquivo</h3><dl class="kv">
   <dt>Pra baixar</dt><dd><b>${creditFmt(m.cost)} crédito(s)</b> <span class="meta">(1 por pedaço de 1 MiB · gasta só o saldo que você tiver)</span></dd>
   <dt>Seu saldo</dt><dd><b>${saldo} crédito(s)</b></dd>
   <dt>Ajudando a servir</dt><dd>ganha <b>${creditFmt(m.earnPerFullDownload)} crédito(s)</b> cada vez que uma pessoa baixar este arquivo inteiro do seu computador${m.multiplier>1?" <span class=\"meta\">(Pro: em dobro)</span>":""} <span class=\"meta\">— 1 por pedaço entregue</span></dd>
@@ -1123,7 +1148,7 @@ function cardHtml(item){
    <div class="${ready||item.remote?"ready":"missing"}">${item.downloaded_here?"Baixado neste computador ✓":item.remote?"Na rede, pronto para baixar":ready?"Pronto para baixar":"Faltando pedaços ("+Math.round(item.availability_percent)+"%)"}</div>
    ${progressHtml(item)}
    <div class="grow"></div>
-   <div class="card-actions">${downloadAction(item)}</div>
+   <div class="card-actions">${downloadAction(item)}<button type="button" data-open-item="${item.content_hash}">Ver detalhes</button></div>
   </div></article>`;
 }
 function bindActions(){
@@ -1135,8 +1160,8 @@ function bindActions(){
  document.querySelectorAll("[data-request-removal]").forEach(b=>b.onclick=async e=>{e.stopPropagation();const hash=b.dataset.requestRemoval;const item=items.find(x=>x.content_hash===hash);const ok=await showConfirm("Pedir remoção?","Quem postou não exclui o próprio item depois que ele entrou na rede. Seu pedido vira proposta e os ADMs votam.","Pedir remoção");if(!ok)return;try{await localPost("/local/v1/admin/propose",{kind:"tombstone",title:"Remover "+(item?prettyName(item.title):"item"),details:"Pedido de remoção feito por usuário comum.",content_hash:hash,reason:"pedido de remoção",days:7});toast("Pedido enviado ✓ Os ADMs vão votar.");refresh()}catch(err){toast("Não consegui pedir: "+err.message)}});
  document.querySelectorAll("[data-delete-item]").forEach(b=>b.onclick=async e=>{e.stopPropagation();const hash=b.dataset.deleteItem;const item=items.find(x=>x.content_hash===hash);const ok=await showConfirm("Apagar da rede?","“"+(item?prettyName(item.title):"Este item")+"” some do catálogo pra todo mundo e as cópias param de ser servidas. O arquivo original neste PC NÃO é apagado.","Apagar da rede");if(!ok)return;try{await localPost("/local/v1/item/delete",{content_hash:hash});toast("Item apagado da rede ✓ O arquivo original continua neste PC.");refresh()}catch(err){toast("Não consegui apagar: "+err.message)}});
  document.querySelectorAll("[data-open-item]").forEach(c=>{
-  c.onclick=()=>openDetail(c.dataset.openItem);
-  c.onkeydown=e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();openDetail(c.dataset.openItem)}};
+  c.onclick=e=>{e.stopPropagation();openDetail(c.dataset.openItem)};
+  c.onkeydown=e=>{if(e.target===c&&(e.key==="Enter"||e.key===" ")){e.preventDefault();e.stopPropagation();openDetail(c.dataset.openItem)}};
  });
  document.querySelectorAll("[data-open-row]").forEach(b=>b.onclick=()=>openRow(b.dataset.openRow));
  document.querySelectorAll("[data-open-collections]").forEach(b=>b.onclick=()=>showScreen("colecoes"));
@@ -1167,6 +1192,70 @@ let selectedLibrary=null,detailHash=null;
 function openDetail(hash){
  detailHash=hash;drawDetail();showScreen("detalhe");loadComments(hash);
 }
+// DETAIL-UI-BEGIN
+// Página do item estilo Steam/Epic: clicar num card da loja abre
+// capa grande, plataforma/categoria, descrição e ficha completa.
+function detailPlatform(item){
+ return item.category_label||categoryLabel(item.category)||"Plataforma não catalogada";
+}
+function detailType(item){
+ const k=itemKind(item);
+ if(item.kind==="folder")return "Pasta completa";
+ const ext=String(item.title||"").match(/\.([^.]+)$/);
+ return "Arquivo · "+k.label+(ext?" · ."+ext[1].toLowerCase():"");
+}
+function detailRatingText(item){
+ if(!item.rating_count||item.rating_average==null)return "Sem avaliações ainda";
+ return Number(item.rating_average).toFixed(1).replace(".",",")+" de 5 · "+
+  item.rating_count+(item.rating_count===1?" avaliação":" avaliações");
+}
+function detailStateText(item){
+ if(item.downloaded_here)return "Baixado neste computador ✓";
+ if(item.remote)return "Guardado em outro computador da rede, pronto para baixar";
+ if(item.availability_percent>=100)return "Pronto para baixar";
+ return "Faltando pedaços ("+Math.round(item.availability_percent||0)+"%)";
+}
+function detailStatsHtml(item){
+ const stats=[
+  ["Plataforma",detailPlatform(item),"categoria catalogada"],
+  ["Avaliação",item.rating_count&&item.rating_average!=null?Number(item.rating_average).toFixed(1).replace(".",",")+" ★":"—",detailRatingText(item)],
+  ["Downloads",String(item.downloads||0),"vistos por este computador"],
+  ["Tamanho",bytes(item.size),item.download_size&&item.download_size!==item.size?"download de "+bytes(item.download_size):"tamanho do conteúdo"],
+  ["Cópias na rede",String(item.copies_on_network||0),"meta de "+(item.replica_target||3)+" computador(es)"]
+ ];
+ return `<div class="detail-stats" aria-label="Resumo do item">${stats.map(([label,value,note])=>
+  `<div class="detail-stat"><small>${esc(label)}</small><strong>${esc(value)}</strong><span>${esc(note)}</span></div>`).join("")}</div>`;
+}
+function detailPublisherHtml(item){
+ if(!item.publisher_public_key)return "Não informado";
+ return `<span class="detail-publisher">${avatarHtml(item.publisher_nick||"?",item.publisher_avatar_url,"sm")}<button type="button" class="nick-link" data-open-profile="${esc(item.publisher_public_key)}">${esc(item.publisher_nick||"ver perfil")}</button>${nickCodeHtml(item.publisher_code)} <span class="level-badge">Nv ${item.publisher_level||1}</span>${item.publisher_pro_level?` <span class="pro-badge">⭐ ${esc(item.publisher_pro_label)}</span>`:""}</span>`;
+}
+function detailFactsHtml(item){
+ const available=item.available_chunks==null?"—":item.available_chunks;
+ const rows=[
+  ["Plataforma / categoria",esc(detailPlatform(item))],
+  ["Tipo",esc(detailType(item))],
+  ["Arquivo",esc(item.title)],
+  ["Tamanho do conteúdo",esc(bytes(item.size))],
+  ...(item.download_size&&item.download_size!==item.size?[["Tamanho do download",esc(bytes(item.download_size))]]:[]),
+  ["Avaliação",esc(detailRatingText(item))],
+  ["Downloads",esc(String(item.downloads||0))+" visto(s) por este computador"],
+  ["Baixado aqui",esc(String(item.downloads_local||0))+" vez(es)"],
+  ["Servido daqui",esc(String(item.downloads_served||0))+" download(s) completo(s)"],
+  ["Cópias na rede",esc(String(item.copies_on_network||0))+" computador(es) · meta "+esc(String(item.replica_target||3))],
+  ...(item.auto_replica?[["Cópia automática","guardada neste PC"]]:[]),
+  ["Disponibilidade",esc(String(Math.round(item.availability_percent||0)))+"%"],
+  ["Pedaços",esc(String(available))+" de "+esc(String(item.chunks||0))+" neste computador"],
+  ["Onde está",item.remote?"em outro computador da rede":"neste computador"],
+  ["Estado",esc(detailStateText(item))],
+  ...(item.original_mode?[["Guardado como","arquivo original, sem duplicar no DB"]]:[]),
+  ["Quem publicou",detailPublisherHtml(item)],
+  ["Código do conteúdo",`<span class="detail-hash" title="${esc(item.content_hash)}">${esc(String(item.content_hash||"").slice(0,16))}…</span>`]
+ ];
+ return `<div class="panel detail-facts"><h3>Ficha completa</h3><dl class="kv">${
+  rows.map(([label,value])=>`<dt>${esc(label)}</dt><dd>${value}</dd>`).join("")}</dl></div>`;
+}
+// DETAIL-UI-END
 function drawDetail(){
  const item=items.find(x=>x.content_hash===detailHash);const area=$("#detailArea");
  const draftEl=$("#commentText"),draftStars=$("#commentStars");
@@ -1175,33 +1264,29 @@ function drawDetail(){
  if(!item){area.innerHTML=`<div class="empty"><strong>Item não encontrado</strong>Ele pode ter sido despublicado.</div>`;return}
  const k=itemKind(item),ready=item.availability_percent>=100;
  area.innerHTML=`
-  <div class="detail-hero">${item.cover_url?`<img class="bg" src="${esc(endpoint+item.cover_url)}" alt="Capa de ${esc(item.title)}" onerror="this.remove()">`:`<div class="ph" style="position:absolute;inset:0;background:${k.bg};display:grid;place-items:center;color:#8fa0b8">${kindIcon(k.icon,72)}</div>`}
+  <div class="detail-hero">${item.cover_url?`<img class="bg" src="${esc(endpoint+item.cover_url)}" alt="Capa de ${esc(item.title)}" onerror="this.remove()">`:`<div class="ph" style="position:absolute;inset:0;background:${k.bg};display:grid;place-items:center;color:#8fa0b8">${kindIcon(k.icon,88)}</div>`}
    <div class="shade"></div>
-   <div class="detail-hero-body"><span class="featured-tag">${esc(item.category_label||k.label)}${item.remote?" · na rede":" · neste computador"}</span>
-   <h2>${esc(prettyName(item.title))}</h2>
-   <div>${starsHtml(item)} <span class="meta">${item.rating_count?item.rating_average.toFixed(1).replace(".",",")+" · "+item.rating_count+" avaliação(ões)":"Sem avaliações ainda"}</span></div></div>
+   <div class="detail-hero-body">
+    <div class="detail-chips"><span class="detail-chip">${esc(detailPlatform(item))}</span><span class="detail-chip">${esc(detailType(item))}</span><span class="detail-chip ${ready||item.remote?"good":""}">${item.remote?"Na rede":"Neste computador"}</span></div>
+    <h2>${esc(prettyName(item.title))}</h2>
+    <div>${starsHtml(item)} <span class="meta">${esc(detailRatingText(item))} · ${item.downloads||0} download(s) · ${bytes(item.size)}</span></div>
+   </div>
   </div>
+  ${detailStatsHtml(item)}
   <div class="detail-cols">
-   <div class="panel"><h3>Sobre</h3>
-    <p>${item.description?esc(item.description):"Quem publicou ainda não escreveu uma descrição."}</p>
-    ${rateHtml(item)}
-    <p class="${ready||item.remote?"ready":"missing"}">${item.downloaded_here?"Baixado neste computador ✓":item.remote?"Guardado em outro computador da rede, pronto para baixar":ready?"Pronto para baixar":"Faltando pedaços ("+Math.round(item.availability_percent)+"%)"}</p>
-    ${progressHtml(item)}
+   <div class="detail-main">
+    <div class="panel"><h3>Sobre este item</h3>
+     <p class="detail-description">${item.description?esc(item.description):"Quem publicou ainda não escreveu uma descrição."}</p>
+     ${rateHtml(item)}
+     <p class="${ready||item.remote?"ready":"missing"}">${esc(detailStateText(item))}</p>
+     ${progressHtml(item)}
+    </div>
    </div>
-   <div>
+   <aside class="detail-side" aria-label="Baixar e detalhes do item">
     <div class="detail-actions">${downloadAction(item)}${item.can_edit_meta?`<button data-edit-meta="${item.content_hash}" type="button">Editar capa, descrição e categoria</button>`:""}${item.can_delete?`<button class="danger" data-delete-item="${item.content_hash}" type="button">Apagar da rede</button><button class="danger" data-quarantine-item="${item.content_hash}" type="button">Excluir e quarentena</button>`:`<button data-request-removal="${item.content_hash}" type="button">Pedir remoção</button>`}</div>
-    <div class="panel"><h3>Detalhes</h3><dl class="kv">
-     <dt>Arquivo</dt><dd>${esc(item.title)}</dd>
-     <dt>Tamanho</dt><dd>${bytes(item.size)}${item.download_size&&item.download_size>item.size?" · download de "+bytes(item.download_size):""}</dd>
-     ${item.category_label?`<dt>Categoria</dt><dd>${esc(item.category_label)}</dd>`:""}
-     <dt>Downloads</dt><dd>${item.downloads||0} neste computador</dd>
-     <dt>Cópias na rede</dt><dd>${item.copies_on_network||0} computador(es) · meta ${item.replica_target||3}</dd>
-     ${item.auto_replica?`<dt>Cópia automática</dt><dd>neste PC</dd>`:""}
-     <dt>Quem publicou</dt><dd>${item.publisher_public_key?`<button type="button" class="nick-link" data-open-profile="${esc(item.publisher_public_key)}">${esc(item.publisher_nick||"ver perfil")}</button>${nickCodeHtml(item.publisher_code)} <span class="level-badge">Nv ${item.publisher_level||1}</span>${item.publisher_pro_level?` <span class="pro-badge">⭐ ${esc(item.publisher_pro_label)}</span>`:""}`:"—"}</dd>
-     <dt>Disponibilidade</dt><dd>${Math.round(item.availability_percent)}%</dd>
-    </dl></div>
     ${creditPanelHtml(item,creditInfo)}
-   </div>
+    ${detailFactsHtml(item)}
+   </aside>
   </div>
   ${folderPanelHtml(item)}
   <div class="panel" style="margin-top:22px"><h3>Comentários</h3>

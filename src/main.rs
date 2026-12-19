@@ -6463,6 +6463,36 @@ impl LocalControl {
         }
     }
 
+    /// Capas/descrições assinadas pro boletim, com os bytes da capa
+    /// conferidos. Meta cuja capa sumiu do disco não viaja (quem
+    /// recebe recusaria por faltarem os bytes).
+    fn bulletin_metas(&self) -> Vec<SyncMeta> {
+        let all: Vec<ItemMeta> = self
+            .metas
+            .lock()
+            .map(|metas| metas.values().cloned().collect())
+            .unwrap_or_default();
+        let mut out = Vec::new();
+        for meta in all {
+            if self.tombstoned_hashes().contains(&meta.content_hash) {
+                continue;
+            }
+            let cover_base64 = if meta.cover_hash.is_some() {
+                match self.cover_bytes(&meta.content_hash) {
+                    Some((bytes, _)) => Some(base64_encode(&bytes)),
+                    None => continue,
+                }
+            } else {
+                None
+            };
+            out.push(SyncMeta {
+                record: meta,
+                cover_base64,
+            });
+        }
+        out
+    }
+
     /// Publica o boletim de catálogo no quadro quando muda (ou a
     /// cada 30 min). É o que faz a loja igualar mesmo quando a
     /// conexão direta entre os PCs não abre.
@@ -6488,7 +6518,9 @@ impl LocalControl {
             })
             .unwrap_or((None, Vec::new()));
         let now = now_secs();
-        let Ok(bulletin) = make_catalog_bulletin(identity, governance, records, tombstones, now)
+        let metas = self.bulletin_metas();
+        let Ok(bulletin) =
+            make_catalog_bulletin(identity, governance, records, tombstones, metas, now)
         else {
             return;
         };
@@ -6607,6 +6639,7 @@ impl LocalControl {
                     categories: Vec::new(),
                 },
                 catalog: bulletin.records.clone(),
+                metas: bulletin.metas.clone(),
                 ..SyncBundle::default()
             };
             if let Ok(report) = self.sync_merge_bundle(bundle, "", secret, false) {
@@ -14889,6 +14922,9 @@ fn validate_vitrine_summary(summary: &VitrineSummary, now: u64) -> Result<()> {
 
 const BULLETIN_MAX_RECORDS: usize = 500;
 const BULLETIN_MAX_TOMBSTONES: usize = 500;
+const BULLETIN_MAX_METAS: usize = 100;
+const BULLETIN_COVER_BUDGET_BYTES: usize = 2 * 1024 * 1024;
+const BULLETIN_COVER_MAX_BYTES: usize = 512 * 1024;
 const BULLETIN_TTL_SECS: u64 = 86_400;
 const BULLETIN_REPUBLISH_SECS: u64 = 1800;
 
@@ -14904,6 +14940,11 @@ struct CatalogBulletin {
     records: Vec<CatalogRecord>,
     #[serde(default)]
     tombstones: Vec<Tombstone>,
+    // Capa/descrição/categoria assinadas (com os bytes da capa):
+    // sem isto a loja igualava pelo boletim mas a capa só viajava
+    // em conexão direta — caso 3 Ninjas do Rafael.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    metas: Vec<SyncMeta>,
     signature: String,
 }
 
@@ -14927,6 +14968,7 @@ fn make_catalog_bulletin(
     governance: Option<NetworkGovernance>,
     mut records: Vec<CatalogRecord>,
     mut tombstones: Vec<Tombstone>,
+    mut metas: Vec<SyncMeta>,
     now: u64,
 ) -> Result<CatalogBulletin> {
     records.sort_by(|a, b| {
@@ -14939,6 +14981,22 @@ fn make_catalog_bulletin(
     tombstones.sort_by(|a, b| a.tombstone_id.cmp(&b.tombstone_id));
     tombstones.dedup_by(|a, b| a.tombstone_id == b.tombstone_id);
     tombstones.truncate(BULLETIN_MAX_TOMBSTONES);
+    metas.sort_by(|a, b| a.record.content_hash.cmp(&b.record.content_hash));
+    metas.dedup_by(|a, b| a.record.content_hash == b.record.content_hash);
+    // Orçamento de capas do boletim: capa grande demais fica pra
+    // sincronização direta, meta sem capa viaja sempre.
+    let mut cover_budget = BULLETIN_COVER_BUDGET_BYTES;
+    metas.retain_mut(|meta| {
+        if let Some(encoded) = &meta.cover_base64 {
+            let bytes = encoded.len() * 3 / 4;
+            if bytes > BULLETIN_COVER_MAX_BYTES || bytes > cover_budget {
+                return meta.record.cover_hash.is_none();
+            }
+            cover_budget -= bytes;
+        }
+        true
+    });
+    metas.truncate(BULLETIN_MAX_METAS);
     let mut bulletin = CatalogBulletin {
         version: "db-catalogo/1".into(),
         public_key: identity.public_key.clone(),
@@ -14947,6 +15005,7 @@ fn make_catalog_bulletin(
         governance: governance.filter(|gov| !is_official_placeholder(gov)),
         records,
         tombstones,
+        metas,
         signature: String::new(),
     };
     bulletin.signature = sign_with(&identity.secret, &bulletin_payload(&bulletin))?;
@@ -14957,6 +15016,12 @@ fn validate_catalog_bulletin(bulletin: &CatalogBulletin, now: u64) -> Result<()>
     if bulletin.version != "db-catalogo/1"
         || bulletin.records.len() > BULLETIN_MAX_RECORDS
         || bulletin.tombstones.len() > BULLETIN_MAX_TOMBSTONES
+        || bulletin.metas.len() > BULLETIN_MAX_METAS
+        || bulletin.metas.iter().any(|meta| {
+            meta.cover_base64
+                .as_ref()
+                .is_some_and(|c| c.len() > 720_000)
+        })
         || bulletin.expires_at <= now
         || bulletin.issued_at > now.saturating_add(60)
         || bulletin.expires_at.saturating_sub(bulletin.issued_at) > BULLETIN_TTL_SECS + 3600
@@ -40629,6 +40694,15 @@ mod tests {
             .lock()
             .unwrap()
             .push(replica_test_record(&adm, &ninjas, ""));
+        // Capa do 3 Ninjas definida no ADM (caso Rafael): tem que
+        // viajar pelo boletim e aparecer na loja dos outros PCs.
+        a.set_item_meta(
+            &ninjas.content_hash,
+            "Ninja de Super Nintendo",
+            Some(Some(test_png())),
+            &adm.secret,
+        )
+        .unwrap();
         let hashes = |control: &LocalControl| {
             let mut list: Vec<String> = control
                 .catalog_items()
@@ -40657,7 +40731,15 @@ mod tests {
                 .as_ref()
                 .map(|state| (Some(state.governance.clone()), state.tombstones.clone()))
                 .unwrap_or((None, Vec::new()));
-            make_catalog_bulletin(identity, governance, records, tombstones, now_secs()).unwrap()
+            make_catalog_bulletin(
+                identity,
+                governance,
+                records,
+                tombstones,
+                control.bulletin_metas(),
+                now_secs(),
+            )
+            .unwrap()
         };
         // Rodadas só pelo quadro (boletins), sem sync direto.
         for _ in 0..2 {
@@ -40681,6 +40763,22 @@ mod tests {
             hashes(&b).contains(&gta.content_hash),
             "pasta gigante viajou"
         );
+        // Capa na loja e no detalhe (cover_url + bytes servidos)
+        // nos PCs que só receberam o boletim, sem sync direto.
+        for control in [&b, &c] {
+            let item = control
+                .catalog_items()
+                .into_iter()
+                .find(|item| item.content_hash == ninjas.content_hash)
+                .expect("3 Ninjas na loja");
+            assert!(item.cover_url.is_some(), "capa aparece na loja/detalhe");
+            assert_eq!(item.description, "Ninja de Super Nintendo");
+            assert_eq!(
+                control.cover_bytes(&ninjas.content_hash).unwrap().0,
+                test_png(),
+                "bytes da capa chegaram pelo boletim"
+            );
+        }
 
         // Ataques pelo quadro:
         // 1) Boletim velho/vencido com item ressuscitado: ignorado.
@@ -40717,6 +40815,7 @@ mod tests {
             Some(fake_governance),
             vec![forged_record],
             vec![fake_tombstone],
+            Vec::new(),
             now_secs(),
         )
         .unwrap();
